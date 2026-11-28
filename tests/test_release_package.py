@@ -10,10 +10,17 @@ class ReleasePackageTests(unittest.TestCase):
         (self.bundle/'build-info.json').write_text(json.dumps({'source_dirty':False,'source_commit':'1'*40,'version':'test'}))
     def tearDown(self):self.temp.cleanup()
     def test_rejects_user_data_weights_and_dirty_source(self):
-        for name in ('local-settings.json','private.sqlite3','model.onnx'):
-            path=self.bundle/name;path.write_text('private')
-            with self.assertRaises(ValueError):release.inspect_bundle(self.bundle)
+        for rel in ('local-settings.json','private.sqlite3','model.onnx','_internal/notes/작업.json','_internal/data/user.json',
+                    '_internal/user/profile.json','_internal/bmk_studio/data/x.json','_internal/pkg/notes/x.json',
+                    '_internal/pkg/.trash/x.json','_internal/pkg/.bmk_meta.json','licenses/data/secret.json'):
+            path=self.bundle/rel;path.parent.mkdir(parents=True,exist_ok=True);path.write_text('private',encoding='utf-8')
+            with self.assertRaises(ValueError,msg=rel):release.inspect_bundle(self.bundle)
             path.unlink()
+        # Legitimate third-party package subdirs under _internal remain allowed.
+        for rel in ('_internal/timm/data/imagenet_real_labels.json','_internal/timm/models/resnet.py','_internal/torch/utils/data/dataset.py'):
+            path=self.bundle/rel;path.parent.mkdir(parents=True,exist_ok=True);path.write_text('{}',encoding='utf-8')
+        report=release.inspect_bundle(self.bundle)
+        self.assertIn('_internal/timm/data/imagenet_real_labels.json',{item['path'] for item in report['files']})
         (self.bundle/'build-info.json').write_text(json.dumps({'source_dirty':True,'source_commit':'1'*40}))
         with self.assertRaises(ValueError):release.inspect_bundle(self.bundle)
     def test_archive_manifest_matches_and_existing_outputs_survive(self):

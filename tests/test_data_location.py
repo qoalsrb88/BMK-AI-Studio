@@ -93,5 +93,38 @@ class DataLocationTests(unittest.TestCase):
             with self.assertRaises(ValueError):location.resolve_directory(self.config)
         location.activate_directory(self.target,self.source,False,self.config)
         self.assertEqual(json.loads(self.config.read_text())['directory'],str(self.source))
+    def test_copy_rebases_internal_note_sync_folder_and_keeps_external_verbatim(self):
+        from bmk_studio.note_sync import NoteFolderSync,SETTINGS_KEY,BASE_KEY
+        notes_dir=self.source/'bmk_notes';notes_dir.mkdir()
+        nid=self.store.save_note('sync_me',{'prompt':'v1','negative':'','notes':''},category='cat')
+        engine=NoteFolderSync(self.store,notes_dir)
+        engine.apply(engine.plan())
+        self.store.state(SETTINGS_KEY,{'folder':str(notes_dir),'enabled':True})
+        location.activate_directory(self.source,self.target,True,self.config)
+        self.store.db.close()
+        migrated=Store(self.target)
+        try:
+            cfg=migrated.state(SETTINGS_KEY)
+            self.assertEqual(Path(cfg['folder']).resolve(),(self.target/'bmk_notes').resolve())
+            new_engine=NoteFolderSync(migrated,cfg['folder'])
+            self.assertFalse(new_engine.fresh())
+            self.assertEqual(new_engine.plan()['actions'],[])
+            migrated.save_note('sync_me',{'prompt':'v2','negative':'','notes':''},nid,'cat')
+            new_engine.apply(new_engine.plan())
+            self.assertEqual(json.loads((self.target/'bmk_notes/cat/sync_me.json').read_text(encoding='utf-8'))['prompt'],'v2')
+            self.assertEqual(json.loads((self.source/'bmk_notes/cat/sync_me.json').read_text(encoding='utf-8'))['prompt'],'v1')
+        finally:migrated.db.close()
+        # External note sync folder outside data root must stay untouched.
+        ext=self.root/'external_notes';ext.mkdir()
+        target2=self.root/'new2'
+        self.store=Store(self.source)
+        self.store.state(SETTINGS_KEY,{'folder':str(ext),'enabled':True})
+        self.store.state(BASE_KEY,{'folder':os.path.normcase(os.path.abspath(str(ext))),'dirs':[]})
+        location.copy_data(self.source,target2)
+        migrated2=Store(target2)
+        try:
+            self.assertEqual(migrated2.state(SETTINGS_KEY)['folder'],str(ext))
+            self.assertEqual(migrated2.state(BASE_KEY)['folder'],os.path.normcase(os.path.abspath(str(ext))))
+        finally:migrated2.db.close()
 
 if __name__=='__main__':unittest.main()

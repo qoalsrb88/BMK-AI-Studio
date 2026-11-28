@@ -36,7 +36,7 @@ class NoteImportTests(unittest.TestCase):
         write(self.folder/'image_meta.json',{'prompt':{'3':{'class_type':'KSampler'}},'workflow':{'nodes':[]}})
         write(self.folder/'bot_settings.json',{'prompt':'You are a helpful bot','model':'x','temperature':.7})
         write(self.folder/'cache.json',[1,2,3])
-        write(self.folder/'huge.json',{**COMFY_NOTE,'notes':'x'*NOTE_IMPORT_MAX_BYTES})
+        write(self.folder/'huge.json',{'data':'x'*NOTE_IMPORT_MAX_BYTES})
         report=self.import_folder()
         self.assertEqual(sorted(self.store.note(item['id'])[1] for item in report['imported']),['export','hero'])
         self.assertEqual({r[1]:r[3] for r in self.store.note_entries()},{'hero':'캐릭터','export':'내보냄/폴더'})
@@ -48,7 +48,8 @@ class NoteImportTests(unittest.TestCase):
 
     def test_note_shape_rules(self):
         accepted=[COMFY_NOTE,{'prompt':'','negative':'','notes':''},{'prompt':'only','loras':[]},{'notes':'memo','params':[]},
-                  {'schema':1,'prompt':'p','negative':'n','notes':'','source':None,'future':{'kept':True}}]
+                  {'schema':1,'prompt':'p','negative':'n','notes':'','source':None,'future':{'kept':True}},
+                  {'prompt':'bird','negative':'','future':{'class_type':'preset'}}]
         for doc in accepted:self.assertIsNone(note_skip_reason(doc),doc)
         rejected={'JSON 객체가 아님':[[],'text',3],'ComfyUI 워크플로':[{'nodes':[],'links':[],'prompt':'x','notes':''}],
                   'ComfyUI API 프롬프트':[{'1':{'class_type':'CLIPTextEncode','inputs':{'text':'x'}},'prompt':'a','negative':'b'}],
@@ -87,6 +88,21 @@ class NoteImportTests(unittest.TestCase):
         self.assertEqual(self.kinds(report),[('archived.json','same'),('viewed.json','same')])
         write(self.folder/'schema.json',{**COMFY_NOTE,'schema':2});self.store.save_note('schema',{**COMFY_NOTE,'schema':1})
         self.assertEqual(self.kinds(self.store.import_note_files([self.folder/'schema.json'],self.folder)),[('schema.json','conflict')])
+        # Boolean vs integer type changes in unknown fields are detected as conflicts, not skipped as identical.
+        self.store.save_note('typed',{'prompt':'p','negative':'','notes':'','future':{'v':True}})
+        write(self.folder/'typed.json',{'prompt':'p','negative':'','notes':'','future':{'v':1}})
+        self.assertEqual(self.kinds(self.store.import_note_files([self.folder/'typed.json'],self.folder)),[('typed.json','conflict')])
+
+    def test_large_valid_bmk_note_is_imported_while_large_non_note_is_skipped(self):
+        # Put a >1 MiB field with escaped quotes and backslashes BEFORE prompt/negative.
+        blob='a\\"b\\\\c'*(NOTE_IMPORT_MAX_BYTES//6+1000)
+        write(self.folder/'캐릭터'/'big_note.json',{'aaa_blob':blob,'prompt':'1girl','negative':'lowres','notes':'ok'})
+        write(self.folder/'big_array.json',['x'*1024]*(NOTE_IMPORT_MAX_BYTES//512))
+        write(self.folder/'big_workflow.json',{'nodes':[{'id':1,'blob':'x'*NOTE_IMPORT_MAX_BYTES}],'links':[],'prompt':'a','notes':'b'})
+        report=self.import_folder()
+        self.assertEqual([self.store.note(item['id'])[1] for item in report['imported']],['big_note'])
+        self.assertEqual(self.kinds(report),[('big_array.json','not_note'),('big_workflow.json','not_note')])
+        self.assertEqual(report['failed'],[])
 
     def test_same_category_and_title_within_one_import_creates_one_note(self):
         write(self.folder/'a'/'dup.json',{**COMFY_NOTE,'_studio_category':'공통'});write(self.folder/'b'/'dup.json',{**COMFY_NOTE,'_studio_category':'공통','prompt':'other'})

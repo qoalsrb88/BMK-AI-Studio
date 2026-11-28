@@ -104,6 +104,13 @@ def rewrite_database(path,remap):
                         if 'model' in state:state['model']=remap(state['model'])
                     elif key=='last_deleted_collection' and isinstance(state,dict):
                         if isinstance(state.get('paths'),list):state['paths']=[remap(v) for v in state['paths']]
+                    elif key=='note_sync' and isinstance(state,dict):
+                        if 'folder' in state:state['folder']=remap(state['folder'])
+                    elif key=='note_sync_base' and isinstance(state,dict):
+                        if 'folder' in state:
+                            remapped=remap(state['folder'])
+                            if remapped!=state['folder'] and isinstance(remapped,str):
+                                state['folder']=os.path.normcase(os.path.abspath(remapped))
                     else:continue
                     db.execute('UPDATE app_state SET value=? WHERE key=?',(json.dumps(state,ensure_ascii=False),key))
             if 'checkpoints' in tables:

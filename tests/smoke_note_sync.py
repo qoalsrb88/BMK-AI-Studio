@@ -7,7 +7,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from contextlib import ExitStack
 from unittest.mock import patch
 from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QApplication,QFormLayout,QWidget
+from PySide6.QtWidgets import QApplication,QCheckBox,QFormLayout,QLineEdit,QWidget
 from bmk_studio.app import Studio,configure_app
 from bmk_studio.note_sync import SETTINGS_KEY,NoteFolderSync
 
@@ -32,9 +32,15 @@ w=Studio(root/'data');w.note_sync_timer.setInterval(50)
 asked=[];answer=[True]
 w.ask_note_sync=lambda text,info,accept,plan,reject='취소':asked.append((text,info,plan)) or answer[0]
 assert not w.note_sync_panel.isVisibleTo(w)
-# Settings rows: an unusable folder is refused before anything is saved.
+# Settings rows: an unusable or blank folder is refused before anything is saved.
 holder=QWidget();form=QFormLayout(holder);values,problem=w.note_sync_settings_rows(form,holder)
 assert values()==('',False) and problem() is None
+box=holder.findChild(QCheckBox);edit=holder.findChild(QLineEdit)
+box.setChecked(True);assert problem() is not None
+edit.setText('   ');assert problem() is not None
+errors=[];real_error=w.error;w.error=lambda msg:errors.append(msg)
+w.apply_note_sync_settings('',True);assert errors and not w.note_sync_enabled() and not asked
+w.error=real_error
 w.new_note();w.note_title.setText('앱 노트');w.note_category.setCurrentText('MOSS');w.draft.setPlainText('from app');w.save_draft()
 mine=w.note_id
 # First connect asks with the plan, backs up the folder, then turns sync on.

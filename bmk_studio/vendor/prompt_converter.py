@@ -39,15 +39,22 @@ def _convert_comfyui_to_nai_body(comfyui_prompt: str) -> str:
     while i < len(text):
         char = text[i]
 
-        if char == "(":
-            is_escaped_paren = i > 0 and text[i - 1] == "\\"
+        if char == "\\" and i + 1 < len(text) and text[i + 1] in ("(", ")"):
+            current.append(text[i + 1])
+            i += 2
+            continue
 
+        if char == "(":
             i += 1
             balance = 1
             content_chars: List[str] = []
 
             while i < len(text) and balance > 0:
                 inner = text[i]
+                if inner == "\\" and i + 1 < len(text) and text[i + 1] in ("(", ")"):
+                    content_chars.append(text[i + 1])
+                    i += 2
+                    continue
                 if inner == "(":
                     balance += 1
                 elif inner == ")":
@@ -59,12 +66,6 @@ def _convert_comfyui_to_nai_body(comfyui_prompt: str) -> str:
 
             content = "".join(content_chars)
 
-            if is_escaped_paren:
-                if current and current[-1] == "\\":
-                    current.pop()
-                current.append(f"({content})")
-                continue
-
             current_str = "".join(current).strip()
             if current_str:
                 parts.append(current_str)
@@ -73,11 +74,11 @@ def _convert_comfyui_to_nai_body(comfyui_prompt: str) -> str:
             if content:
                 weight = 1.1
                 tags_str = content
-                weight_match = re.search(r":([0-9.-]+)\s*$", content)
+                weight_match = re.search(
+                    r":([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*$", content
+                )
                 if weight_match:
-                    parsed_weight = float(weight_match.group(1))
-                    if -5 <= parsed_weight <= 5:
-                        weight = parsed_weight
+                    weight = float(weight_match.group(1))
                     tags_str = content[: weight_match.start()].strip()
 
                 if tags_str:
@@ -99,7 +100,7 @@ def _convert_comfyui_to_nai_body(comfyui_prompt: str) -> str:
     if current_str:
         parts.append(current_str)
 
-    result = ", ".join(parts).replace("\\", "")
+    result = ", ".join(parts)
     return _restore_artist(result)
 
 
@@ -355,10 +356,8 @@ def _convert_comfyui_anima_core(
                     r":([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*$", content
                 )
                 if weight_match:
-                    parsed_weight = float(weight_match.group(1))
-                    if -10 <= parsed_weight <= 10:
-                        weight = parsed_weight
-                        tags_str = content[: weight_match.start()].strip()
+                    weight = float(weight_match.group(1))
+                    tags_str = content[: weight_match.start()].strip()
 
                 if tags_str:
                     # 작가 판정용으로는 prefix 치환 전(원본 표기) 기준이 명확하다.

@@ -4,6 +4,7 @@ import hashlib
 import math
 import json
 import os
+import re
 import sqlite3
 import threading
 import uuid
@@ -219,7 +220,8 @@ class Store:
             if reason:plan['skipped'].append({'path':str(path),'kind':'excluded','reason':reason});continue
             try:
                 if path.stat().st_size>NOTE_IMPORT_MAX_BYTES:
-                    plan['skipped'].append({'path':str(path),'kind':'not_note','reason':'BMK 노트로 보기에 너무 큰 파일 (1MB 초과)'});continue
+                    reason=large_non_note_reason(path)
+                    if reason:plan['skipped'].append({'path':str(path),'kind':'not_note','reason':reason});continue
                 doc=json.loads(path.read_text(encoding='utf-8-sig'))
                 reason=note_skip_reason(doc)
                 if reason:plan['skipped'].append({'path':str(path),'kind':'not_note','reason':reason});continue
@@ -366,14 +368,105 @@ def note_import_exclusion(path,base=None):
     if any(part.casefold()=='.trash' for part in parts):return '휴지통 폴더 (.trash)'
     return None
 
+_COMFY_NODE_ID=re.compile(r'^\d+(?::\d+)*$')
+_JSON_STRUCT=re.compile(r'["{}\[\]:,]')
+_JSON_STR_END=re.compile(r'\\.|"',re.DOTALL)
+
+def _is_comfy_api_node(value):
+    return isinstance(value,dict) and isinstance(value.get('class_type'),str) and isinstance(value.get('inputs'),dict)
+
+def _scan_top_level_json_keys(path):
+    """Stream top-level keys of a large JSON object without loading values into memory."""
+    keys=set();nodes_is_list=False;depth=0;in_str=False;expect_key=False;capturing_key=False
+    key_parts=[];key_len=0;last_key=None;expect_nodes_value=False;started=False;carry=''
+    with open(path,'r',encoding='utf-8-sig') as handle:
+        while True:
+            chunk=handle.read(65536)
+            if not chunk:break
+            buf=carry+chunk;carry='';pos=0;end=len(buf)
+            while pos<end:
+                if in_str:
+                    match=_JSON_STR_END.search(buf,pos)
+                    if match is None:
+                        if buf[-1]=='\\':segment=buf[pos:-1];carry='\\'
+                        else:segment=buf[pos:]
+                        if capturing_key:
+                            key_len+=len(segment)
+                            if key_len<=256:key_parts.append(segment)
+                            else:capturing_key=False
+                        pos=end;continue
+                    token=match.group(0)
+                    if token=='"':
+                        if capturing_key:
+                            segment=buf[pos:match.start()];key_len+=len(segment)
+                            if key_len<=256:
+                                key_parts.append(segment)
+                                try:last_key=json.loads('"'+''.join(key_parts)+'"')
+                                except ValueError:last_key=None
+                                if last_key is not None:keys.add(last_key)
+                            capturing_key=False
+                        in_str=False;pos=match.end()
+                    else:
+                        if capturing_key:
+                            segment=buf[pos:match.end()];key_len+=len(segment)
+                            if key_len<=256:key_parts.append(segment)
+                            else:capturing_key=False
+                        pos=match.end()
+                    continue
+                if not started:
+                    stripped=buf[pos:].lstrip()
+                    if not stripped:pos=end;continue
+                    pos=end-len(stripped)
+                    if buf[pos]!='{':return None,False
+                    started=True;depth=1;expect_key=True;pos+=1;continue
+                if expect_nodes_value:
+                    stripped=buf[pos:].lstrip()
+                    if not stripped:pos=end;continue
+                    pos=end-len(stripped)
+                    if buf[pos]=='[':nodes_is_list=True
+                    expect_nodes_value=False
+                match=_JSON_STRUCT.search(buf,pos)
+                if match is None:pos=end;continue
+                ch=match.group(0);pos=match.end()
+                if ch=='"':
+                    in_str=True
+                    if depth==1 and expect_key:capturing_key=True;key_parts=[];key_len=0;last_key=None
+                elif ch in ('{','['):depth+=1
+                elif ch in ('}',']'):
+                    depth-=1
+                    if depth==0:return keys,nodes_is_list
+                    if depth<0:return None,False
+                elif ch==':' and depth==1:
+                    expect_key=False
+                    if last_key=='nodes':expect_nodes_value=True
+                elif ch==',' and depth==1:
+                    expect_key=True;last_key=None
+    return (keys,nodes_is_list) if started else (None,False)
+
+def large_non_note_reason(path):
+    """For files over NOTE_IMPORT_MAX_BYTES, skip non-BMK JSON without loading values into memory."""
+    reason='BMK 노트로 보기에 너무 큰 파일 (1MB 초과)'
+    try:keys,nodes_is_list=_scan_top_level_json_keys(path)
+    except UnicodeDecodeError:return reason
+    if keys is None or (nodes_is_list and 'links' in keys):return reason
+    if not any(key in keys for key in NOTE_TEXT_FIELDS):return reason
+    if sum(key in keys for key in NOTE_TEXT_FIELDS)<2 and not any(key in keys for key in NOTE_MARKER_FIELDS):return reason
+    return None
+
+def canonical_json(value):
+    return json.dumps(value,sort_keys=True,ensure_ascii=False,separators=(',',':'),default=str)
+
 def note_skip_reason(doc):
     """Why parsed JSON is not a BMK note (workflow, API prompt, other data), or None."""
     if not isinstance(doc,dict):return 'JSON 객체가 아님'
     if isinstance(doc.get('nodes'),list) and 'links' in doc:return 'ComfyUI 워크플로'
-    if any(isinstance(value,dict) and 'class_type' in value for value in doc.values()):return 'ComfyUI API 프롬프트'
-    if not any(isinstance(doc.get(key),str) for key in NOTE_TEXT_FIELDS):return 'BMK 노트 필드(prompt·negative·notes) 없음'
+    has_note_text=any(isinstance(doc.get(key),str) for key in NOTE_TEXT_FIELDS)
+    has_note_shape=has_note_text and (sum(key in doc for key in NOTE_TEXT_FIELDS)>=2 or any(key in doc for key in NOTE_MARKER_FIELDS))
+    if any(_COMFY_NODE_ID.match(str(key)) and _is_comfy_api_node(value) for key,value in doc.items()):return 'ComfyUI API 프롬프트'
+    if not has_note_shape and any(_is_comfy_api_node(value) for value in doc.values()):return 'ComfyUI API 프롬프트'
+    if not has_note_text:return 'BMK 노트 필드(prompt·negative·notes) 없음'
     # A lone "prompt"/"notes" string is common in settings and bot data; a note has more of its fields.
-    if sum(key in doc for key in NOTE_TEXT_FIELDS)<2 and not any(key in doc for key in NOTE_MARKER_FIELDS):return 'BMK 노트 형식이 아님 (노트 필드 하나만 있음)'
+    if not has_note_shape:return 'BMK 노트 형식이 아님 (노트 필드 하나만 있음)'
     return None
 
 def note_content(doc):
@@ -382,9 +475,10 @@ def note_content(doc):
 
 def same_note(doc,body):
     """Whether a stored body matches the file; keys the editor adds on save (schema, source) count only when the file has them."""
-    if not isinstance(body,dict):return False
+    if not isinstance(body,dict) or not isinstance(doc,dict):return False
     content=note_content(doc)
-    return {key:value for key,value in body.items() if key in content or key not in NOTE_APP_FIELDS}==content
+    comparable={key:value for key,value in body.items() if key in content or key not in NOTE_APP_FIELDS}
+    return canonical_json(comparable)==canonical_json(content)
 
 def stored_note_content(body):
     try:return note_content(json.loads(body))

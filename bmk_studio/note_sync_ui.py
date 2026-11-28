@@ -141,7 +141,7 @@ class NoteSyncMixin:
 
         def validate():
             path, on = values()
-            if on and not Path(path).is_dir():
+            if on and (not path or not Path(path).is_dir()):
                 return 'ComfyUI 노트 폴더를 찾을 수 없습니다. 폴더 경로를 확인하세요.'
             if on and Path(path).resolve() == self.store.root.resolve():
                 return '사용자 데이터 폴더는 노트 폴더로 쓸 수 없습니다.'
@@ -149,6 +149,13 @@ class NoteSyncMixin:
         return values, validate
 
     def apply_note_sync_settings(self, folder, enabled):
+        folder = str(folder or '').strip()
+        if enabled and (not folder or not Path(folder).is_dir()):
+            self.error('ComfyUI 노트 폴더를 찾을 수 없습니다. 폴더 경로를 확인하세요.')
+            return
+        if enabled and Path(folder).resolve() == self.store.root.resolve():
+            self.error('사용자 데이터 폴더는 노트 폴더로 쓸 수 없습니다.')
+            return
         config = self.note_sync_config()
         same = bool(config.get('folder')) and bool(folder) and folder_key(folder) == folder_key(config['folder'])
         if enabled and not (config.get('enabled') and same):
@@ -268,7 +275,8 @@ class NoteSyncMixin:
             self.update_note_sync_panel('노트 폴더 동기화 보류 · 큰 변경은 다음 실행에서 확인합니다.')
             return
         if plan['blocked'] == 'missing':
-            text = f"ComfyUI 노트 폴더에서 연결된 노트 파일 {plan['archives']:,}개가 사라졌습니다."
+            missing_count = plan.get('missing', plan['archives'])
+            text = f"ComfyUI 노트 폴더에서 연결된 노트 파일 {missing_count:,}개가 사라졌습니다."
             info = ('드라이브가 분리됐거나 폴더를 옮겼다면 일시 중지하세요.\n'
                     'ComfyUI에서 지운 것이 맞다면 앱 노트를 보관함으로 옮깁니다. 내용과 이력은 남습니다.')
             accept = '보관함으로 옮기고 동기화'
@@ -327,6 +335,10 @@ class NoteSyncMixin:
         self.start_note_sync_job(work, done, quiet=False)
 
     def connect_note_folder(self, folder):
+        folder = str(folder or '').strip()
+        if not folder or not Path(folder).is_dir():
+            self.error('ComfyUI 노트 폴더를 찾을 수 없습니다. 폴더 경로를 확인하세요.')
+            return
         if self.note_sync_job is not None:
             self.error('노트 폴더 동기화가 진행 중입니다. 잠시 후 설정에서 다시 켜세요.')
             return
@@ -551,4 +563,4 @@ class NoteSyncMixin:
     def empty_note_sync_report(plan):
         return {'folder': plan['folder'], 'written': 0, 'moved': 0, 'trashed': 0, 'linked': 0, 'imported': [], 'updated': [],
                 'archived': [], 'skipped': 0, 'failed': [], 'conflicts': plan['conflicts'], 'problems': plan['problems'],
-                'deferred': plan['deferred']}
+                'deferred': plan['deferred'], 'ignored': plan.get('ignored', {})}

@@ -31,6 +31,12 @@ class CoreTests(unittest.TestCase):
         self.assertIn('sea',info['positive']);self.assertIn('XML:com.adobe.xmp',info['raw'])
     def test_empty_metadata_not_inferred(self):
         info=inspect_image(self.png({}));self.assertEqual(info['positive'],'');self.assertEqual(info['negative'],'')
+    def test_generic_input_metadata_not_treated_as_source_prompt(self):
+        info=inspect_image(self.png({'meta':{'input':'scan-001.tif','output':'final.png'}}))
+        self.assertEqual(info['positive'],'');self.assertEqual(info['negative'],'')
+        self.assertIn('확인하지 못했습니다',info['source'])
+        info2=inspect_image(self.png({'input':'raw-capture.dng'}))
+        self.assertEqual(info2['positive'],'')
     def test_corrupt_file(self):
         p=self.root/'bad.png';p.write_bytes(b'not an image')
         with self.assertRaises(Exception):inspect_image(p)
@@ -62,5 +68,9 @@ class CoreTests(unittest.TestCase):
         self.assertNotEqual(saved,p);self.assertEqual(fingerprint(p),before);self.assertTrue(Path(str(saved)+'.bmk.json').is_file())
     def test_weight_conversion(self):
         conv=BMKPromptSyntaxConverter();self.assertIn('(red hair:1.2)',conv.convert('1.2::red hair::','NovelAI → ComfyUI',1.5,False)[0])
+        self.assertEqual(conv.convert('(flat color:-6), \\||/, \\m/, rem_\\(re:zero\\), :\\(','ComfyUI → NovelAI',1.5,False)[0],'-6::flat color::, \\||/, \\m/, rem_(re:zero), :(')
+        self.assertEqual(conv.convert('(rem_\\(re:zero\\):1.2), (boost:7.5)','ComfyUI → NovelAI',1.5,False)[0],'1.2::rem_(re:zero)::, 7.5::boost::')
+        self.assertEqual(conv.convert('(flat color:-12)','ComfyUI → Anima',1.5,False)[0],'(flat color:-18.0)')
+        self.assertEqual(conv.convert('(flat color:-18.0)','Anima → ComfyUI',1.5,False)[0],'(flat color:-12.0)')
 
 if __name__=='__main__':unittest.main()

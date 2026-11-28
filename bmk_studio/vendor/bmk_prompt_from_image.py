@@ -150,7 +150,6 @@ _POS_LEAF_KEYS = frozenset(
         "char_caption",
         "caption",
         "description",
-        "input",
     }
 )
 

@@ -3,6 +3,20 @@ import argparse,hashlib,json,re,zipfile
 from pathlib import Path
 
 REQUIRED=('BMK-AI-Studio.exe','build-info.json','LICENSE','README.txt','THIRD_PARTY_NOTICES.md','DEPENDENCY_SOURCES.md')
+DENIED_TOP={'data','user','models','notes','cache','imagesample'}
+DENIED_ANYWHERE={'notes','bmk_notes','imagesample','note-sync-backups','folder-thumbnails','.trash'}
+PRIVATE_NAMES={'local-settings.json','data-location.json','.env','.bmk_meta.json','.bmk_param_presets.json'}
+PRIVATE_SUFFIXES={'.db','.onnx','.safetensors','.pt','.pth','.ckpt','.lnk','.log'}
+
+def _is_private_path(rel):
+    parts=[part.lower() for part in rel.parts]
+    dirs=parts[:-1];name=parts[-1]
+    if any(part in DENIED_ANYWHERE for part in dirs):return True
+    if parts[0] in DENIED_TOP:return True
+    if len(parts)>=2 and parts[0]=='_internal' and parts[1] in DENIED_TOP:return True
+    if len(dirs)>=2 and dirs[0]!='_internal' and any(part in DENIED_TOP for part in dirs):return True
+    if len(dirs)>=3 and dirs[:2]==['_internal','bmk_studio'] and any(part in DENIED_TOP for part in dirs[2:]):return True
+    return name in PRIVATE_NAMES or '.sqlite' in name or rel.suffix.lower() in PRIVATE_SUFFIXES
 
 def digest(path):
     with Path(path).open('rb') as stream:return hashlib.file_digest(stream,'sha256').hexdigest()
@@ -19,7 +33,7 @@ def inspect_bundle(folder):
         if path.is_symlink() or (hasattr(path,'is_junction') and path.is_junction()):raise ValueError('Links are not allowed')
         if not path.is_file():continue
         rel=path.relative_to(folder);name=path.name.lower()
-        if rel.parts[0].lower() in {'data','user','models','notes','cache','imagesample'} or name in {'local-settings.json','data-location.json','.env'} or '.sqlite' in name or path.suffix.lower() in {'.db','.onnx','.safetensors','.pt','.pth','.ckpt','.lnk','.log'}:
+        if _is_private_path(rel):
             raise ValueError('Private data, weights or logs in release: '+str(rel))
         if 'virtualkeyboard' in name or name=='qpdf.dll':raise ValueError('Excluded Qt plugin in release: '+str(rel))
         files.append({'path':rel.as_posix(),'bytes':path.stat().st_size,'sha256':digest(path)})

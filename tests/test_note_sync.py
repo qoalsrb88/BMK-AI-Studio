@@ -1,6 +1,6 @@
 import json,os,tempfile,unittest,zipfile
 from pathlib import Path
-from bmk_studio.core import Store
+from bmk_studio.core import Store,NOTE_IMPORT_MAX_BYTES
 from bmk_studio.note_sync import (NoteFolderSync,NoteSyncError,BASE_KEY,MASS_MISSING,encode,note_path,path_category,safe_name,title_for,
                                   forget_file_base,backup_folder,plan_question,report_summary)
 
@@ -219,6 +219,103 @@ class NoteSyncTests(unittest.TestCase):
             plan,report=self.sync();self.assertEqual(report['updated'],[nid]);self.assertEqual(self.store.note(nid)[1],'Hero')
             self.assertEqual(self.rows(),['c/hero.json']);self.assertEqual(self.store.db.execute('SELECT path FROM note_sync').fetchone()[0],'c/Hero.json')
             self.assert_quiet()
+
+    def test_empty_folder_path_is_rejected(self):
+        for blank in ('','   '):
+            engine=NoteFolderSync(self.store,blank)
+            self.assertTrue(engine.fresh())
+            self.assertRaises(NoteSyncError,engine.plan)
+
+    def test_existing_dot_tmp_file_is_preserved_on_write_and_race(self):
+        nid,=self.linked('hero')
+        stray=self.folder/'c'/'.hero.json.tmp'
+        stray.write_bytes(b'external recovery bytes')
+        self.store.save_note('hero',{'prompt':'updated','negative':'','notes':''},nid,'c')
+        plan,report=self.sync()
+        self.assertEqual(report['written'],1)
+        self.assertEqual(stray.read_bytes(),b'external recovery bytes')
+        # Also preserved when write_file loses a race (Changed).
+        self.store.save_note('hero',{'prompt':'updated 2','negative':'','notes':''},nid,'c')
+        engine=self.engine();plan=engine.plan()
+        node_write(self.folder/'c'/'hero.json',{**COMFY,'prompt':'comfy race'})
+        report=engine.apply(plan)
+        self.assertEqual((report['written'],report['skipped']),(0,1))
+        self.assertEqual(stray.read_bytes(),b'external recovery bytes')
+
+    def test_non_note_json_at_previously_linked_path_is_never_trashed(self):
+        nid,=self.linked('a')
+        self.store.archive_note(nid,True)
+        workflow=self.folder/'c'/'a.json'
+        mirror=self.folder/'c'/'a.txt'
+        workflow.write_text('{"nodes":[],"links":[]}',encoding='utf-8')
+        mirror.write_text('keep mirror',encoding='utf-8')
+        plan,report=self.sync()
+        self.assertEqual(report['conflicts'],[])
+        self.assertTrue(any('노트가 아닌' in p['reason'] for p in report['problems']))
+        self.assertEqual(workflow.read_text(encoding='utf-8'),'{"nodes":[],"links":[]}')
+        self.assertEqual(mirror.read_text(encoding='utf-8'),'keep mirror')
+        self.assertRaises(NoteSyncError,self.engine().resolve,nid,'c/a.json','app')
+        self.assertEqual(workflow.read_text(encoding='utf-8'),'{"nodes":[],"links":[]}')
+        self.assertEqual(mirror.read_text(encoding='utf-8'),'keep mirror')
+
+    def test_mass_missing_counts_edited_conflicts_toward_threshold(self):
+        for i in range(MASS_MISSING):node_write(self.folder/'많은'/f'n{i}.json',{**COMFY,'prompt':f'p{i}'})
+        self.sync()
+        first=self.entries()[('많은','n0')][0]
+        self.store.save_note('n0',{**COMFY,'prompt':'edited in app'},first,'많은')
+        for i in range(MASS_MISSING):(self.folder/'많은'/f'n{i}.json').unlink()
+        plan=self.engine().plan()
+        self.assertEqual(plan['blocked'],'missing')
+        self.assertEqual(plan['missing'],MASS_MISSING)
+        self.assertEqual(plan['archives'],MASS_MISSING-1)
+        self.assertEqual([c['kind'] for c in plan['conflicts']],['deleted'])
+
+    def test_large_valid_bmk_note_syncs_roundtrip_and_large_non_note_is_ignored(self):
+        big='x'*(NOTE_IMPORT_MAX_BYTES+4096)
+        nid=self.store.save_note('big',{'aaa_extra':big,'prompt':'p','negative':'n','notes':'memo'},category='c')
+        (self.folder/'c').mkdir(parents=True,exist_ok=True)
+        (self.folder/'c'/'huge_non_note.json').write_text(json.dumps({'data':big}),encoding='utf-8')
+        plan,report=self.sync()
+        self.assertEqual((report['written'],report['problems'],report['failed']),(1,[],[]))
+        self.assertIn('BMK 노트로 보기에 너무 큰 파일 (1MB 초과)',report['ignored'])
+        # Next sync must remain quiet (not stuck in problems) and accept ComfyUI edits.
+        self.assert_quiet()
+        node_write(self.folder/'c'/'big.json',{'aaa_extra':big,'prompt':'comfy big','negative':'n','notes':'memo'})
+        plan,report=self.sync()
+        self.assertEqual(report['updated'],[nid])
+        self.assertEqual(self.body(nid)['prompt'],'comfy big')
+        self.assert_quiet()
+
+    def test_unknown_field_with_class_type_syncs_normally(self):
+        node_write(self.folder/'c'/'preset.json',{'prompt':'bird','negative':'','notes':'','future':{'class_type':'preset'}})
+        plan,report=self.sync()
+        self.assertEqual(len(report['imported']),1)
+        self.assertEqual(report['ignored'],{})
+        nid=report['imported'][0]
+        self.assertEqual(self.body(nid)['future'],{'class_type':'preset'})
+        self.assert_quiet()
+
+    def test_bool_to_int_type_change_in_extra_field_updates_and_keeps_history(self):
+        nid=self.store.save_note('typed',{'prompt':'p','negative':'','notes':'','future':{'value':True}},category='c')
+        self.sync()
+        before_revs=len(self.store.revisions(nid))
+        node_write(self.folder/'c'/'typed.json',{'prompt':'p','negative':'','notes':'','future':{'value':1}})
+        plan,report=self.sync()
+        self.assertEqual(report['updated'],[nid])
+        stored=self.body(nid)['future']['value']
+        self.assertIs(type(stored),int)
+        self.assertEqual(stored,1)
+        self.assertEqual(len(self.store.revisions(nid)),before_revs+1)
+        self.assert_quiet()
+
+    def test_distinct_sharp_s_and_double_s_filenames_both_sync(self):
+        node_write(self.folder/'c'/'Straße.json',{**COMFY,'prompt':'sharp s'})
+        node_write(self.folder/'c'/'Strasse.json',{**COMFY,'prompt':'double s'})
+        plan,report=self.sync()
+        self.assertEqual(len(report['imported']),2)
+        self.assertEqual(report['problems'],[])
+        self.assertEqual(set(self.entries().keys()),{('c','Straße'),('c','Strasse')})
+        self.assert_quiet()
 
 import unittest.mock
 if __name__=='__main__':unittest.main()
