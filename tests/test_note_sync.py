@@ -373,10 +373,44 @@ class NoteSyncTests(unittest.TestCase):
         self.assertEqual(first['blocked'],'missing');self.assertEqual(first['archives'],0);self.assertEqual(len(first['conflicts']),MASS_MISSING)
         second=self.engine().plan(acknowledged_missing=first['missing_items'])
         self.assertIsNone(second['blocked']);self.assertEqual(len(second['conflicts']),MASS_MISSING)
-        # Another linked file disappearing re-triggers the guard.
+        # Reverting one deleted-conflict note back to last synced content turns it into archive -> must re-confirm.
+        n0=entries[('많은','n0')][0]
+        self.store.save_note('n0',{**COMFY,'prompt':'p0'},n0,'많은')
+        reverted=self.engine().plan(acknowledged_missing=first['missing_items'])
+        self.assertEqual(reverted['blocked'],'missing');self.assertEqual(reverted['archives'],1)
+        # Restore edit and verify a 21st missing file also re-triggers the guard.
+        self.store.save_note('n0',{**COMFY,'prompt':'edited 0'},n0,'많은')
         (self.folder/'많은'/f'n{MASS_MISSING}.json').unlink()
         third=self.engine().plan(acknowledged_missing=first['missing_items'])
         self.assertEqual(third['blocked'],'missing');self.assertEqual(third['missing'],MASS_MISSING+1)
+
+    def test_moved_file_onto_colliding_key_holds_archive_and_too_long_resolve_preserves_old_file(self):
+        import bmk_studio.note_sync as module
+        # Moving a linked file onto a colliding path key must hold archiving rather than archiving the note.
+        old_id,=self.linked('old')
+        node_write(self.folder/'c'/'a_other.json',{**COMFY,'prompt':'other'})
+        os.rename(self.folder/'c'/'old.json',self.folder/'c'/'moved.json')
+        real_key=module.path_key
+        def colliding(rel):
+            k=real_key(rel)
+            return 'c/moved.json' if k in ('c/a_other.json','c/moved.json') else k
+        with unittest.mock.patch.object(module,'path_key',colliding):
+            plan,report=self.sync()
+            self.assertEqual(report['archived'],[])
+            self.assertFalse(self.store.note(old_id)[4])
+            self.assertTrue(any('보관을 보류함' in p['reason'] for p in report['problems']))
+        # Resolving keep_app when the new target path exceeds 240 chars must fail before trashing the existing file.
+        nid,=self.linked('short')
+        node_write(self.folder/'c'/'short.json',{**COMFY,'prompt':'comfy edit'})
+        self.store.save_note('x'*250,{'prompt':'app edit','negative':'','notes':''},nid,'c')
+        self.assertRaises(NoteSyncError,self.engine().resolve,nid,'c/short.json','app')
+        self.assertEqual(self.file('c/short.json')['prompt'],'comfy edit')
+        self.assertTrue((self.folder/'c'/'short.txt').exists())
+        # write_file with expected=None must refuse to overwrite a concurrently created file atomically.
+        (self.folder/'c'/'race_new.json').write_text('{"nodes":[],"links":[]}',encoding='utf-8')
+        from bmk_studio.note_sync import Changed
+        self.assertRaises(Changed,self.engine().write_file,'c/race_new.json',b'{"prompt":"x","negative":"","notes":""}',None)
+        self.assertEqual((self.folder/'c'/'race_new.json').read_text(encoding='utf-8'),'{"nodes":[],"links":[]}')
 
 import unittest.mock
 if __name__=='__main__':unittest.main()

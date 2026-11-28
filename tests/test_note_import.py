@@ -102,10 +102,12 @@ class NoteImportTests(unittest.TestCase):
         write(self.folder/'big_workflow.json',{'nodes':[{'id':1,'blob':'x'*NOTE_IMPORT_MAX_BYTES}],'links':[],'prompt':'a','notes':'b'})
         non_str=write(self.folder/'big_non_string_prompt.json',{'prompt':{'huge':'x'*NOTE_IMPORT_MAX_BYTES},'negative':[1,2]})
         self.assertIsNotNone(large_non_note_reason(non_str))
+        mixed_invalid=write(self.folder/'big_mixed_invalid.json',{'prompt':{'huge':'x'*NOTE_IMPORT_MAX_BYTES},'negative':''})
+        with self.assertRaises(ValueError):large_non_note_reason(mixed_invalid)
         report=self.import_folder()
         self.assertEqual([self.store.note(item['id'])[1] for item in report['imported']],['big_note'])
         self.assertEqual(self.kinds(report),[('big_array.json','not_note'),('big_non_string_prompt.json','not_note'),('big_workflow.json','not_note')])
-        self.assertEqual(report['failed'],[])
+        self.assertEqual([Path(item['path']).name for item in report['failed']],['big_mixed_invalid.json'])
 
     def test_same_category_and_title_within_one_import_creates_one_note(self):
         write(self.folder/'a'/'dup.json',{**COMFY_NOTE,'_studio_category':'공통'});write(self.folder/'b'/'dup.json',{**COMFY_NOTE,'_studio_category':'공통','prompt':'other'})

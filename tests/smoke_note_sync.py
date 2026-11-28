@@ -106,6 +106,12 @@ w2.run_note_sync(manual=True);settle(w2)
 assert len(asked2)==1 and len(w2.note_sync_conflicts)==MASS_MISSING
 w2.run_note_sync(manual=True);settle(w2)
 assert len(asked2)==1 and len(w2.note_sync_conflicts)==MASS_MISSING
+# Turning sync off and reconnecting to the same folder records missing_items so next sync does not ask twice.
+w2.apply_note_sync_settings(str(folder),False);assert not w2.note_sync_poll.isActive() and not w2.note_sync_panel.isVisibleTo(w2)
+w2.apply_note_sync_settings(str(folder),True);settle(w2);w2.note_sync_poll.stop()
+assert len(asked2)==2 and len(w2.note_sync_conflicts)==MASS_MISSING
+w2.run_note_sync(manual=True);settle(w2)
+assert len(asked2)==2 and len(w2.note_sync_conflicts)==MASS_MISSING
 # Turning sync off keeps the links and stops the timers.
 w2.apply_note_sync_settings(str(folder),False);assert not w2.note_sync_poll.isActive() and not w2.note_sync_panel.isVisibleTo(w2)
 assert w2.store.state(SETTINGS_KEY)=={'folder':str(folder),'enabled':False}

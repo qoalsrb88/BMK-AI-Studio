@@ -4,7 +4,24 @@ from pathlib import Path
 
 REQUIRED=('BMK-AI-Studio.exe','build-info.json','LICENSE','README.txt','THIRD_PARTY_NOTICES.md','DEPENDENCY_SOURCES.md')
 DENIED_DIRS={'data','user','models','notes','cache','imagesample','bmk_notes','note-sync-backups','folder-thumbnails','.trash'}
-RUNTIME_DATA_MODEL_PKGS={'timm','torch','torchvision','tokenizers','onnxruntime','numpy','pyside6','sympy','third_party_licenses'}
+ALLOWED_RUNTIME_PREFIXES=(
+    ('_internal','timm','data'),
+    ('_internal','timm','models'),
+    ('_internal','torch','utils','data'),
+    ('_internal','torch','distributed','elastic','utils','data'),
+    ('_internal','torch','include','torch','csrc','api','include','torch','data'),
+    ('_internal','torch','testing','_internal','data'),
+    ('_internal','torchvision','models'),
+    ('_internal','tokenizers','models'),
+    ('_internal','onnxruntime','transformers','models'),
+    ('_internal','numpy','_core','tests','data'),
+    ('_internal','numpy','core','tests','data'),
+    ('_internal','numpy','lib','tests','data'),
+    ('_internal','numpy','random','tests','data'),
+    ('_internal','numpy','typing','tests','data'),
+    ('_internal','pyside6','qml','qtqml','models'),
+    ('_internal','sympy','utilities','mathml','data'),
+)
 PRIVATE_NAMES={'local-settings.json','data-location.json','.env','.bmk_meta.json','.bmk_param_presets.json'}
 PRIVATE_SUFFIXES={'.db','.onnx','.safetensors','.pt','.pth','.ckpt','.lnk','.log'}
 
@@ -16,7 +33,8 @@ def _is_private_path(rel):
     if len(parts)>=2 and parts[0]=='_internal' and parts[1] in DENIED_DIRS:return True
     for i,part in enumerate(dirs):
         if part not in DENIED_DIRS:continue
-        if part in ('data','models') and i>=2 and dirs[0]=='_internal' and dirs[1] in RUNTIME_DATA_MODEL_PKGS:continue
+        if part in ('data','models') and (tuple(dirs[:i+1]) in ALLOWED_RUNTIME_PREFIXES or (i>=3 and tuple(dirs[:2])==('_internal','third_party_licenses'))):
+            continue
         return True
     return False
 

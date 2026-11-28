@@ -377,6 +377,8 @@ class NoteSyncMixin:
             def enable():
                 self.store.state(SETTINGS_KEY, {'folder': folder, 'enabled': True})
                 self.note_sync_paused = False
+                if plan.get('missing_items'):
+                    self.note_sync_ack_missing.update(plan['missing_items'])
                 self.note_sync_poll.start()
             self.apply_note_sync_plan(plan, backup=True, then=enable)
         self.statusBar().showMessage('ComfyUI 노트 폴더를 확인하는 중…')

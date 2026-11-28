@@ -473,6 +473,7 @@ class NoteFolderSync:
 
         # 3. Linked files gone from their place: renamed or moved in ComfyUI (same bytes elsewhere), else deleted.
         loose = {}
+        collision_hashes = {}
         if missing:
             for key, entry in files.items():
                 if key in claimed or key in linked:
@@ -481,6 +482,14 @@ class NoteFolderSync:
                     loose.setdefault(entry.digest(), []).append(key)
                 except (OSError, ValueError):
                     pass
+            for rels in collisions.values():
+                for rel in rels:
+                    try:
+                        with (self.root / rel).open('rb') as stream:
+                            hashed = hashlib.file_digest(stream, 'sha256').hexdigest()
+                        collision_hashes.setdefault(hashed, []).append(rel)
+                    except OSError:
+                        pass
         wanted = Counter(row['file_hash'] for _, row in missing)
         archives = 0
         missing_items = []
@@ -499,14 +508,17 @@ class NoteFolderSync:
                                     'title': title_for(entry.rel, note.title), 'category': category_for(entry.rel, note.category)})
                 else:
                     conflict('both', note, entry.rel)
+            elif row['file_hash'] in collision_hashes:
+                problems.append({'title': note.title, 'path': row['path'],
+                                 'reason': f'이동된 파일 후보가 경로 키 충돌({", ".join(collision_hashes[row["file_hash"]])})에 있어 보관을 보류함 · 파일 이름을 정리하세요'})
             elif note.archived:
-                missing_items.append((note.id, row['path']))
+                missing_items.append((note.id, row['path'], 'unlink'))
                 actions.append({'op': 'unlink', 'note_id': note.id})
             elif note.hash != row['doc_hash'] or (note.title, note.category) != (row['title'], row['category']):
-                missing_items.append((note.id, row['path']))
+                missing_items.append((note.id, row['path'], 'deleted'))
                 conflict('deleted', note, row['path'])
             else:
-                missing_items.append((note.id, row['path']))
+                missing_items.append((note.id, row['path'], 'archive'))
                 actions.append({'op': 'archive', 'note_id': note.id, 'path': row['path'], 'app': note.state()})
                 archives += 1
 
@@ -766,6 +778,15 @@ class NoteFolderSync:
                 os.fsync(handle.fileno())
             def replace():
                 # Checked again before every attempt: ComfyUI may save while the file is briefly locked.
+                if expected is None:
+                    try:
+                        if os.name == 'nt':
+                            os.rename(temp, path)  # atomic no-overwrite on Windows
+                        else:
+                            os.link(temp, path)
+                    except FileExistsError:
+                        raise Changed()
+                    return
                 if self.current_hash(path) != expected:
                     raise Changed()
                 os.replace(temp, path)
@@ -892,6 +913,8 @@ class NoteFolderSync:
         target = note_path(note.title, note.category)
         if path_key(target) in others:
             raise NoteSyncError('같은 파일 이름을 쓰는 다른 노트가 있습니다. 노트 이름이나 분류를 바꾸세요.')
+        if self.too_long(target):
+            raise NoteSyncError(f'경로가 {MAX_ABS_PATH}자를 넘습니다: {target}')
         replaced = [rel for rel in unique_paths(olds + [target]) if path_key(rel) not in others and self.abs(rel).exists()]
         verified = {rel: self.replaceable(rel, own) for rel in replaced}  # check every file before moving any
         for rel in replaced:
@@ -952,6 +975,9 @@ def plan_question(plan):
              f"앱 → 폴더 내용 변경: {sum(1 for a in plan['actions'] if a['op'] == 'write' and a['expected'] is not None):,}개 / 이동: {counts.get('move', 0):,}개",
              f"폴더에서 사라져 보관함으로: {counts.get('archive', 0):,}개 / 휴지통(.trash)으로: {counts.get('trash', 0):,}개",
              f"충돌 (어느 쪽도 바꾸지 않음): {len(plan['conflicts']):,}개"]
+    if plan.get('missing', 0) > plan.get('archives', 0):
+        deleted_conflicts = sum(1 for item in plan['conflicts'] if item['kind'] == 'deleted')
+        lines.append(f"폴더에서 사라진 연결 파일: {plan['missing']:,}개 (보관함으로 {plan['archives']:,}개 · 편집 충돌 유지 {deleted_conflicts:,}개)")
     if plan['problems']:
         lines.append(f"건너뜀: {len(plan['problems']):,}개 (경로 길이·읽기 오류 등)")
     if folders:

@@ -13,6 +13,7 @@ class ReleasePackageTests(unittest.TestCase):
         for rel in ('local-settings.json','private.sqlite3','model.onnx','_internal/notes/작업.json','_internal/data/user.json',
                     '_internal/user/profile.json','_internal/staging/user/profile.json','_internal/staging/cache/c.json',
                     '_internal/staging/data/secret.json','_internal/staging/models/m.json','_internal/timm/user/secret.json',
+                    '_internal/torch/staging/data/session.json','_internal/timm/sub/models/leak.json',
                     '_internal/bmk_studio/data/x.json','_internal/pkg/notes/x.json',
                     '_internal/pkg/.trash/x.json','_internal/pkg/.bmk_meta.json','licenses/data/secret.json'):
             path=self.bundle/rel;path.parent.mkdir(parents=True,exist_ok=True);path.write_text('private',encoding='utf-8')
