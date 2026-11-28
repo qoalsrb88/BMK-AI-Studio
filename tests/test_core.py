@@ -69,8 +69,8 @@ class CoreTests(unittest.TestCase):
     def test_weight_conversion(self):
         conv=BMKPromptSyntaxConverter();self.assertIn('(red hair:1.2)',conv.convert('1.2::red hair::','NovelAI → ComfyUI',1.5,False)[0])
         self.assertEqual(conv.convert('(flat color:-6), \\||/, \\m/, rem_\\(re:zero\\), :\\(','ComfyUI → NovelAI',1.5,False)[0],'-6::flat color::, \\||/, \\m/, rem_(re:zero), :(')
-        self.assertEqual(conv.convert('(rem_\\(re:zero\\):1.2), (boost:7.5)','ComfyUI → NovelAI',1.5,False)[0],'1.2::rem_(re:zero)::, 7.5::boost::')
-        self.assertEqual(conv.convert('(flat color:-12)','ComfyUI → Anima',1.5,False)[0],'(flat color:-18.0)')
-        self.assertEqual(conv.convert('(flat color:-18.0)','Anima → ComfyUI',1.5,False)[0],'(flat color:-12.0)')
+        self.assertEqual(conv.convert('(rem_\\(re:zero\\):1.2), (boost:7.5), (cat:2.), (dog:.5)','ComfyUI → NovelAI',1.5,False)[0],'1.2::rem_(re:zero)::, 7.5::boost::, 2::cat::, 0.5::dog::')
+        self.assertEqual(conv.convert('(flat color:-12), :\\(, (cat:2), (:\\(:2), (dog:2.)','ComfyUI → Anima',1.5,False)[0],'(flat color:-18.0), :\\(, (cat:3.0), (:\\(:3.0), (dog:3.0)')
+        self.assertEqual(conv.convert('(flat color:-18.0), rem_\\(re:zero\\), (cat:3.0)','Anima → ComfyUI',1.5,False)[0],'(flat color:-12.0), rem_\\(re:zero\\), (cat:2.0)')
 
 if __name__=='__main__':unittest.main()

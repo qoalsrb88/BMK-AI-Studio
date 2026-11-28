@@ -94,14 +94,17 @@ class NoteImportTests(unittest.TestCase):
         self.assertEqual(self.kinds(self.store.import_note_files([self.folder/'typed.json'],self.folder)),[('typed.json','conflict')])
 
     def test_large_valid_bmk_note_is_imported_while_large_non_note_is_skipped(self):
+        from bmk_studio.core import large_non_note_reason
         # Put a >1 MiB field with escaped quotes and backslashes BEFORE prompt/negative.
         blob='a\\"b\\\\c'*(NOTE_IMPORT_MAX_BYTES//6+1000)
         write(self.folder/'캐릭터'/'big_note.json',{'aaa_blob':blob,'prompt':'1girl','negative':'lowres','notes':'ok'})
         write(self.folder/'big_array.json',['x'*1024]*(NOTE_IMPORT_MAX_BYTES//512))
         write(self.folder/'big_workflow.json',{'nodes':[{'id':1,'blob':'x'*NOTE_IMPORT_MAX_BYTES}],'links':[],'prompt':'a','notes':'b'})
+        non_str=write(self.folder/'big_non_string_prompt.json',{'prompt':{'huge':'x'*NOTE_IMPORT_MAX_BYTES},'negative':[1,2]})
+        self.assertIsNotNone(large_non_note_reason(non_str))
         report=self.import_folder()
         self.assertEqual([self.store.note(item['id'])[1] for item in report['imported']],['big_note'])
-        self.assertEqual(self.kinds(report),[('big_array.json','not_note'),('big_workflow.json','not_note')])
+        self.assertEqual(self.kinds(report),[('big_array.json','not_note'),('big_non_string_prompt.json','not_note'),('big_workflow.json','not_note')])
         self.assertEqual(report['failed'],[])
 
     def test_same_category_and_title_within_one_import_creates_one_note(self):

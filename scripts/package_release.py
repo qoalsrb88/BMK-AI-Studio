@@ -3,20 +3,22 @@ import argparse,hashlib,json,re,zipfile
 from pathlib import Path
 
 REQUIRED=('BMK-AI-Studio.exe','build-info.json','LICENSE','README.txt','THIRD_PARTY_NOTICES.md','DEPENDENCY_SOURCES.md')
-DENIED_TOP={'data','user','models','notes','cache','imagesample'}
-DENIED_ANYWHERE={'notes','bmk_notes','imagesample','note-sync-backups','folder-thumbnails','.trash'}
+DENIED_DIRS={'data','user','models','notes','cache','imagesample','bmk_notes','note-sync-backups','folder-thumbnails','.trash'}
+RUNTIME_DATA_MODEL_PKGS={'timm','torch','torchvision','tokenizers','onnxruntime','numpy','pyside6','sympy','third_party_licenses'}
 PRIVATE_NAMES={'local-settings.json','data-location.json','.env','.bmk_meta.json','.bmk_param_presets.json'}
 PRIVATE_SUFFIXES={'.db','.onnx','.safetensors','.pt','.pth','.ckpt','.lnk','.log'}
 
 def _is_private_path(rel):
     parts=[part.lower() for part in rel.parts]
     dirs=parts[:-1];name=parts[-1]
-    if any(part in DENIED_ANYWHERE for part in dirs):return True
-    if parts[0] in DENIED_TOP:return True
-    if len(parts)>=2 and parts[0]=='_internal' and parts[1] in DENIED_TOP:return True
-    if len(dirs)>=2 and dirs[0]!='_internal' and any(part in DENIED_TOP for part in dirs):return True
-    if len(dirs)>=3 and dirs[:2]==['_internal','bmk_studio'] and any(part in DENIED_TOP for part in dirs[2:]):return True
-    return name in PRIVATE_NAMES or '.sqlite' in name or rel.suffix.lower() in PRIVATE_SUFFIXES
+    if name in PRIVATE_NAMES or '.sqlite' in name or rel.suffix.lower() in PRIVATE_SUFFIXES:return True
+    if parts[0] in DENIED_DIRS:return True
+    if len(parts)>=2 and parts[0]=='_internal' and parts[1] in DENIED_DIRS:return True
+    for i,part in enumerate(dirs):
+        if part not in DENIED_DIRS:continue
+        if part in ('data','models') and i>=2 and dirs[0]=='_internal' and dirs[1] in RUNTIME_DATA_MODEL_PKGS:continue
+        return True
+    return False
 
 def digest(path):
     with Path(path).open('rb') as stream:return hashlib.file_digest(stream,'sha256').hexdigest()

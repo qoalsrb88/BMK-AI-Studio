@@ -78,6 +78,7 @@ class NoteSyncMixin:
         self.note_sync_conflicts = []
         self.note_sync_problems = []
         self.note_sync_touched = set()  # notes the app saved while a sync job ran
+        self.note_sync_ack_missing = set()  # (note_id, path) disappearances already acknowledged this session
         self.note_sync_timer = QTimer(self)
         self.note_sync_timer.setSingleShot(True)
         self.note_sync_timer.setInterval(DEBOUNCE_MS)
@@ -169,6 +170,7 @@ class NoteSyncMixin:
             self.note_sync_timer.stop()
             self.note_sync_poll.stop()
             self.note_sync_conflicts, self.note_sync_problems = [], []
+            self.note_sync_ack_missing.clear()
         self.update_note_sync_panel()
 
     # ---- jobs --------------------------------------------------------------------------------------------
@@ -244,6 +246,7 @@ class NoteSyncMixin:
         self.flush_note_editor()  # the open editor's last keystrokes go to the database first
         self.note_sync_timer.stop()
         folder, root, cache = self.note_sync_config()['folder'], self.store.root, self.note_sync_cache
+        ack_missing = set(self.note_sync_ack_missing)
 
         def work():
             store = Store(root)
@@ -251,7 +254,7 @@ class NoteSyncMixin:
                 engine = NoteFolderSync(store, folder, cache)
                 if engine.fresh():
                     return {'unconnected': True}
-                plan = engine.plan()
+                plan = engine.plan(acknowledged_missing=ack_missing)
                 if plan['blocked']:
                     return {'blocked': plan}
                 return engine.apply(plan)
@@ -277,14 +280,21 @@ class NoteSyncMixin:
         if plan['blocked'] == 'missing':
             missing_count = plan.get('missing', plan['archives'])
             text = f"ComfyUI 노트 폴더에서 연결된 노트 파일 {missing_count:,}개가 사라졌습니다."
-            info = ('드라이브가 분리됐거나 폴더를 옮겼다면 일시 중지하세요.\n'
-                    'ComfyUI에서 지운 것이 맞다면 앱 노트를 보관함으로 옮깁니다. 내용과 이력은 남습니다.')
-            accept = '보관함으로 옮기고 동기화'
+            if plan['archives']:
+                info = ('드라이브가 분리됐거나 폴더를 옮겼다면 일시 중지하세요.\n'
+                        'ComfyUI에서 지운 것이 맞다면 앱 노트를 보관함으로 옮깁니다. 내용과 이력은 남습니다.')
+                accept = '보관함으로 옮기고 동기화'
+            else:
+                info = ('드라이브가 분리됐거나 폴더를 옮겼다면 일시 중지하세요.\n'
+                        '앱에서도 고친 노트는 자동으로 보관하지 않고 충돌 목록에 남깁니다.')
+                accept = '충돌로 남기고 동기화'
         else:
             text = f"ComfyUI 노트 폴더에 새 노트 {plan['counts'].get('import', 0):,}개가 있습니다."
             info = '앱에 새 노트로 가져옵니다. 폴더 위치와 개수를 확인하세요.'
             accept = '가져오고 동기화'
         if self.ask_note_sync(text, info + '\n\n' + plan_question(plan), accept, plan, '일시 중지'):
+            if plan['blocked'] == 'missing':
+                self.note_sync_ack_missing.update(plan.get('missing_items', ()))
             self.apply_note_sync_plan(plan)
         else:
             self.note_sync_paused = True
@@ -345,6 +355,7 @@ class NoteSyncMixin:
         self.flush_note_editor()
         root = self.store.root
         self.note_sync_cache = {}
+        self.note_sync_ack_missing.clear()
         cache = self.note_sync_cache
 
         def scan():
@@ -375,6 +386,8 @@ class NoteSyncMixin:
     def note_sync_done(self, report):
         self.note_sync_conflicts = report['conflicts']
         self.note_sync_problems = report['problems']
+        if 'missing_items' in report:
+            self.note_sync_ack_missing &= set(report['missing_items'])
         changed = set(report['imported']) | set(report['updated']) | set(report['archived'])
         if changed:
             self.refresh_notes()
@@ -530,6 +543,7 @@ class NoteSyncMixin:
     def resolve_note_sync(self, items, keep):
         self.flush_note_editor()
         folder, root, cache = self.note_sync_config()['folder'], self.store.root, self.note_sync_cache
+        ack_missing = set(self.note_sync_ack_missing)
 
         def work():
             store = Store(root)
@@ -541,7 +555,7 @@ class NoteSyncMixin:
                         engine.resolve(item['note_id'], item.get('path'), keep)
                     except Exception as exc:
                         errors.append(f"{item['title']}: {exc}")
-                plan = engine.plan()
+                plan = engine.plan(acknowledged_missing=ack_missing)
                 report = engine.apply(plan) if not plan['blocked'] else {**self.empty_note_sync_report(plan), 'blocked': True}
                 report['resolve_errors'] = errors
                 report['resolved'] = [item['note_id'] for item in items]
@@ -563,4 +577,4 @@ class NoteSyncMixin:
     def empty_note_sync_report(plan):
         return {'folder': plan['folder'], 'written': 0, 'moved': 0, 'trashed': 0, 'linked': 0, 'imported': [], 'updated': [],
                 'archived': [], 'skipped': 0, 'failed': [], 'conflicts': plan['conflicts'], 'problems': plan['problems'],
-                'deferred': plan['deferred'], 'ignored': plan.get('ignored', {})}
+                'deferred': plan['deferred'], 'ignored': plan.get('ignored', {}), 'missing_items': plan.get('missing_items', [])}

@@ -317,5 +317,66 @@ class NoteSyncTests(unittest.TestCase):
         self.assertEqual(set(self.entries().keys()),{('c','Straße'),('c','Strasse')})
         self.assert_quiet()
 
+    def test_path_key_collision_holds_linked_note_without_cross_contamination(self):
+        import bmk_studio.note_sync as module
+        nid=self.store.save_note('hero',{'prompt':'original','negative':'','notes':''},category='c')
+        self.sync()
+        node_write(self.folder/'c'/'a_intruder.json',{**COMFY,'prompt':'intruder'})
+        # Simulate a case-sensitive folder where 'Hero.json' (sorting first) collides with linked 'hero.json'.
+        real_key=module.path_key
+        def colliding_key(rel):
+            k=real_key(rel)
+            return 'c/hero.json' if k in ('c/a_intruder.json','c/hero.json') else k
+        with unittest.mock.patch.object(module,'path_key',colliding_key):
+            plan,report=self.sync()
+            self.assertEqual(report['updated'],[]);self.assertEqual(report['archived'],[]);self.assertEqual(report['imported'],[])
+            self.assertEqual(self.body(nid)['prompt'],'original')
+            self.assertTrue(any('경로 키가 겹치는 파일' in p['reason'] for p in report['problems']))
+            # A new unlinked note targeting the colliding key must also be held back rather than written.
+            self.store.save_note('a_intruder',{'prompt':'app new','negative':'','notes':''},category='c')
+            plan2,report2=self.sync()
+            self.assertEqual(report2['written'],0)
+            self.assertEqual(self.file('c/a_intruder.json')['prompt'],'intruder')
+
+    def test_resolve_keep_app_blocks_toctou_workflow_swap(self):
+        nid,=self.linked('a')
+        node_write(self.folder/'c'/'a.json',{**COMFY,'prompt':'comfy edit'})
+        self.store.save_note('a',{'prompt':'app edit','negative':'','notes':''},nid,'c')
+        self.sync()
+        engine=self.engine();real_rep=engine.replaceable
+        workflow=self.folder/'c'/'a.json';mirror=self.folder/'c'/'a.txt'
+        mirror.write_text('keep mirror',encoding='utf-8')
+        def swap_after_check(rel,own=None):
+            h=real_rep(rel,own)
+            workflow.write_text('{"nodes":[],"links":[]}',encoding='utf-8')
+            return h
+        with unittest.mock.patch.object(engine,'replaceable',swap_after_check):
+            self.assertRaises(NoteSyncError,engine.resolve,nid,'c/a.json','app')
+        self.assertEqual(workflow.read_text(encoding='utf-8'),'{"nodes":[],"links":[]}')
+        self.assertEqual(mirror.read_text(encoding='utf-8'),'keep mirror')
+        # Also verify archived note keep-app TOCTOU protection.
+        node_write(workflow,{**COMFY,'prompt':'comfy edit 2'})
+        self.store.archive_note(nid,True)
+        with unittest.mock.patch.object(engine,'replaceable',swap_after_check):
+            self.assertRaises(NoteSyncError,engine.resolve,nid,'c/a.json','app')
+        self.assertEqual(workflow.read_text(encoding='utf-8'),'{"nodes":[],"links":[]}')
+
+    def test_acknowledged_mass_missing_conflicts_do_not_repeat_block_until_new_missing(self):
+        for i in range(MASS_MISSING+1):node_write(self.folder/'많은'/f'n{i}.json',{**COMFY,'prompt':f'p{i}'})
+        self.sync()
+        entries=self.entries()
+        for i in range(MASS_MISSING):
+            nid=entries[('많은',f'n{i}')][0]
+            self.store.save_note(f'n{i}',{**COMFY,'prompt':f'edited {i}'},nid,'많은')
+            (self.folder/'많은'/f'n{i}.json').unlink()
+        first=self.engine().plan()
+        self.assertEqual(first['blocked'],'missing');self.assertEqual(first['archives'],0);self.assertEqual(len(first['conflicts']),MASS_MISSING)
+        second=self.engine().plan(acknowledged_missing=first['missing_items'])
+        self.assertIsNone(second['blocked']);self.assertEqual(len(second['conflicts']),MASS_MISSING)
+        # Another linked file disappearing re-triggers the guard.
+        (self.folder/'많은'/f'n{MASS_MISSING}.json').unlink()
+        third=self.engine().plan(acknowledged_missing=first['missing_items'])
+        self.assertEqual(third['blocked'],'missing');self.assertEqual(third['missing'],MASS_MISSING+1)
+
 import unittest.mock
 if __name__=='__main__':unittest.main()

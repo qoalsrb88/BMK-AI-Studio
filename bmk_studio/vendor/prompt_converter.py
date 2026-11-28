@@ -75,7 +75,7 @@ def _convert_comfyui_to_nai_body(comfyui_prompt: str) -> str:
                 weight = 1.1
                 tags_str = content
                 weight_match = re.search(
-                    r":([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*$", content
+                    r":([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*$", content
                 )
                 if weight_match:
                     weight = float(weight_match.group(1))
@@ -318,15 +318,22 @@ def _convert_comfyui_anima_core(
     while i < len(text):
         char = text[i]
 
-        if char == "(":
-            is_escaped_paren = i > 0 and text[i - 1] == "\\"
+        if char == "\\" and i + 1 < len(text) and text[i + 1] in ("(", ")"):
+            current.append(text[i : i + 2])
+            i += 2
+            continue
 
+        if char == "(":
             i += 1
             balance = 1
             content_chars: List[str] = []
 
             while i < len(text) and balance > 0:
                 inner = text[i]
+                if inner == "\\" and i + 1 < len(text) and text[i + 1] in ("(", ")"):
+                    content_chars.append(text[i : i + 2])
+                    i += 2
+                    continue
                 if inner == "(":
                     balance += 1
                 elif inner == ")":
@@ -338,12 +345,6 @@ def _convert_comfyui_anima_core(
 
             content = "".join(content_chars)
 
-            if is_escaped_paren:
-                # \(...\) 리터럴 괄호는 그대로 보존. current의 마지막 '\\'와
-                # content 끝의 '\\'는 그대로 두고 닫는 ')'만 합쳐서 추가한다.
-                current.append(f"({content})")
-                continue
-
             current_str = "".join(current).strip()
             if current_str:
                 parts.append(_convert_loose(current_str))
@@ -353,7 +354,7 @@ def _convert_comfyui_anima_core(
                 weight: Optional[float] = None
                 tags_str = content
                 weight_match = re.search(
-                    r":([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*$", content
+                    r":([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*$", content
                 )
                 if weight_match:
                     weight = float(weight_match.group(1))

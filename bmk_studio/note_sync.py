@@ -268,9 +268,9 @@ class NoteFolderSync:
         if not self._folder_text or not self.root.is_dir():
             raise NoteSyncError(f'노트 폴더를 찾을 수 없습니다: {self._folder_text or "(비어 있음)"}\n드라이브 연결과 설정의 폴더 경로를 확인하세요.')
 
-    def scan(self, problems=None):
+    def scan(self, problems=None, collisions=None):
         """Note files by OS-normalized path key. Like the node: dot folders/files are hidden and the root holds no notes."""
-        files, top = {}, os.fspath(self.root)
+        files, seen, top = {}, {}, os.fspath(self.root)
         for current, dirs, names in os.walk(top):
             dirs[:] = sorted(name for name in dirs if not name.startswith('.'))
             if current == top:
@@ -285,12 +285,20 @@ class NoteFolderSync:
                     continue
                 rel = path.relative_to(self.root).as_posix()
                 key = path_key(rel)
-                if key in files:
-                    if problems is not None:
-                        problems.append({'title': None, 'path': rel,
-                                         'reason': f'다른 파일({files[key].rel})과 경로 키가 겹쳐 건너뜀 · 파일 이름을 바꾸세요'})
+                if key in seen:
+                    seen[key].append(rel)
+                    files.pop(key, None)
                     continue
+                seen[key] = [rel]
                 files[key] = Entry(self.root, rel, stat, self.cache)
+        for key, rels in seen.items():
+            if len(rels) > 1:
+                if collisions is not None:
+                    collisions[key] = list(rels)
+                if problems is not None:
+                    joined = ', '.join(rels)
+                    problems.append({'title': None, 'path': rels[0],
+                                     'reason': f'경로 키가 겹치는 파일({joined})이 있어 동기화에서 보류함 · 파일 이름을 바꾸세요'})
         return files
 
     def abs(self, rel):
@@ -309,12 +317,13 @@ class NoteFolderSync:
             return None
 
     # ---- planning (reads only) ---------------------------------------------------------------------------
-    def plan(self):
+    def plan(self, acknowledged_missing=None):
         self.check_root()
         fresh = self.fresh()
         rows = self.rows()
         notes, problems = self.notes()
-        files = self.scan(problems)
+        collisions = {}
+        files = self.scan(problems, collisions)
         actions, conflicts = [], []
         deferred = 0
         ignored = Counter()
@@ -350,6 +359,12 @@ class NoteFolderSync:
                 actions.append({'op': 'unlink', 'note_id': nid})
                 continue
             key = path_key(row['path'])
+            if key in collisions:
+                claimed.add(key)
+                owner[key] = nid
+                problems.append({'title': note.title, 'path': row['path'],
+                                 'reason': f'경로 키가 겹치는 파일({", ".join(collisions[key])})이 있어 변경을 보류함 · 파일 이름을 바꾸세요'})
+                continue
             entry = files.get(key)
             if entry is None:
                 missing.append((note, row))
@@ -433,6 +448,9 @@ class NoteFolderSync:
             key, tkey = path_key(row['path']), path_key(target)
             if self.too_long(target):
                 problems.append({'title': note.title, 'path': target, 'reason': f'경로가 {MAX_ABS_PATH}자를 넘어 옮기지 않음 · 이름이나 분류를 줄이세요'})
+            elif tkey in collisions:
+                problems.append({'title': note.title, 'path': target,
+                                 'reason': f'경로 키가 겹치는 파일({", ".join(collisions[tkey])})이 있어 옮기지 않음 · 파일 이름을 정리하세요'})
             elif tkey != key and tkey in vacating:
                 if swapping(key):
                     conflict('swap', note, row['path'])
@@ -465,7 +483,7 @@ class NoteFolderSync:
                     pass
         wanted = Counter(row['file_hash'] for _, row in missing)
         archives = 0
-        missing_count = 0
+        missing_items = []
         for note, row in missing:
             candidates = loose.get(row['file_hash'], [])
             if len(candidates) == 1 and wanted[row['file_hash']] == 1 and candidates[0] not in owner:
@@ -482,13 +500,13 @@ class NoteFolderSync:
                 else:
                     conflict('both', note, entry.rel)
             elif note.archived:
-                missing_count += 1
+                missing_items.append((note.id, row['path']))
                 actions.append({'op': 'unlink', 'note_id': note.id})
             elif note.hash != row['doc_hash'] or (note.title, note.category) != (row['title'], row['category']):
-                missing_count += 1
+                missing_items.append((note.id, row['path']))
                 conflict('deleted', note, row['path'])
             else:
-                missing_count += 1
+                missing_items.append((note.id, row['path']))
                 actions.append({'op': 'archive', 'note_id': note.id, 'path': row['path'], 'app': note.state()})
                 archives += 1
 
@@ -501,6 +519,10 @@ class NoteFolderSync:
             tkey = path_key(target)
             if self.too_long(target):
                 problems.append({'title': note.title, 'path': target, 'reason': f'경로가 {MAX_ABS_PATH}자를 넘어 쓰지 않음 · 이름이나 분류를 줄이세요'})
+                continue
+            if tkey in collisions:
+                problems.append({'title': note.title, 'path': target,
+                                 'reason': f'경로 키가 겹치는 파일({", ".join(collisions[tkey])})이 있어 쓰지 않음 · 파일 이름을 정리하세요'})
                 continue
             if tkey in leaving:
                 wait(note, target)
@@ -547,21 +569,24 @@ class NoteFolderSync:
                 if not self.abs(parent.as_posix()).is_dir():
                     new_dirs[parent.as_posix()] += 1
         imports = counts['import']
+        missing_count = len(missing_items)
+        ack_missing = set(acknowledged_missing or ())
+        new_missing = [item for item in missing_items if item not in ack_missing]
         blocked = None
-        if missing_count >= MASS_MISSING:
+        if missing_count >= MASS_MISSING and new_missing:
             blocked = 'missing'
         elif imports >= NOTE_IMPORT_CONFIRM and not fresh:
             blocked = 'imports'
         return {'folder': str(self.root), 'fresh': fresh, 'actions': actions, 'conflicts': conflicts, 'problems': problems,
-                'counts': dict(counts), 'archives': archives, 'missing': missing_count, 'deferred': deferred,
-                'ignored': dict(ignored), 'new_dirs': dict(new_dirs), 'blocked': blocked, 'files': len(files)}
+                'counts': dict(counts), 'archives': archives, 'missing': missing_count, 'missing_items': missing_items,
+                'deferred': deferred, 'ignored': dict(ignored), 'new_dirs': dict(new_dirs), 'blocked': blocked, 'files': len(files)}
 
     # ---- applying --------------------------------------------------------------------------------------------
     def apply(self, plan):
         """Carry out a plan. Every action checks its side again first; changed items wait for the next sync."""
         report = {'folder': plan['folder'], 'written': 0, 'moved': 0, 'trashed': 0, 'linked': 0, 'imported': [], 'updated': [],
                   'archived': [], 'skipped': 0, 'failed': [], 'conflicts': plan['conflicts'], 'problems': plan['problems'],
-                  'deferred': plan['deferred'], 'ignored': plan.get('ignored', {})}
+                  'deferred': plan['deferred'], 'ignored': plan.get('ignored', {}), 'missing_items': plan.get('missing_items', [])}
         with SYNC_LOCK, NOTE_IMPORT_LOCK:
             self.check_root()
             if self.fresh() != plan['fresh']:
@@ -835,36 +860,51 @@ class NoteFolderSync:
                 self.store.state(BASE_KEY, {'folder': folder_key(self.root), 'dirs': sorted(self.created)})
 
     def replaceable(self, rel, own=None):
-        """Only valid BMK note files are replaced or moved to .trash."""
+        """Only valid BMK note files are replaced or moved to .trash; returns the verified byte digest."""
         try:
-            self._read_note(rel)
+            data, _ = self._read_note(rel)
         except (OSError, ValueError) as exc:
             raise NoteSyncError(f'{rel}: 노트 파일이 아니어서 바꾸지 않습니다 ({exc}). 노트 이름이나 분류를 바꾸세요.')
+        return digest(data)
 
     def _keep_app(self, note, own, path, others):
+        def unique_paths(items):
+            seen, out = set(), []
+            for rel in items:
+                k = path_key(rel)
+                if k not in seen:
+                    seen.add(k)
+                    out.append(rel)
+            return out
+
         olds = [rel for rel in (path, own['path'] if own else None) if rel]
         if note.archived:
-            targets = [rel for rel in dict.fromkeys(olds) if path_key(rel) not in others and self.abs(rel).exists()]
+            targets = [rel for rel in unique_paths(olds) if path_key(rel) not in others and self.abs(rel).exists()]
+            verified = {rel: self.replaceable(rel, own) for rel in targets}
             for rel in targets:
-                self.replaceable(rel, own)
-            for rel in targets:
-                if self.abs(rel).exists():
-                    self.trash_file(rel)
+                try:
+                    self.trash_file(rel, verified[rel])
+                except Changed:
+                    raise NoteSyncError(f'{rel}: 충돌 해결 중 파일이 바뀌어 보류했습니다. 다시 동기화한 뒤 확인하세요.')
             with self.db:
                 self.drop_row(note.id)
             return
         target = note_path(note.title, note.category)
         if path_key(target) in others:
             raise NoteSyncError('같은 파일 이름을 쓰는 다른 노트가 있습니다. 노트 이름이나 분류를 바꾸세요.')
-        replaced = [rel for rel in dict.fromkeys(olds + [target]) if path_key(rel) not in others and self.abs(rel).exists()]
-        for rel in replaced:
-            self.replaceable(rel, own)  # check every file before moving any
+        replaced = [rel for rel in unique_paths(olds + [target]) if path_key(rel) not in others and self.abs(rel).exists()]
+        verified = {rel: self.replaceable(rel, own) for rel in replaced}  # check every file before moving any
         for rel in replaced:
             # The replaced files stay recoverable in .trash.
-            if self.abs(rel).exists():
-                self.trash_file(rel)
+            try:
+                self.trash_file(rel, verified[rel])
+            except Changed:
+                raise NoteSyncError(f'{rel}: 충돌 해결 중 파일이 바뀌어 보류했습니다. 다시 동기화한 뒤 확인하세요.')
         data = encode(note.doc)
-        self.write_file(target, data, None)
+        try:
+            self.write_file(target, data, None)
+        except Changed:
+            raise NoteSyncError(f'{target}: 충돌 해결 중 파일이 바뀌어 보류했습니다. 다시 동기화한 뒤 확인하세요.')
         self._commit_row(note.id, target, digest(data), note.hash, note.title, note.category)
 
     def _keep_file(self, note, own, path, others):

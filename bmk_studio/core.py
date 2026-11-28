@@ -376,9 +376,9 @@ def _is_comfy_api_node(value):
     return isinstance(value,dict) and isinstance(value.get('class_type'),str) and isinstance(value.get('inputs'),dict)
 
 def _scan_top_level_json_keys(path):
-    """Stream top-level keys of a large JSON object without loading values into memory."""
-    keys=set();nodes_is_list=False;depth=0;in_str=False;expect_key=False;capturing_key=False
-    key_parts=[];key_len=0;last_key=None;expect_nodes_value=False;started=False;carry=''
+    """Stream top-level keys and value-kind hints of a large JSON object without loading values into memory."""
+    keys=set();text_str_keys=set();nodes_is_list=False;depth=0;in_str=False;expect_key=False;capturing_key=False
+    key_parts=[];key_len=0;last_key=None;expect_value_for=None;started=False;carry=''
     with open(path,'r',encoding='utf-8-sig') as handle:
         while True:
             chunk=handle.read(65536)
@@ -417,14 +417,16 @@ def _scan_top_level_json_keys(path):
                     stripped=buf[pos:].lstrip()
                     if not stripped:pos=end;continue
                     pos=end-len(stripped)
-                    if buf[pos]!='{':return None,False
+                    if buf[pos]!='{':return None,set(),False
                     started=True;depth=1;expect_key=True;pos+=1;continue
-                if expect_nodes_value:
+                if expect_value_for is not None:
                     stripped=buf[pos:].lstrip()
                     if not stripped:pos=end;continue
                     pos=end-len(stripped)
-                    if buf[pos]=='[':nodes_is_list=True
-                    expect_nodes_value=False
+                    first_ch=buf[pos]
+                    if expect_value_for=='nodes' and first_ch=='[':nodes_is_list=True
+                    elif expect_value_for in NOTE_TEXT_FIELDS and first_ch=='"':text_str_keys.add(expect_value_for)
+                    expect_value_for=None
                 match=_JSON_STRUCT.search(buf,pos)
                 if match is None:pos=end;continue
                 ch=match.group(0);pos=match.end()
@@ -434,22 +436,22 @@ def _scan_top_level_json_keys(path):
                 elif ch in ('{','['):depth+=1
                 elif ch in ('}',']'):
                     depth-=1
-                    if depth==0:return keys,nodes_is_list
-                    if depth<0:return None,False
+                    if depth==0:return keys,text_str_keys,nodes_is_list
+                    if depth<0:return None,set(),False
                 elif ch==':' and depth==1:
                     expect_key=False
-                    if last_key=='nodes':expect_nodes_value=True
+                    if last_key=='nodes' or last_key in NOTE_TEXT_FIELDS:expect_value_for=last_key
                 elif ch==',' and depth==1:
-                    expect_key=True;last_key=None
-    return (keys,nodes_is_list) if started else (None,False)
+                    expect_key=True;last_key=None;expect_value_for=None
+    return (keys,text_str_keys,nodes_is_list) if started else (None,set(),False)
 
 def large_non_note_reason(path):
     """For files over NOTE_IMPORT_MAX_BYTES, skip non-BMK JSON without loading values into memory."""
     reason='BMK 노트로 보기에 너무 큰 파일 (1MB 초과)'
-    try:keys,nodes_is_list=_scan_top_level_json_keys(path)
+    try:keys,text_str_keys,nodes_is_list=_scan_top_level_json_keys(path)
     except UnicodeDecodeError:return reason
     if keys is None or (nodes_is_list and 'links' in keys):return reason
-    if not any(key in keys for key in NOTE_TEXT_FIELDS):return reason
+    if not text_str_keys:return reason
     if sum(key in keys for key in NOTE_TEXT_FIELDS)<2 and not any(key in keys for key in NOTE_MARKER_FIELDS):return reason
     return None
 

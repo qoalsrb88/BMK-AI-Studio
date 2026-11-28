@@ -9,7 +9,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication,QCheckBox,QFormLayout,QLineEdit,QWidget
 from bmk_studio.app import Studio,configure_app
-from bmk_studio.note_sync import SETTINGS_KEY,NoteFolderSync
+from bmk_studio.note_sync import MASS_MISSING,SETTINGS_KEY,NoteFolderSync
 
 root=Path(tempfile.mkdtemp(prefix='bmk-note-sync-')).resolve()
 guards=ExitStack()
@@ -93,8 +93,20 @@ while not w.close():
     app.processEvents();time.sleep(.01);assert time.monotonic()<deadline
 app.processEvents()
 assert read('캐릭터/hero.json')['prompt']=='last words',read('캐릭터/hero.json')
-# Turning sync off keeps the links and stops the timers.
+# Mass missing edited notes: accepting once leaves conflicts without repeating the confirmation dialog.
 w2=Studio(root/'data');assert w2.note_sync_enabled() and w2.note_sync_poll.isActive()
+w2.note_sync_poll.stop()
+asked2=[];w2.ask_note_sync=lambda text,info,accept,plan,reject='취소':asked2.append((text,accept,plan)) or True
+for i in range(MASS_MISSING):node_write(folder/'대량'/f'm{i}.json',{'prompt':f'p{i}','negative':'','loras':[],'notes':''})
+w2.run_note_sync(manual=True);settle(w2)
+for r in w2.store.note_entries():
+    if r[3]=='대량':w2.store.save_note(r[1],{'prompt':'edited '+r[1],'negative':'','notes':''},r[0],'대량')
+for i in range(MASS_MISSING):(folder/'대량'/f'm{i}.json').unlink()
+w2.run_note_sync(manual=True);settle(w2)
+assert len(asked2)==1 and len(w2.note_sync_conflicts)==MASS_MISSING
+w2.run_note_sync(manual=True);settle(w2)
+assert len(asked2)==1 and len(w2.note_sync_conflicts)==MASS_MISSING
+# Turning sync off keeps the links and stops the timers.
 w2.apply_note_sync_settings(str(folder),False);assert not w2.note_sync_poll.isActive() and not w2.note_sync_panel.isVisibleTo(w2)
 assert w2.store.state(SETTINGS_KEY)=={'folder':str(folder),'enabled':False}
 assert w2.close();app.processEvents();guards.close()
