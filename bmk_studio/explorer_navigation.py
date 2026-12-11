@@ -16,7 +16,9 @@ class CardDelegate(QStyledItemDelegate):
         opt=QStyleOptionViewItem(option);self.initStyleOption(opt,index);text=opt.text;icon=QIcon(opt.icon);row=index.data(Qt.ItemDataRole.UserRole)
         def content(p,area):
             if row and row[2]:
-                side=int(min(area.width(),area.height())*.62);glyph=pixmap('folder',side,fill=tokens()['surface2'])
+                side=int(min(area.width(),area.height())*.62)
+                dpr=p.device().devicePixelRatioF() if p.device() is not None else 1.0
+                glyph=pixmap('folder',side,fill=tokens()['surface2'],dpr=dpr)
                 p.drawPixmap(area.center().x()-side//2,area.center().y()-side//2,glyph)
             else:icon.paint(p,area,Qt.AlignmentFlag.AlignCenter)
         paint_card(painter,opt,option.rect,content,text)

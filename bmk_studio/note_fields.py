@@ -2,6 +2,7 @@
 import copy,json,math,re
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QDialog,QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,QLineEdit,QCheckBox,QTableWidget,QTableWidgetItem,QPushButton,QTabWidget,QDialogButtonBox,QMessageBox)
+from .ui_helpers import fit_to_screen
 
 LORA=[('name','이름',''),('weight','강도',1.0),('enabled','사용',True)]
 PARAM=[('label','라벨',''),('node','노드 ID',''),('widget','위젯',''),('type','타입','string'),('value','값 (JSON 스칼라)',''),('enabled','사용',True),('hint','설명','')]
@@ -70,7 +71,7 @@ class FieldsTable(QWidget):
 class NoteFieldsDialog(QDialog):
     def __init__(self,doc,parent=None):
         super().__init__(parent);self.original=copy.deepcopy(doc);self.result=None
-        self.setWindowTitle('BMK 노트 추가 필드');self.resize(920,560);layout=QVBoxLayout(self)
+        self.setWindowTitle('BMK 노트 추가 필드');fit_to_screen(self,920,560);layout=QVBoxLayout(self)
         layout.addWidget(QLabel('LoRA와 파라미터는 노트 데이터로 보관합니다. 이 앱에서 모델을 적용하거나 ComfyUI 노드를 실행하지 않습니다.'))
         tabs=QTabWidget();layout.addWidget(tabs)
         self.loras=FieldsTable(doc.get('loras',[]),LORA);self.params=FieldsTable(doc.get('params',[]),PARAM)

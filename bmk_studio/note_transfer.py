@@ -3,6 +3,7 @@ import json,copy
 from pathlib import Path
 from PySide6.QtWidgets import QDialog,QVBoxLayout,QComboBox,QLineEdit,QLabel,QCheckBox,QPlainTextEdit,QDialogButtonBox,QScrollArea,QWidget
 from .core import normalize_category
+from .ui_helpers import fit_to_screen
 
 
 def append_transfer(body,sections,source):
@@ -22,7 +23,7 @@ def append_transfer(body,sections,source):
 
 class NoteTransferDialog(QDialog):
     def __init__(self,owner,source,sections):
-        super().__init__(owner);self.owner=owner;self.source=source;self.saved_id=None;self.setWindowTitle('노트에 저장 · 위치와 내용 확인');self.resize(700,740)
+        super().__init__(owner);self.owner=owner;self.source=source;self.saved_id=None;self.setWindowTitle('노트에 저장 · 위치와 내용 확인');fit_to_screen(self,700,740)
         layout=QVBoxLayout(self);label=QLabel('원본: '+source);label.setWordWrap(True);layout.addWidget(label)
         self.folder=QComboBox();self.folder.setEditable(True);self.folder.addItems(['']+sorted({r[3] for r in owner.store.note_entries() if r[3]}));self.folder.setToolTip('폴더 경로를 직접 입력하면 새 폴더에 저장합니다. 예: 캐릭터/의상');layout.addWidget(QLabel('노트 폴더 (직접 입력 가능)'));layout.addWidget(self.folder)
         self.target=QComboBox();layout.addWidget(self.target);self.title=QLineEdit(Path(source).stem+' 프롬프트');layout.addWidget(self.title)

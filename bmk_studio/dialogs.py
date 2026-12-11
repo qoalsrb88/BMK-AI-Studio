@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QLabel,QPushButto
     QListWidget,QListWidgetItem,QSplitter,QWidget)
 from .core import resize_image,tone_delta,apply_tone_delta
 from .appearance import CANVAS
+from .ui_helpers import fit_to_screen
 
 def line(*widgets):
     widget=QWidget();layout=QHBoxLayout(widget);layout.setContentsMargins(0,0,0,0)
@@ -29,7 +30,7 @@ class ImageCanvas(QGraphicsView):
 
 class CompareDialog(QDialog):
     def __init__(self,before,after,parent=None):
-        super().__init__(parent);self.setWindowTitle('전후 비교 · 왼쪽 원본 / 오른쪽 작업본');self.resize(1100,850)
+        super().__init__(parent);self.setWindowTitle('전후 비교 · 왼쪽 원본 / 오른쪽 작업본');fit_to_screen(self,1100,850)
         self.before=before.copy();self.before.thumbnail((1200,900))
         self.after=resize_image(after,*self.before.size,'contain',background='#17212b')
         layout=QVBoxLayout(self)
@@ -50,7 +51,7 @@ class CompareDialog(QDialog):
 
 class ResizeDialog(QDialog):
     def __init__(self,image,parent=None):
-        super().__init__(parent);self.setWindowTitle('출력 규격 · 비율과 크기');self.resize(820,780);self.image=image
+        super().__init__(parent);self.setWindowTitle('출력 규격 · 비율과 크기');fit_to_screen(self,820,780);self.image=image
         layout=QVBoxLayout(self);self.presets=QComboBox();self.presets.addItems(['직접 입력','1024 × 1024','832 × 1216','1216 × 832','1920 × 1080','1080 × 1920'])
         self.width=QSpinBox();self.height=QSpinBox()
         for w,value in ((self.width,image.width),(self.height,image.height)):w.setRange(1,32768);w.setValue(value)
@@ -105,7 +106,7 @@ class MaskCanvas(ImageCanvas):
 
 class MaskDialog(QDialog):
     def __init__(self,image,mask=None,parent=None):
-        super().__init__(parent);self.setWindowTitle('스티치 마스크 · 초록색 영역에 수정본 적용');self.resize(1000,850)
+        super().__init__(parent);self.setWindowTitle('스티치 마스크 · 초록색 영역에 수정본 적용');fit_to_screen(self,1000,850)
         layout=QVBoxLayout(self);layout.addWidget(QLabel('선택 영역만 합성합니다. 마스크가 전부 검정이면 원본을 유지합니다.'))
         self.canvas=MaskCanvas(image,mask);layout.addWidget(self.canvas,1)
         mode=QComboBox();mode.addItems(['선택 추가','선택 지우기']);mode.currentIndexChanged.connect(lambda i:setattr(self.canvas,'erase',bool(i)))
@@ -131,7 +132,7 @@ class PreviewJob(QThread):
 
 class ToneDialog(QDialog):
     def __init__(self,image,reference,strength,levels,luminance,parent=None):
-        super().__init__(parent);self.setWindowTitle('톤 복원 미리보기');self.resize(1100,850);self.before=None;self.delta=None;self.closing=False
+        super().__init__(parent);self.setWindowTitle('톤 복원 미리보기');fit_to_screen(self,1100,850);self.before=None;self.delta=None;self.closing=False
         layout=QVBoxLayout(self);self.status=QLabel('축소 미리보기 계산 중… 적용 시 원본 해상도로 다시 계산합니다.');layout.addWidget(self.status)
         self.canvas=ImageCanvas();layout.addWidget(self.canvas,1)
         self.strength=QSlider(Qt.Orientation.Horizontal);self.strength.setRange(0,200);self.strength.setValue(round(strength*100));self.value=QLabel(f'{strength:.2f}')
@@ -165,7 +166,7 @@ class ToneDialog(QDialog):
 
 class RevisionDialog(QDialog):
     def __init__(self,revisions,parent=None):
-        super().__init__(parent);self.setWindowTitle('노트 버전 이력 · 복원 시 새 버전으로 기록');self.resize(1000,720);self.revision_id=None
+        super().__init__(parent);self.setWindowTitle('노트 버전 이력 · 복원 시 새 버전으로 기록');fit_to_screen(self,1000,720);self.revision_id=None
         layout=QVBoxLayout(self);split=QSplitter();layout.addWidget(split,1)
         self.list=QListWidget();self.preview=QPlainTextEdit();self.preview.setReadOnly(True);split.addWidget(self.list);split.addWidget(self.preview);split.setSizes([300,700])
         for rev in revisions:

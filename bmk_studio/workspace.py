@@ -8,7 +8,16 @@ from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QComboBox,QLabel,
 from .organize import set_favorites,set_rating
 from .section import Section
 from .chips import ChipRow
+from .cards import caption_height
+from .ui_helpers import fit_to_screen
 from . import shell_actions
+
+def filmstrip_height(view,thumb_size=96):
+    """폰트 메트릭·DPI·가로 스크롤바 높이를 반영해 필름스트립 1줄 높이를 동적으로 계산합니다."""
+    card_h=int(thumb_size)+16+caption_height(view.fontMetrics())
+    bar_h=max(12,view.horizontalScrollBar().sizeHint().height())
+    frame=view.frameWidth()*2+10
+    return card_h+bar_h+frame
 
 def line(*widgets):
     host=QWidget();layout=QHBoxLayout(host);layout.setContentsMargins(0,0,0,0)
@@ -313,7 +322,8 @@ class WorkspaceMixin:
         self.library.setViewMode(QListView.ViewMode.IconMode);self.library.setMovement(QListView.Movement.Static)
         self.library.setFlow(QListView.Flow.LeftToRight);self.library.setWrapping(browsing);self.library.setResizeMode(QListView.ResizeMode.Adjust)
         size=self.thumbnail_slider.value() if browsing else 96
-        self.library.setMinimumHeight(110 if browsing else size+84);self.library.setMaximumHeight(16777215 if browsing else size+94)
+        strip_h=filmstrip_height(self.library,size)
+        self.library.setMinimumHeight(110 if browsing else strip_h);self.library.setMaximumHeight(16777215 if browsing else strip_h+10)
         self.library.set_thumbnail_size(size);self.library.setWordWrap(False)
         self.main_splitter.setSizes(self.workspace_sizes.get(mode,list(PANES)))
         def restore():
@@ -385,7 +395,7 @@ class WorkspaceMixin:
                 self.workspace_timer.start(500)
 
     def prompt_snippets(self):
-        dialog=QDialog(self);dialog.setWindowTitle('프롬프트 조각 · 기존 노트에서 가져오기');dialog.resize(650,600);layout=QVBoxLayout(dialog)
+        dialog=QDialog(self);dialog.setWindowTitle('프롬프트 조각 · 기존 노트에서 가져오기');fit_to_screen(dialog,650,600);layout=QVBoxLayout(dialog)
         search=QLineEdit();search.setPlaceholderText('노트 검색');layout.addWidget(search);items=QListWidget();layout.addWidget(items)
         preview=QPlainTextEdit();preview.setReadOnly(True);layout.addWidget(preview)
         pins=set(self.store.state('pinned_notes') or [])

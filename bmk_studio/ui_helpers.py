@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from PySide6.QtGui import QTextCursor
-from PySide6.QtWidgets import QHBoxLayout, QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QPushButton, QWidget
 
 
 def button(text, fn, primary=False):
@@ -34,3 +34,25 @@ def replace_text(editor, text):
     cursor.select(QTextCursor.SelectionType.Document)
     cursor.insertText(text)
     cursor.endEditBlock()
+
+
+def fit_to_screen(window, width, height, margin_x=48, margin_y=72):
+    """창·다이얼로그 크기를 현재 모니터의 availableGeometry 이내로 안전하게 제한합니다."""
+    parent = window.parentWidget()
+    screen = (parent.screen() if parent is not None else None) or window.screen() or QApplication.primaryScreen()
+    target_w, target_h = int(width), int(height)
+    if screen is not None:
+        avail = screen.availableGeometry()
+        if avail.width() > 0 and avail.height() > 0:
+            max_w = max(320, avail.width() - int(margin_x))
+            max_h = max(240, avail.height() - int(margin_y))
+            if window.minimumWidth() > max_w:
+                window.setMinimumWidth(max_w)
+            if window.minimumHeight() > max_h:
+                window.setMinimumHeight(max_h)
+            target_w = min(target_w, max_w)
+            target_h = min(target_h, max_h)
+    target_w = max(target_w, window.minimumWidth())
+    target_h = max(target_h, window.minimumHeight())
+    window.resize(target_w, target_h)
+    return target_w, target_h

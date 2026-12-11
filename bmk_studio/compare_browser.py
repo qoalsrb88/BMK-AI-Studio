@@ -4,6 +4,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt,Signal
 from PySide6.QtWidgets import QDialog,QVBoxLayout,QLabel,QCheckBox,QSplitter,QPlainTextEdit,QDialogButtonBox
 from .dialogs import ImageCanvas
+from .ui_helpers import fit_to_screen
 
 class CompareCanvas(ImageCanvas):
     changed=Signal()
@@ -14,7 +15,7 @@ class CompareCanvas(ImageCanvas):
 
 class BrowserCompareDialog(QDialog):
     def __init__(self,a,b,parent=None):
-        super().__init__(parent);self.setWindowTitle('A/B 원본 비교 · 생성 정보 차이');self.resize(1200,850);self.syncing=False
+        super().__init__(parent);self.setWindowTitle('A/B 원본 비교 · 생성 정보 차이');fit_to_screen(self,1200,850);self.syncing=False
         layout=QVBoxLayout(self);self.sync=QCheckBox('확대·이동 동기화 · 이미지 너비와 중심의 상대 위치 기준');self.sync.setChecked(True);layout.addWidget(self.sync)
         label=QLabel(f'A: {Path(a[0]).name}    /    B: {Path(b[0]).name}\n원본 읽기 전용 · 비교 미리보기 최대 2048px · 비율이 다른 이미지는 상대 위치를 맞춥니다.');label.setWordWrap(True);layout.addWidget(label)
         split=QSplitter();layout.addWidget(split,3);self.canvases=[]

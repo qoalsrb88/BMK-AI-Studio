@@ -9,6 +9,7 @@ from .appearance import caption
 from .chips import flow
 from .background import ManagedJob,JobCenter
 from .collection_drop import CollectionDropList
+from .ui_helpers import fit_to_screen
 
 class DiscoveryMixin:
     def run_discovery(self,title,fn,callback):
@@ -66,7 +67,7 @@ class DiscoveryMixin:
         self.store.state('last_deleted_collection',{});self.refresh_collections();self.collection_filter.setCurrentIndex(self.collection_filter.findData(name))
 
     def date_dialog(self):
-        dialog=QDialog(self);dialog.setWindowTitle('날짜 범위 / 월별 타임라인');dialog.resize(520,560);layout=QVBoxLayout(dialog)
+        dialog=QDialog(self);dialog.setWindowTitle('날짜 범위 / 월별 타임라인');fit_to_screen(dialog,520,560);layout=QVBoxLayout(dialog)
         kind=QComboBox();kind.addItem('파일 수정일','modified');kind.addItem('원본에 명시된 생성일 (없으면 미상)','generated');kind.setCurrentIndex(max(0,kind.findData(self.date_filters.get('date_kind','modified'))));layout.addWidget(kind)
         enabled=QCheckBox('날짜 범위 적용');enabled.setChecked(bool(self.date_filters.get('date_from')));layout.addWidget(enabled)
         start=QDateEdit();end=QDateEdit()
@@ -120,7 +121,7 @@ class DiscoveryMixin:
         self.run_discovery('유사 이미지 후보 묶기',lambda j:similar_groups(self.library.database,paths,threshold,j.isInterruptionRequested,j.progress.emit),self.similar_results)
 
     def similar_results(self,result):
-        dialog=QDialog(self);dialog.setWindowTitle('시각적으로 비슷한 후보');dialog.resize(720,530);layout=QVBoxLayout(dialog)
+        dialog=QDialog(self);dialog.setWindowTitle('시각적으로 비슷한 후보');fit_to_screen(dialog,720,530);layout=QVBoxLayout(dialog)
         layout.addWidget(QLabel(f"{len(result['groups'])}개 그룹 · 읽기 실패 {len(result['failed'])}개"+(' · 취소된 부분 결과' if result['cancelled'] else '')+'\n모양·평균색·비율 기준 후보입니다. 동일 파일 판정이 아니며 자동 삭제하지 않습니다.'))
         tree=QTreeWidget();tree.setHeaderLabel('그룹 선택 후 갤러리에서 확인');layout.addWidget(tree)
         for n,paths in enumerate(result['groups'][:500]):
@@ -133,7 +134,7 @@ class DiscoveryMixin:
         dialog.exec()
 
     def semantic_dialog(self):
-        dialog=QDialog(self);dialog.setWindowTitle('로컬 프롬프트 의미 검색');dialog.resize(660,420);layout=QVBoxLayout(dialog)
+        dialog=QDialog(self);dialog.setWindowTitle('로컬 프롬프트 의미 검색');fit_to_screen(dialog,660,420);layout=QVBoxLayout(dialog)
         layout.addWidget(QLabel('이미지 픽셀이 아닌 선택한 텍스트 출처의 의미를 검색합니다.\n한국어·영어 등 다국어 · 첫 128토큰 사용 · 텍스트는 PC 밖으로 전송하지 않습니다.'))
         query=QLineEdit();query.setPlaceholderText('예: 비 오는 밤의 도시 거리');layout.addWidget(query)
         source=QComboBox();source.addItem('원본에 포함된 긍정 프롬프트','positive');source.addItem('저장된 작업 프롬프트','work');source.addItem('AI 추정 태그','tags');layout.addWidget(source)
@@ -158,7 +159,7 @@ class DiscoveryMixin:
         layout.addWidget(action('현재 갤러리 결과 안에서 검색',run));dialog.exec()
 
     def semantic_results(self,result,query):
-        dialog=QDialog(self);dialog.setWindowTitle('의미 검색 결과');dialog.resize(700,550);layout=QVBoxLayout(dialog)
+        dialog=QDialog(self);dialog.setWindowTitle('의미 검색 결과');fit_to_screen(dialog,700,550);layout=QVBoxLayout(dialog)
         label=QLabel(f"검색: {query}\n텍스트 없는 이미지 {result['skipped']}개 제외 · 코사인 유사도 순 상위 100개"+(' · 취소된 부분 결과' if result['cancelled'] else ''));label.setWordWrap(True);layout.addWidget(label)
         items=QListWidget();layout.addWidget(items)
         for score,path in result['matches']:

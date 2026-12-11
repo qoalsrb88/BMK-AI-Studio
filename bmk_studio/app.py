@@ -19,7 +19,7 @@ from .workspace import WorkspaceMixin, TrackedJobs, bar, PANES, SIDEBAR_WIDTH
 from .discovery_ui import DiscoveryMixin
 from .main_tabs import MainTabsMixin
 from .note_sync_ui import NoteSyncMixin
-from .ui_helpers import button, row, replace_text
+from .ui_helpers import button, row, replace_text, fit_to_screen
 from .viewer import Viewer
 from .appearance import apply_theme, decorate, icon, ghost, caption, tokens, on_grid, ElidedLabel, CANVAS, CANVAS_TEXT, CONTROL
 from .hints import HintListWidget
@@ -177,7 +177,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         self.location_config=Path(location_config) if location_config else (Path(root).parent/'test-data-location.json' if root is not None else data_location.config_path())
         self.data_switch_ready=False
         self.resize(1500,960)
-        self.setMinimumSize(1120,760)
+        self.setMinimumSize(1120,620)
         self.setAcceptDrops(True)
         self.store = Store(root)
         self.sessions=Sessions(self.store.root)
@@ -332,7 +332,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
             if sync_problem():self.error(sync_problem());return
             dialog.accept()
         controls.accepted.connect(accept_settings);controls.rejected.connect(dialog.reject);outer.addWidget(controls)
-        dialog.resize(580,min(page.sizeHint().height()+controls.sizeHint().height()+48,self.screen().availableGeometry().height()-80))
+        fit_to_screen(dialog,580,page.sizeHint().height()+controls.sizeHint().height()+48,margin_y=80)
         on_grid(dialog)
         if dialog.exec()==QDialog.DialogCode.Accepted:
             self.appearance.update(theme=theme.currentData(),interpolation=interpolation.currentData(),overscroll=margin.value())
@@ -522,8 +522,9 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         self.batch_size=QSpinBox();self.batch_size.setRange(1,16);self.batch_size.setValue(4)
         # Rarely changed model settings fold away once a model path is set.
         model=self.add_section(tl,'tag_model','모델 설정',expanded=not self.model_path.text().strip())
-        model.add(row(self.model_path,button('찾기',self.choose_model),button('다운로드',self.download_model)),self.precision,
-                  bar(QLabel('추론 배치 크기'),self.batch_size,None,button('태깅 모델 메모리 해제',self.unload_tagger)),caption('추정 태그는 원본 프롬프트와 별도로 보관됩니다.'))
+        self.model_path.setMinimumWidth(80)
+        model.add(bar((self.model_path,1),button('찾기',self.choose_model),button('다운로드',self.download_model)),self.precision,
+                  flow(bar(QLabel('추론 배치 크기'),self.batch_size),button('태깅 모델 메모리 해제',self.unload_tagger)),caption('추정 태그는 원본 프롬프트와 별도로 보관됩니다.'))
         self.threshold=QDoubleSpinBox(); self.threshold.setRange(0,1);self.threshold.setSingleStep(.05);self.threshold.setValue(.35)
         self.char_threshold=QDoubleSpinBox();self.char_threshold.setRange(0,1);self.char_threshold.setValue(.75)
         self.threshold.valueChanged.connect(self.render_tags);self.char_threshold.valueChanged.connect(self.render_tags)
@@ -537,16 +538,16 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         self.tag_progress=QProgressBar();self.tag_progress.setRange(0,1);self.tag_progress.setValue(0)
         # Progress and cancel appear only while tagging runs.
         self.tag_progress_row=bar((self.tag_progress,1),self.cancel_button);self.tag_progress_row.hide();tl.addWidget(self.tag_progress_row)
-        self.tag_list=HintListWidget('아직 추정 태그가 없습니다.\n모델 폴더를 지정하고 현재 원본 태깅을 누르면 결과가 여기에 표시됩니다.');self.tag_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);tl.addWidget(self.tag_list,1)
+        self.tag_list=HintListWidget('아직 추정 태그가 없습니다.\n모델 폴더를 지정하고 현재 원본 태깅을 누르면 결과가 여기에 표시됩니다.');self.tag_list.setMinimumHeight(110);self.tag_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);tl.addWidget(self.tag_list,1)
         tag_more=QPushButton('더 보기');more_tags=QMenu(tag_more);more_tags.addAction('노트에 저장…',self.save_image_to_note);more_tags.addAction('현재 추정 태그 JSON 내보내기…',self.export_tags);tag_more.setMenu(more_tags)
         append=button('선택 태그 추가',self.append_tags);append.setToolTip('선택한 태그를 작업 프롬프트 끝에 추가')
-        tl.addWidget(bar(button('표시 태그 복사',lambda:self.copy_text(self.tag_text())),append,None,tag_more))
+        tl.addWidget(flow(button('표시 태그 복사',lambda:self.copy_text(self.tag_text())),append,tag_more))
         self.tag_status=QLabel('WD v3 · GPU 자동 선택 · 임계값 변경 시 재추론 없음');self.tag_status.setWordWrap(True);tl.addWidget(self.tag_status)
         self.job_log=QPlainTextEdit();self.job_log.setReadOnly(True);self.job_log.setMaximumBlockCount(200);self.job_log.setMaximumHeight(95);self.job_log.setAccessibleName('일괄 처리 결과 / 오류');tl.addWidget(self.job_log)
         # The log takes room only while it has something to say.
         self.job_log.hide();self.job_log.textChanged.connect(lambda:self.job_log.setVisible(bool(self.job_log.toPlainText())))
         self.model_path.textChanged.connect(self.refresh_saved_tags)
-        self.tabs.addTab(tags,'태깅')
+        tag_scroll=QScrollArea();tag_scroll.setWidgetResizable(True);tag_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff);tag_scroll.setWidget(tags);self.tabs.addTab(tag_scroll,'태깅')
         edit=QWidget(); edit_layout=QVBoxLayout(edit)
         # The five tools are all in view as one segmented row instead of behind a drop-down.
         self.edit_tool=QTabBar();self.edit_tool.setObjectName('segment');self.edit_tool.setProperty('tight',True);self.edit_tool.setDrawBase(False);self.edit_tool.setUsesScrollButtons(False);self.edit_tool.setElideMode(Qt.TextElideMode.ElideRight)
@@ -1304,9 +1305,9 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         label=QLabel(message);label.setWordWrap(True);label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse);layout.addWidget(label)
         if details:
             layout.addWidget(QLabel('파일 목록 (사유별 최대 50개)'))
-            listing=QPlainTextEdit(details);listing.setReadOnly(True);listing.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap);listing.setMinimumSize(680,220);layout.addWidget(listing,1)
+            listing=QPlainTextEdit(details);listing.setReadOnly(True);listing.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap);listing.setMinimumSize(480,180);layout.addWidget(listing,1)
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok);buttons.button(QDialogButtonBox.StandardButton.Ok).setText('확인')
-        buttons.accepted.connect(dialog.accept);layout.addWidget(buttons);dialog.exec()
+        buttons.accepted.connect(dialog.accept);layout.addWidget(buttons);fit_to_screen(dialog,720,480);dialog.exec()
     def edit_note_fields(self):
         if not self.note_mode:
             self.statusBar().showMessage('추가 필드는 노트를 열거나 새 노트를 만든 뒤 편집하세요.');return
@@ -1314,7 +1315,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         if dialog.exec()==QDialog.DialogCode.Accepted:
             self.note_extra=dialog.result;self.save_draft();self.statusBar().showMessage('BMK 추가 필드를 저장했습니다. 미지원 키는 유지됩니다.')
     def edit_note_json(self):
-        dialog=QDialog(self);dialog.setWindowTitle('전체 노트 JSON · 미지원 필드도 보존');dialog.resize(720,650)
+        dialog=QDialog(self);dialog.setWindowTitle('전체 노트 JSON · 미지원 필드도 보존');fit_to_screen(dialog,720,650)
         layout=QVBoxLayout(dialog);editor=QPlainTextEdit(json_text(self.note_body()));layout.addWidget(editor)
         layout.addWidget(QLabel('prompt / negative / notes는 문자열입니다. LoRA·params·ui 등 다른 필드는 JSON으로 보관합니다.'))
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel)
@@ -1794,7 +1795,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
             self.checkpoint_state=json_text({'operations':state['operations'],'crop_context':state['crop_context']});self.save_window_state();self.schedule_workspace_status();self.statusBar().showMessage('편집 작업을 보관했습니다. 원본을 다시 열면 작업본이 복원됩니다.');return True
         return False
     def open_edit_sessions(self):
-        dialog=QDialog(self);dialog.setWindowTitle('보관한 편집 작업');dialog.resize(720,400);layout=QVBoxLayout(dialog)
+        dialog=QDialog(self);dialog.setWindowTitle('보관한 편집 작업');fit_to_screen(dialog,720,400);layout=QVBoxLayout(dialog)
         items=QListWidget();layout.addWidget(items)
         entries=dict(self.sessions.entries());entries.update(dict(self.recovery.entries()))
         for path in self.store.hidden_paths():
@@ -1867,6 +1868,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
     def finish_close(self,event):
         self.closed=True;self.closing_requested=True
         self.autosave.stop();self.recovery_timer.stop();self.workspace_timer.stop();self.stop_note_sync()
+        if hasattr(self,'saved_note_timer'):self.saved_note_timer.stop()
         self.store.db.close();event.accept()
     def closeEvent(self,event):
         if self.closed:event.accept();return

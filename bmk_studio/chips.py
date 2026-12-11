@@ -30,20 +30,46 @@ class Flow(QWidget):
     def minimumSizeHint(self):
         hints = [w.sizeHint() for w in self.widgets if not w.isHidden()]
         if not hints: return QSize(0, 0)
-        return QSize(max(h.width() for h in hints), max(h.height() for h in hints))
+        # 긴 칩 하나가 좁은 사이드바 최소 폭을 강제로 넓히지 않도록 최소 너비는 0으로 둡니다.
+        return QSize(0, max(h.height() for h in hints))
 
     def resizeEvent(self, event):
         super().resizeEvent(event); self.arrange()
 
+    def showEvent(self, event):
+        super().showEvent(event); self.arrange()
+
+    def _fit_widget(self, widget, max_width):
+        label = widget.property('_chip_label')
+        if label is None:
+            return widget.sizeHint()
+        suffix = widget.property('_chip_suffix') or ''
+        full_text = label + suffix
+        if widget.text() != full_text:
+            widget.setText(full_text)
+        hint = widget.sizeHint()
+        if max_width <= 20 or hint.width() <= max_width:
+            return hint
+        metrics = widget.fontMetrics()
+        chrome = max(18, hint.width() - metrics.horizontalAdvance(full_text))
+        avail_label = max(16, max_width - chrome - metrics.horizontalAdvance(suffix))
+        elided = metrics.elidedText(label, Qt.TextElideMode.ElideRight, avail_label)
+        widget.setText(elided + suffix)
+        adjusted = widget.sizeHint()
+        return QSize(min(adjusted.width(), max_width), adjusted.height())
+
     def arrange(self):
-        width = max(self.width(), 1); x = y = row = 0
+        available = self.width()
+        width = max(available, 1); x = y = row = 0
         for widget in self.widgets:
             if widget.isHidden(): continue
-            hint = widget.sizeHint()
-            if x and x + hint.width() > width: x = 0; y += row + self.gap; row = 0
-            widget.setGeometry(x, y, hint.width(), hint.height()); x += hint.width() + self.gap; row = max(row, hint.height())
+            hint = self._fit_widget(widget, available)
+            item_w = min(hint.width(), width) if available > 20 else hint.width()
+            if x and x + item_w > width: x = 0; y += row + self.gap; row = 0
+            widget.setGeometry(x, y, item_w, hint.height()); x += item_w + self.gap; row = max(row, hint.height())
         height = y + row
-        if height != self.height(): self.setFixedHeight(height); self.updateGeometry()
+        if self.minimumHeight() != height or self.maximumHeight() != height:
+            self.setFixedHeight(height); self.updateGeometry()
 
 
 def flow(*widgets):
@@ -66,8 +92,10 @@ class ChipRow(Flow):
                 label = QLabel(self.empty_text); label.setProperty('role', 'muted'); self.add(label)
             return
         for text, callback in self.chips:
-            chip = QPushButton(text + ('  ×' if callback else '')); chip.setProperty('chip', True); chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            chip.setToolTip('클릭하면 이 조건을 해제합니다' if callback else text)
+            suffix = '  ×' if callback else ''
+            chip = QPushButton(text + suffix); chip.setProperty('chip', True); chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setProperty('_chip_label', text); chip.setProperty('_chip_suffix', suffix)
+            chip.setToolTip(f'{text} · 클릭하면 이 조건을 해제합니다' if callback else text)
             # A chip callback takes no arguments; clicked(bool) must not replace
             # values captured in a callback's default parameters.
             if callback: chip.clicked.connect(lambda _checked=False, remove=callback: remove())

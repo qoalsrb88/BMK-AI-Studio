@@ -3,11 +3,12 @@ import os,uuid
 from pathlib import Path
 from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QLabel,QLineEdit,QPlainTextEdit,QSpinBox,QPushButton,QComboBox,QDialogButtonBox,QMessageBox)
 from .prompt_tools import wildcard_path,expand_wildcards
+from .ui_helpers import fit_to_screen
 
 class WildcardDialog(QDialog):
     def __init__(self,folder,positive,negative,parent=None):
         super().__init__(parent);self.folder=Path(folder);self.folder.mkdir(parents=True,exist_ok=True)
-        self.setWindowTitle('와일드카드 편집 / 확장 미리보기');self.resize(780,760);layout=QVBoxLayout(self)
+        self.setWindowTitle('와일드카드 편집 / 확장 미리보기');fit_to_screen(self,780,760);layout=QVBoxLayout(self)
         layout.addWidget(QLabel('작업 칸의 __이름__을 로컬 TXT의 한 줄로 바꿉니다. # 주석과 빈 줄은 제외합니다.'))
         self.files=QComboBox();self.files.addItem('저장된 파일 선택')
         for path in sorted(self.folder.rglob('*.txt')):self.files.addItem(path.relative_to(self.folder).with_suffix('').as_posix())

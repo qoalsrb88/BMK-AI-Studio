@@ -70,13 +70,24 @@ def icon(name, color=None):
 _pixmaps = {}
 
 
-def pixmap(name, size, color=None, fill=None, stroke=1.4):
-    """Glyph rendered crisply at `size` px (e.g. folder tiles in the explorer grid); cached per name/size/colour."""
+def pixmap(name, size, color=None, fill=None, stroke=1.4, dpr=None):
+    """Glyph rendered crisply at `size` logical px with HiDPI DPR scaling; cached per name/size/colour/DPR."""
     t = tokens(); color = color or t['muted']; fill = fill or 'none'
-    key = (name, int(size), color, fill)
+    logical = max(1, int(size))
+    if dpr is None:
+        app = QApplication.instance()
+        dpr = app.devicePixelRatio() if app is not None else 1.0
+    scale = round(max(1.0, float(dpr)), 2)
+    key = (name, logical, color, fill, round(float(stroke), 2), scale)
     if key not in _pixmaps:
-        pix = QPixmap(int(size), int(size)); pix.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(pix); QSvgRenderer(QByteArray(_svg(PATHS[name], color, stroke, 24, fill).encode())).render(painter); painter.end()
+        physical = max(1, round(logical * scale))
+        pix = QPixmap(physical, physical); pix.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pix)
+        try:
+            QSvgRenderer(QByteArray(_svg(PATHS[name], color, stroke, 24, fill).encode())).render(painter)
+        finally:
+            painter.end()
+        pix.setDevicePixelRatio(physical / logical)
         _pixmaps[key] = pix
     return _pixmaps[key]
 
@@ -239,7 +250,7 @@ def stylesheet(t):
     QSlider::groove:horizontal {{ height:4px; background:{border}; border-radius:2px; }}
     QSlider::sub-page:horizontal {{ background:{accent}; border-radius:2px; }}
     QSlider::handle:horizontal {{ width:14px; margin:-5px 0; background:{surface}; border:2px solid {accent}; border-radius:7px; }}
-    QProgressBar {{ background:{surface2}; border:1px solid {border}; border-radius:5px; min-height:16px; max-height:16px; text-align:center; color:{fg}; }}
+    QProgressBar {{ background:{surface2}; border:1px solid {border}; border-radius:6px; min-height:22px; padding:1px; font-size:12px; text-align:center; color:{fg}; }}
     QProgressBar::chunk {{ background:{accent}; border-radius:4px; }}
     QMenu {{ background:{surface}; color:{fg}; border:1px solid {border}; border-radius:6px; padding:6px; }}
     QMenu::item {{ padding:6px 24px 6px 12px; border-radius:4px; }}

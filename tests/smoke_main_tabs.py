@@ -42,7 +42,7 @@ def close_window():
 w.resize(1280,820);w.move(35,45);app.processEvents();w.notes_page.setSizes([410,850]);app.processEvents()
 split=w.notes_page.sizes()
 # Offscreen's small screen clamps restored geometry; compare against Qt's native restoration.
-reference=QMainWindow();reference.setMinimumSize(1120,760);reference.restoreGeometry(w.saveGeometry());reference.show();app.processEvents();size=reference.size();position=reference.pos();reference.close();reference.deleteLater()
+reference=QMainWindow();reference.setMinimumSize(w.minimumSize());reference.restoreGeometry(w.saveGeometry());reference.show();app.processEvents();size=reference.size();position=reference.pos();reference.close();reference.deleteLater()
 w.store.state('window',{'future':{'keep':True}});w.save_window_state();assert w.store.state('window')['future']=={'keep':True}
 assert isinstance(w.store.state('window')['geometry'],str)
 close_window();w=Studio(root/'user');w.show();app.processEvents()

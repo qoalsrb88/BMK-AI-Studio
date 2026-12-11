@@ -4,6 +4,7 @@ from PySide6.QtCore import QThread,Signal,QTimer,Qt
 from PySide6.QtWidgets import QDialog,QVBoxLayout,QLabel,QSpinBox,QDoubleSpinBox,QDialogButtonBox,QSlider
 from .dialogs import ImageCanvas,line
 from .core import stitch_image
+from .ui_helpers import fit_to_screen
 
 class StitchPreview(QThread):
     result=Signal(object);failed=Signal(str)
@@ -22,7 +23,7 @@ class StitchPreview(QThread):
 
 class StitchDialog(QDialog):
     def __init__(self,base,patch,mask,ctx,feather,parent=None):
-        super().__init__(parent);self.setWindowTitle('스티치 위치·회전·크기 조정');self.resize(1050,850)
+        super().__init__(parent);self.setWindowTitle('스티치 위치·회전·크기 조정');fit_to_screen(self,1050,850)
         self.base=base;self.patch=patch;self.mask=mask;self.ctx=ctx;self.job=None;self.closing=None;self.latest=None
         layout=QVBoxLayout(self);layout.addWidget(QLabel('크롭 중심 기준 · X/Y는 원본 픽셀 · 각도는 시계 방향 · 캔버스 밖은 잘립니다.'))
         self.dx=QSpinBox();self.dy=QSpinBox()

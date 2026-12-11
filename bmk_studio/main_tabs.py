@@ -1,8 +1,9 @@
 """Top-level task tabs, preserving image and note editing contexts."""
-from PySide6.QtWidgets import QWidget,QVBoxLayout,QSplitter,QTabBar,QDialog,QLabel,QPlainTextDocumentLayout,QScrollArea
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QSplitter,QTabBar,QDialog,QLabel,QPlainTextDocumentLayout,QScrollArea,QFrame
 from PySide6.QtGui import QTextDocument,QTextCursor
 from .workspace import action,line
-from .appearance import caption
+from .appearance import caption,decorate,ghost,CONTROL
 
 class MainTabsMixin:
     def build_main_tabs(self,outer):
@@ -11,7 +12,13 @@ class MainTabsMixin:
         for title in ('파일 탐색','이미지 라이브러리','노트'):self.main_tabs.addTab(title)
         self.main_tabs.setCurrentIndex(1);self.header_layout.insertWidget(1,self.main_tabs)
         self.notes_page=QSplitter();self.notes_page.addWidget(self.note_browser);self.note_editor_host=QWidget();self.note_editor_layout=QVBoxLayout(self.note_editor_host);self.note_editor_scroll=QScrollArea();self.note_editor_scroll.setWidgetResizable(True);self.note_editor_scroll.setWidget(self.note_editor_host);self.notes_page.addWidget(self.note_editor_scroll);self.notes_page.setSizes([300,1000]);self.notes_page.hide();outer.addWidget(self.notes_page,1)
-        self.open_saved_note=action('저장한 노트 열기',self.open_transferred_note);self.open_saved_note.hide();outer.addWidget(self.open_saved_note)
+        self.open_saved_note=action('저장한 노트 열기',self.open_transferred_note);self.open_saved_note.setProperty('primary',True)
+        self.saved_note_banner=QFrame();banner_layout=QHBoxLayout(self.saved_note_banner);banner_layout.setContentsMargins(8,4,8,4);banner_layout.setSpacing(8)
+        self.saved_note_label=caption('노트에 저장했습니다. 현재 이미지 작업은 유지됩니다.');self.saved_note_close=action('',self.dismiss_saved_note)
+        decorate(self.saved_note_close,'close');ghost(self.saved_note_close);self.saved_note_close.setFixedSize(CONTROL,CONTROL);self.saved_note_close.setToolTip('닫기');self.saved_note_close.setAccessibleName('저장 알림 닫기')
+        banner_layout.addWidget(self.saved_note_label,1);banner_layout.addWidget(self.open_saved_note);banner_layout.addWidget(self.saved_note_close)
+        self.saved_note_banner.hide();outer.addWidget(self.saved_note_banner)
+        self.saved_note_timer=QTimer(self);self.saved_note_timer.setSingleShot(True);self.saved_note_timer.setInterval(12000);self.saved_note_timer.timeout.connect(self.dismiss_saved_note)
         self.image_view_modes=QTabBar();self.image_view_modes.setObjectName('segment');self.image_view_modes.setExpanding(False);self.image_view_modes.setDrawBase(False);self.image_view_modes.setUsesScrollButtons(False);self.image_view_modes.addTab('갤러리');self.image_view_modes.addTab('큰 미리보기');self.image_view_modes.currentChanged.connect(lambda i:self.workspace_mode.setCurrentIndex(i));self.image_work_layout.insertWidget(0,caption('이미지에 연결된 작업 프롬프트'))
         self.gallery_toolbar.layout().insertWidget(0,self.image_view_modes)
         # The transfer action sits last in the editor, mirroring '노트에 저장…' in image mode.
@@ -66,6 +73,7 @@ class MainTabsMixin:
         for widget in self.image_actions:widget.setVisible(not notes)
         for widget in self.note_only_controls:widget.setVisible(notes)
         self.work_prompt_header.layout().itemAt(0).widget().setText('노트 프롬프트' if notes else '작업 프롬프트');self.work_negative_header.layout().itemAt(0).widget().setText('노트 네거티브' if notes else '작업 네거티브');self.image_note_save.setVisible(not notes);self.note_tabs.setTabVisible(0,False)
+        if notes:self.dismiss_saved_note()
         self.update_note_shortcuts()
     def workspace_to_main(self,mode):
         if not hasattr(self,'main_tabs'):return
@@ -91,8 +99,14 @@ class MainTabsMixin:
             path=str(self.path);positive=self.info.get('positive','');negative=self.info.get('negative','');work=self.draft.toPlainText();work_negative=self.draft_negative.toPlainText();tags=self.tag_text()
         dialog=NoteTransferDialog(self,path,[('원본 프롬프트','prompt',positive,True),('원본 네거티브','negative',negative,True),('작업 프롬프트','prompt',work,False),('작업 네거티브','negative',work_negative,False),('추정 태그','prompt',tags,False)])
         if dialog.exec()==QDialog.DialogCode.Accepted:
-            self.transferred_note=dialog.saved_id;self.refresh_notes();self.note_sync_soon(dialog.saved_id);self.open_saved_note.show();self.statusBar().showMessage('노트에 저장했습니다. 현재 이미지 작업은 유지됩니다.',6000)
+            self.transferred_note=dialog.saved_id;self.refresh_notes();self.note_sync_soon(dialog.saved_id)
+            self.saved_note_banner.show();self.open_saved_note.show();self.saved_note_timer.start()
+            self.statusBar().showMessage('노트에 저장했습니다. 현재 이미지 작업은 유지됩니다.',6000)
+    def dismiss_saved_note(self):
+        if hasattr(self,'saved_note_timer'):self.saved_note_timer.stop()
+        if hasattr(self,'saved_note_banner'):self.saved_note_banner.hide()
     def open_transferred_note(self):
+        self.dismiss_saved_note()
         self.main_tabs.setCurrentIndex(2);self.open_note_id(self.transferred_note)
     def note_to_image(self):
         from PySide6.QtWidgets import QMessageBox
