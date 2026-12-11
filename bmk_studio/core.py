@@ -149,7 +149,9 @@ class Store:
         try:
             self.db.executescript(FTS_SCHEMA)
         except sqlite3.OperationalError:
-            # FTS5 미지원 환경에서 기존 DB의 FTS 삭제 트리거가 일반 쓰기를 막지 않도록 정리합니다.
+            pass
+        if not has_image_fts(self.db):
+            # FTS5 미지원 환경에서는 기존 DB에 남아 있던 FTS 삭제 트리거도 제거해 일반 색인·저장을 보호합니다.
             try:
                 self.db.execute('DROP TRIGGER IF EXISTS trg_image_index_meta_ad')
             except sqlite3.OperationalError:

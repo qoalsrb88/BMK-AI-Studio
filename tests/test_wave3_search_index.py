@@ -598,8 +598,20 @@ class Wave3SearchIndexTests(unittest.TestCase):
             self.assertFalse(reopened.needs_image_index_meta_backfill())
             self.assertEqual(reopened.db.execute('SELECT fts_dirty FROM image_index_meta WHERE path=?', (p1,)).fetchone()[0], 0)
             self.assertEqual(_run_search(db_path, refs, 'forest', {'scope': 'positive'}), {p1})
+
+            # 반대로 FTS 테이블·트리거가 이미 존재하는 DB를 FTS 미지원 런타임에서 열면 삭제 트리거를 자동 제거해야 함
+            self.assertIsNotNone(reopened.db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='trg_image_index_meta_ad'").fetchone())
         finally:
             reopened.db.close()
+
+        with patch('bmk_studio.core.has_image_fts', return_value=False):
+            fallback_store = Store(self.root)
+            try:
+                self.assertIsNone(
+                    fallback_store.db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='trg_image_index_meta_ad'").fetchone()
+                )
+            finally:
+                fallback_store.db.close()
 
     def test_timeline_and_completions_snapshot_consistent_during_backfill(self):
         """백필이 1차·2차 쿼리 사이에 커밋돼도 timeline/completions가 단일 스냅샷으로 260건 전체를 집계하는지 검증."""
