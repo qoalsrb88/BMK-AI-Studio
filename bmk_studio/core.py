@@ -570,15 +570,16 @@ class Store:
             sync_image_fts_extras(self.db, path)
 
     def ensure_tag_search(self, path, stamp, result):
-        """saved_tags 히트 시 tag_search가 이미 최신이면 DB 쓰기를 0회로 유지하고, 누락 시에만 채웁니다."""
+        """saved_tags 히트 시 tag_search가 이미 같은 텍스트이면 DB 쓰기를 0회로 유지하고, 없거나 다른 모델 결과면 갱신합니다."""
         path_str = str(path)
+        expected = searchable_tags(result)
         row = self.db.execute(
-            'SELECT 1 FROM tag_search WHERE path=? AND stamp=?', (path_str, stamp)
+            'SELECT text FROM tag_search WHERE path=? AND stamp=?', (path_str, stamp)
         ).fetchone()
-        if row is not None:
+        if row is not None and row[0] == expected:
             return False
         with self.db:
-            self.db.execute('INSERT OR REPLACE INTO tag_search VALUES(?,?,?)', (path_str, stamp, searchable_tags(result)))
+            self.db.execute('INSERT OR REPLACE INTO tag_search VALUES(?,?,?)', (path_str, stamp, expected))
             sync_image_fts_extras(self.db, path_str)
         return True
 

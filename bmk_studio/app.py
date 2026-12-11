@@ -1191,6 +1191,8 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
                         del self.tag_queue[:len(self.queue_active)]
                         self.save_queue()
                         box['paths']=list(self.queue_active)
+                        box['model_dir']=self.model_path.text().strip()
+                        box['precision']=self.precision.currentData()
                 finally:
                     box['event'].set()
             job.batch_pull.connect(pull_next_batch)

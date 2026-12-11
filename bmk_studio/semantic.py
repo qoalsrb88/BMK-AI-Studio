@@ -12,6 +12,7 @@ REPO='sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2'
 FILES={'onnx/model_quint8_avx2.onnx','tokenizer.json','tokenizer_config.json','config.json'}
 _ENCODER_CACHE=OrderedDict()
 _ENCODER_CACHE_LOCK=threading.Lock()
+_ENCODER_INFLIGHT={}
 _ENCODER_CACHE_MAX=2
 _SQL_CHUNK=400
 
@@ -29,28 +30,45 @@ def clear_encoder_cache():
         _ENCODER_CACHE.clear()
 
 def get_encoder(folder):
-    """동일 모델 폴더의 ONNX Encoder 세션을 스탬프 검증 후 재사용합니다."""
+    """동일 모델 폴더의 ONNX Encoder 세션을 스탬프 검증·단일 비행(single-flight)으로 재사용합니다."""
     try:
         cache_key,stamp=_model_stamp(folder)
     except OSError:
         return Encoder(folder)
-    with _ENCODER_CACHE_LOCK:
-        entry=_ENCODER_CACHE.get(cache_key)
-        if entry is not None and entry[0]==stamp:
-            _ENCODER_CACHE.move_to_end(cache_key)
-            return entry[1]
-    encoder=Encoder(folder)
-    try:
-        _,stamp_after=_model_stamp(folder)
-    except OSError:
-        return encoder
-    if stamp_after==stamp:
+    inflight_key=(cache_key,stamp)
+    while True:
         with _ENCODER_CACHE_LOCK:
-            _ENCODER_CACHE[cache_key]=(stamp,encoder)
-            _ENCODER_CACHE.move_to_end(cache_key)
-            while len(_ENCODER_CACHE)>_ENCODER_CACHE_MAX:
-                _ENCODER_CACHE.popitem(last=False)
-    return encoder
+            entry=_ENCODER_CACHE.get(cache_key)
+            if entry is not None and entry[0]==stamp:
+                _ENCODER_CACHE.move_to_end(cache_key)
+                return entry[1]
+            wait_event=_ENCODER_INFLIGHT.get(inflight_key)
+            if wait_event is None:
+                wait_event=threading.Event()
+                _ENCODER_INFLIGHT[inflight_key]=wait_event
+                owner=True
+            else:
+                owner=False
+        if not owner:
+            wait_event.wait()
+            continue
+        try:
+            encoder=Encoder(folder)
+            try:
+                _,stamp_after=_model_stamp(folder)
+            except OSError:
+                return encoder
+            if stamp_after==stamp:
+                with _ENCODER_CACHE_LOCK:
+                    _ENCODER_CACHE[cache_key]=(stamp,encoder)
+                    _ENCODER_CACHE.move_to_end(cache_key)
+                    while len(_ENCODER_CACHE)>_ENCODER_CACHE_MAX:
+                        _ENCODER_CACHE.popitem(last=False)
+            return encoder
+        finally:
+            with _ENCODER_CACHE_LOCK:
+                _ENCODER_INFLIGHT.pop(inflight_key,None)
+                wait_event.set()
 
 def manifest():
     from huggingface_hub import HfApi
@@ -139,8 +157,17 @@ def search(database,paths,query,folder,source='positive',limit=100,cancelled=lam
     if cancelled():return {'matches':[],'skipped':0,'cancelled':True,'source':source}
     encoder=get_encoder(folder) if encoder_factory is Encoder else encoder_factory(folder)
     query_vector=np.asarray(encoder.encode([query])[0],dtype=np.float32)
-    matched_paths=[];matched_vectors=[];skipped=0;batch=[];pending_by_key={}
+    results=[];skipped=0;batch=[];score_by_key={}
+    chunk_paths=[];chunk_sigs=[];chunk_vectors=[]
     total=len(paths);done=0
+    def flush_chunk_scores():
+        if not chunk_vectors:return
+        matrix=np.vstack(chunk_vectors).astype(np.float32,copy=False)
+        scores=(matrix@query_vector).tolist()
+        for path_item,sig_item,score_val in zip(chunk_paths,chunk_sigs,scores):
+            results.append((score_val,path_item))
+            score_by_key[(path_item,sig_item)]=score_val
+        chunk_paths.clear();chunk_sigs.clear();chunk_vectors.clear()
     with closing(connect_db(database,wal=False)) as db:
         use_meta=has_image_index_meta(db)
         def consume():
@@ -150,24 +177,28 @@ def search(database,paths,query,folder,source='positive',limit=100,cancelled=lam
             seen_keys=set()
             for item in batch:
                 key=(item[0],item[1])
-                if key not in seen_keys and key not in pending_by_key:
+                if key not in seen_keys and key not in score_by_key:
                     seen_keys.add(key);unique_order.append(item);unique_texts.append(item[2])
+            encoded_scores={}
             if unique_texts:
                 vectors=np.asarray(encoder.encode(unique_texts),dtype=np.float32)
+                if vectors.ndim==1:vectors=vectors.reshape(1,-1)
+                batch_scores=(vectors@query_vector).tolist()
                 rows_to_store=[]
-                for (path,signature,_text),vector in zip(unique_order,vectors):
+                for (path,signature,_text),vector,sc in zip(unique_order,vectors,batch_scores):
                     if cancelled():break
                     vec=np.asarray(vector,dtype=np.float32)
                     rows_to_store.append((path,source,signature,encoder.key,vec.tobytes()))
-                    pending_by_key[(path,signature)]=vec
+                    encoded_scores[(path,signature)]=sc
+                    score_by_key[(path,signature)]=sc
                 if rows_to_store:
                     with db:
                         db.executemany('INSERT OR REPLACE INTO semantic_vectors VALUES(?,?,?,?,?)',rows_to_store)
             for path,signature,_text in batch:
                 if cancelled():break
-                vec=pending_by_key.get((path,signature))
-                if vec is not None:
-                    matched_paths.append(path);matched_vectors.append(vec)
+                sc=score_by_key.get((path,signature),encoded_scores.get((path,signature)))
+                if sc is not None:
+                    results.append((sc,path))
             batch=[]
         for offset in range(0,total,_SQL_CHUNK):
             if cancelled():break
@@ -191,26 +222,22 @@ def search(database,paths,query,folder,source='positive',limit=100,cancelled=lam
                 if not text:
                     skipped+=1;progress((done,total,'텍스트 의미 색인 / 검색'));continue
                 signature=hashlib.sha256(text.encode()).hexdigest()
-                in_mem=pending_by_key.get((path,signature))
-                if in_mem is not None:
-                    matched_paths.append(path);matched_vectors.append(in_mem)
+                cached_score=score_by_key.get((path,signature))
+                if cached_score is not None:
+                    results.append((cached_score,path))
                 else:
                     cached=cached_map.get(path)
                     if cached is not None and cached[0]==signature:
                         vector=np.frombuffer(cached[1],dtype=np.float32)
                         if vector.shape==query_vector.shape and np.isfinite(vector).all():
-                            matched_paths.append(path);matched_vectors.append(vector)
+                            chunk_paths.append(path);chunk_sigs.append(signature);chunk_vectors.append(vector)
                         else:
                             batch.append((path,signature,text))
                     else:
                         batch.append((path,signature,text))
                 if len(batch)>=8:consume()
                 progress((done,total,'텍스트 의미 색인 / 검색'))
+            flush_chunk_scores()
         if not cancelled():consume()
-    if matched_vectors:
-        matrix=np.vstack(matched_vectors).astype(np.float32,copy=False)
-        scores=(matrix@query_vector).tolist()
-        matches=sorted(zip(scores,matched_paths),reverse=True)[:limit]
-    else:
-        matches=[]
-    return {'matches':matches,'skipped':skipped,'cancelled':cancelled(),'source':source}
+        flush_chunk_scores()
+    return {'matches':sorted(results,reverse=True)[:limit],'skipped':skipped,'cancelled':cancelled(),'source':source}

@@ -25,14 +25,14 @@ class BatchTagJob(QThread):
 
     def _pull_next_batch(self,done_paths):
         if not self.pull_batches or self.isInterruptionRequested():
-            return []
-        box={'paths':[],'event':threading.Event()}
+            return [],None,None
+        box={'paths':[],'model_dir':None,'precision':None,'event':threading.Event()}
         self.batch_pull.emit(list(done_paths),box)
         while not box['event'].wait(0.05):
             if self.isInterruptionRequested():
-                return []
+                return [],None,None
         next_paths=box.get('paths') or []
-        return list(dict.fromkeys(str(Path(p).resolve()) for p in next_paths))
+        return list(dict.fromkeys(str(Path(p).resolve()) for p in next_paths)),box.get('model_dir'),box.get('precision')
 
     def run(self):
         store=Store(self.root)
@@ -64,9 +64,17 @@ class BatchTagJob(QThread):
                 if pending and not self.isInterruptionRequested():self._infer(store,pending,signature)
                 if not self.pull_batches or self.isInterruptionRequested():
                     break
-                next_paths=self._pull_next_batch(current_paths)
+                next_paths,next_model,next_precision=self._pull_next_batch(current_paths)
                 if not next_paths:
                     break
+                # 배치 경계에서 사용자가 모델·정밀도를 변경한 경우 다음 배치부터 새 서명으로 전환합니다.
+                if next_model and next_model!=self.model_dir:
+                    self.model_dir=next_model
+                    signature=inference_signature(self.model_dir,self.precision)
+                if next_precision and next_precision!=self.precision:
+                    self.precision=next_precision
+                    self.tagger.precision=next_precision
+                    signature=inference_signature(self.model_dir,self.precision)
                 self.stats['total']+=len(next_paths)
                 current_paths=next_paths
         except Exception as exc:

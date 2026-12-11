@@ -218,6 +218,126 @@ class Wave3AiTaggingTests(unittest.TestCase):
         self.assertEqual(job3.stats['cached'], 1)
         self.assertEqual(link_spy.call_count, 1)
 
+        # DB 재오픈 후 복사본의 saved_tags·tag_search 영속 및 tags 행 수 불변 검증
+        check_store = Store(self.root / 'data')
+        try:
+            sig = inference_signature(self.model, 'fp32')
+            orig_saved = check_store.saved_tags(p1, sig, file_stamp(p1))
+            copy_saved = check_store.saved_tags(p1_copy, sig, file_stamp(p1_copy))
+            self.assertEqual(copy_saved, orig_saved)
+            orig_ts = check_store.db.execute('SELECT text FROM tag_search WHERE path=?', (p1,)).fetchone()
+            copy_ts = check_store.db.execute('SELECT text FROM tag_search WHERE path=?', (p1_copy,)).fetchone()
+            self.assertEqual(copy_ts, orig_ts)
+            # p1, p2, legacy_key 총 3건(복사본이 tags 행을 중복 생성하지 않음)
+            self.assertEqual(check_store.db.execute('SELECT COUNT(*) FROM tags').fetchone()[0], 3)
+        finally:
+            check_store.db.close()
+
+    def test_model_switch_a_b_a_updates_tag_search_and_relink_filters_mismatched_tags(self):
+        """모델 A->B->A 전환 시 tag_search 갱신 및 relink_source SHA256 불일치 tag_runs 오염 차단을 검증."""
+        from bmk_studio.core import fingerprint
+        from bmk_studio.relink import relink_source
+
+        model_b = self.root / 'wd_model_b'
+        model_b.mkdir()
+        for name in ('config.json', 'model.safetensors', 'selected_tags.csv'):
+            (model_b / name).write_text(f'model-b-{name}', encoding='utf-8')
+
+        p1 = self._make_png('switch.png', 'purple')
+        data = self.root / 'aba_data'
+
+        class _ModelAwareTagger:
+            precision = 'fp32'
+            def run_many(self, paths, model_dir):
+                tag = 'alpha_only' if Path(model_dir).name == 'wd_model' else 'beta_only'
+                return [{'device': 'cpu', 'model': Path(model_dir).name, 'precision': 'fp32', 'scores': [{'tag': tag, 'category': 0, 'score': 0.9}]} for _ in paths]
+
+        t = _ModelAwareTagger()
+        BatchTagJob([p1], str(self.model), t, data, batch_size=2).run()
+        BatchTagJob([p1], str(model_b), t, data, batch_size=2).run()
+        # 모델 A로 복귀: saved_tags 히트이지만 tag_search는 beta_only -> alpha_only로 갱신되어야 함
+        j3 = BatchTagJob([p1], str(self.model), t, data, batch_size=2)
+        j3.run()
+        self.assertEqual(j3.stats['cached'], 1)
+        st = Store(data)
+        try:
+            ts = st.db.execute('SELECT text FROM tag_search WHERE path=?', (p1,)).fetchone()[0]
+            self.assertIn('alpha_only', ts)
+            self.assertNotIn('beta_only', ts)
+        finally:
+            st.db.close()
+
+        # relink_source: X의 태그 기록이 있는 경로에 Y로 교체 후 Y를 재연결해도 X의 태그가 복사되지 않아야 함
+        r_data = self.root / 'relink_data'
+        old_p = self.root / 'slot.png'
+        new_p = self.root / 'moved_y.png'
+        Image.new('RGB', (40, 40), 'red').save(old_p)
+        st_r = Store(r_data)
+        try:
+            BatchTagJob([str(old_p)], str(self.model), t, r_data, batch_size=1).run()
+            # 이제 같은 경로에 다른 이미지 Y를 덮어쓰고 Y의 해시를 remember_source
+            Image.new('RGB', (60, 60), 'cyan').save(old_p)
+            shutil.copy2(old_p, new_p)
+            y_hash = fingerprint(old_p)
+            st_r.remember_source(old_p, y_hash)
+        finally:
+            st_r.db.close()
+        relink_source(r_data, old_p, new_p)
+        st_after = Store(r_data)
+        try:
+            sig = inference_signature(self.model, 'fp32')
+            # X의 캐시 키 해시 != Y의 해시이므로 새 경로에 X의 태그가 연결되면 안 됨
+            self.assertIsNone(st_after.saved_tags(new_p, sig, file_stamp(new_p)))
+            self.assertIsNone(st_after.db.execute('SELECT text FROM tag_search WHERE path=?', (str(new_p),)).fetchone())
+        finally:
+            st_after.db.close()
+
+    def test_semantic_single_flight_and_similar_groups_distance_order(self):
+        """동시 get_encoder single-flight 중복 로드 방지 및 similar_groups 거리순 정렬을 검증."""
+        from bmk_studio.discovery import similar_groups
+
+        m1 = self._make_semantic_model_dir('sf_model')
+        gate = threading.Event()
+        entered = threading.Event()
+        init_count = {'n': 0}
+
+        class _SlowEncoder:
+            key = 'slow-enc'
+            def __init__(self, folder):
+                init_count['n'] += 1
+                entered.set()
+                gate.wait(5)
+
+        out = []
+        with patch.object(semantic, 'Encoder', _SlowEncoder):
+            t1 = threading.Thread(target=lambda: out.append(semantic.get_encoder(m1)))
+            t2 = threading.Thread(target=lambda: out.append(semantic.get_encoder(m1)))
+            t1.start()
+            self.assertTrue(entered.wait(5))
+            t2.start()
+            time.sleep(0.05)
+            gate.set()
+            t1.join(5); t2.join(5)
+        self.assertEqual(init_count['n'], 1)
+        self.assertEqual(len(out), 2)
+        self.assertIs(out[0], out[1])
+
+        # similar_groups: anchor(0), 거리 6(far), 거리 1(near) 순으로 입력해도 [anchor, near, far] 정렬
+        store = Store(self.root / 'sim_data')
+        db_path = store.root / 'library.sqlite3'
+        try:
+            p_anchor = self._make_png('sim_anchor.png', 'white')
+            p_far = self._make_png('sim_far.png', 'white')
+            p_near = self._make_png('sim_near.png', 'white')
+            with store.db:
+                store.db.execute('INSERT INTO visual_signatures VALUES(?,?,?,?,?)', (p_anchor, file_stamp(p_anchor), hex(0b00000000), 1.0, '[0.5,0.5,0.5]'))
+                store.db.execute('INSERT INTO visual_signatures VALUES(?,?,?,?,?)', (p_far, file_stamp(p_far), hex(0b00111111), 1.0, '[0.5,0.5,0.5]'))
+                store.db.execute('INSERT INTO visual_signatures VALUES(?,?,?,?,?)', (p_near, file_stamp(p_near), hex(0b00000001), 1.0, '[0.5,0.5,0.5]'))
+        finally:
+            store.db.close()
+        res = similar_groups(db_path, [p_anchor, p_far, p_near], radius=8)
+        self.assertEqual(res['groups'], [[p_anchor, p_near, p_far]])
+
     def test_tagger_unload_releases_vram_before_model_or_precision_switch(self):
         """모델/정밀도 전환 시 새 모델 생성 전에 기존 모델 .to('cpu') 및 torch.cuda.empty_cache()가 호출되는지 검증."""
         events = []

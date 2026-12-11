@@ -2,7 +2,7 @@
 import json,uuid,shutil
 from pathlib import Path
 from contextlib import closing
-from .core import Store,connect_db,fingerprint,file_stamp,json_text,sync_image_index_meta
+from .core import Store,connect_db,fingerprint,file_stamp,json_text,searchable_tags,sync_image_index_meta
 from .sessions import Sessions
 
 def relink_source(root,old,new):
@@ -41,8 +41,24 @@ def relink_source(root,old,new):
                 db.execute(f'INSERT INTO {name}.checkpoints VALUES(?,?,?,?,?)',(new,json_text(state),target.name,row[2],row[3]))
             db.execute('INSERT INTO assets SELECT ?,metadata,draft,negative,memo FROM assets WHERE path=?',(new,old))
             db.execute('INSERT INTO image_index SELECT ?,?,searchable,thumbnail FROM image_index WHERE path=?',(new,stamp,old))
-            db.execute('INSERT INTO tag_runs SELECT ?,model_signature,?,cache_key FROM tag_runs WHERE path=?',(new,stamp,old))
-            db.execute('INSERT INTO tag_search SELECT ?,?,text FROM tag_search WHERE path=?',(new,stamp,old))
+            # 재연결 검증된 원본 해시(digest)와 일치하는 캐시 키의 tag_runs만 복사해 다른 이미지 태그 오염을 방지합니다.
+            db.execute(
+                "INSERT INTO tag_runs SELECT ?,model_signature,?,cache_key FROM tag_runs "
+                "WHERE path=? AND (instr(cache_key,'|')=0 OR substr(cache_key,1,instr(cache_key,'|')-1)=?)",
+                (new,stamp,old,digest),
+            )
+            latest_tag=db.execute(
+                'SELECT t.scores FROM tag_runs r JOIN tags t ON t.cache_key=r.cache_key '
+                'WHERE r.path=? ORDER BY r.rowid DESC LIMIT 1',
+                (new,),
+            ).fetchone()
+            if latest_tag is not None:
+                try:tag_text=searchable_tags(json.loads(latest_tag[0]))
+                except (ValueError,TypeError,AttributeError):tag_text=None
+                if tag_text is not None:
+                    db.execute('INSERT OR REPLACE INTO tag_search VALUES(?,?,?)',(new,stamp,tag_text))
+            elif db.execute('SELECT 1 FROM tag_runs WHERE path=? LIMIT 1',(old,)).fetchone() is None:
+                db.execute('INSERT INTO tag_search SELECT ?,?,text FROM tag_search WHERE path=?',(new,stamp,old))
             copied_index=db.execute('SELECT searchable FROM image_index WHERE path=?',(new,)).fetchone()
             if copied_index is not None:
                 sync_image_index_meta(db,new,stamp,copied_index[0])
