@@ -581,46 +581,75 @@ def _read_stealth_pnginfo(img: "Image.Image") -> Optional[str]:
 
     tEXt/EXIF 가 전부 털린 사본(리사이즈·재인코딩 등)에서도 프롬프트가 살아있는
     경우가 있어 최후 폴백으로만 쓴다. 비트는 열 우선(column-major)으로 읽는다.
+    비-stealth RGBA 이미지의 전체 픽셀 스캔을 피하기 위해 앞 열 시그니처를 먼저 검사한다.
     """
-    try:
-        import numpy as np
-    except Exception:
-        return None
-
     if img.mode not in ("RGBA", "LA", "PA"):
         return None
 
-    try:
-        arr = np.array(img.convert("RGBA"))
-        # (h, w, 4) → 알파만, 열 우선 순서로 펼치기
-        alpha = arr[:, :, 3]
-        bits = np.unpackbits((alpha & 1).astype(np.uint8).T.reshape(-1, 1), axis=1)[:, 7]
-    except Exception:
+    w, h = img.size
+    header_bits_needed = _STEALTH_MAGIC_BITS + 32
+    if w <= 0 or h <= 0 or w * h < header_bits_needed:
         return None
 
-    if bits.size < _STEALTH_MAGIC_BITS + 32:
+    try:
+        import numpy as np
+    except Exception:
         return None
 
     def _bits_to_bytes(chunk) -> bytes:
         usable = (chunk.size // 8) * 8
         return np.packbits(chunk[:usable]).tobytes()
 
+    def _alpha_bits(region: "Image.Image"):
+        if region.mode == "RGBA":
+            alpha = np.asarray(region.getchannel("A"), dtype=np.uint8)
+        elif region.mode == "LA":
+            alpha = np.asarray(region.getchannel("A"), dtype=np.uint8)
+        else:
+            alpha = np.asarray(region.convert("RGBA").getchannel("A"), dtype=np.uint8)
+        return (alpha & 1).T.reshape(-1)
+
+    # 1단계: 시그니처(120비트)가 들어있는 앞 열만 선검사(h >= 120이면 딱 1열)
+    magic_cols = min(w, ( _STEALTH_MAGIC_BITS + h - 1 ) // h)
     try:
-        magic = _bits_to_bytes(bits[:_STEALTH_MAGIC_BITS]).decode("ascii", errors="ignore")
+        magic_bits = _alpha_bits(img.crop((0, 0, magic_cols, h)))
+        magic = _bits_to_bytes(magic_bits[:_STEALTH_MAGIC_BITS]).decode("ascii", errors="ignore")
     except Exception:
         return None
     if magic not in _STEALTH_MAGICS:
         return None
     compressed = _STEALTH_MAGICS[magic]
 
-    length_bits = bits[_STEALTH_MAGIC_BITS:_STEALTH_MAGIC_BITS + 32]
-    payload_bits = int.from_bytes(_bits_to_bytes(length_bits), "big")
+    # 2단계: 길이(32비트)까지 포함한 헤더 열 읽기(h >= 152이면 이미 1단계에 포함됨)
+    header_cols = min(w, (header_bits_needed + h - 1) // h)
+    try:
+        if header_cols > magic_cols:
+            header_bits = _alpha_bits(img.crop((0, 0, header_cols, h)))
+        else:
+            header_bits = magic_bits
+        length_bits = header_bits[_STEALTH_MAGIC_BITS:header_bits_needed]
+        payload_bits = int.from_bytes(_bits_to_bytes(length_bits), "big")
+    except Exception:
+        return None
+
     if payload_bits <= 0 or payload_bits > _STEALTH_MAX_BYTES * 8:
         return None
 
-    start = _STEALTH_MAGIC_BITS + 32
+    start = header_bits_needed
     end = start + payload_bits
-    if end > bits.size:
+    if end > w * h:
+        return None
+
+    # 3단계: 실제 페이로드에 필요한 열만 읽기
+    need_cols = min(w, (end + h - 1) // h)
+    try:
+        if need_cols <= header_cols:
+            bits = header_bits
+        elif need_cols == w:
+            bits = _alpha_bits(img)
+        else:
+            bits = _alpha_bits(img.crop((0, 0, need_cols, h)))
+    except Exception:
         return None
 
     payload = _bits_to_bytes(bits[start:end])
@@ -634,49 +663,118 @@ def _read_stealth_pnginfo(img: "Image.Image") -> Optional[str]:
     return text if text.strip() else None
 
 
-def _read_metadata(path: Path) -> Dict[str, Any]:
-    """PNG tEXt/zTXt/iTXt + EXIF UserComment/ImageDescription 을 평평한 dict로."""
-    out: Dict[str, Any] = {}
+_PNG_META_CHUNKS = frozenset((b"tEXt", b"zTXt", b"iTXt", b"eXIf"))
+
+
+def _png_has_trailing_metadata(img: "Image.Image") -> bool:
+    """PNG/APNG 첫 IDAT 이후에 텍스트/EXIF 메타데이터 청크가 존재하는지 픽셀 디코딩 없이 검사한다."""
+    if getattr(img, "format", None) != "PNG":
+        return False
+    fp = getattr(img, "fp", None)
+    if fp is None:
+        return True
     try:
-        with Image.open(path) as img:
+        saved = fp.tell()
+    except Exception:
+        return True
+    try:
+        fp.seek(0)
+        if fp.read(8) != b"\x89PNG\r\n\x1a\n":
+            return True
+        seen_idat = False
+        while True:
+            header = fp.read(8)
+            if len(header) < 8:
+                return True
+            length = int.from_bytes(header[:4], "big")
+            ctype = header[4:8]
+            if ctype == b"IEND":
+                return False
+            if ctype in (b"IDAT", b"fdAT"):
+                seen_idat = True
+            elif seen_idat and ctype in _PNG_META_CHUNKS:
+                return True
+            fp.seek(length + 4, 1)
+    except Exception:
+        return True
+    finally:
+        try:
+            fp.seek(saved)
+        except Exception:
+            pass
+
+
+def _get_exif_no_decode(img: "Image.Image", *, png_trailing: Optional[bool] = None):
+    """PNG에서 trailing 메타가 없으면 픽셀 디코딩(load) 없이 EXIF만 읽는다."""
+    if getattr(img, "format", None) == "PNG":
+        if png_trailing is None:
+            png_trailing = _png_has_trailing_metadata(img)
+        if not png_trailing:
+            return Image.Image.getexif(img)
+        # APNG에서 getexif()가 load()를 먼저 호출하면 frame 0에서 _text가 빈 dict로 고정되므로 text를 먼저 읽는다.
+        _ = getattr(img, "text", None)
+    return img.getexif()
+
+
+def _read_metadata_from_image(img: "Image.Image", exif=None, *, png_trailing: Optional[bool] = None) -> Dict[str, Any]:
+    """이미 열린 PIL.Image 에서 PNG tEXt/zTXt/iTXt + EXIF + stealth pnginfo 를 추출한다."""
+    out: Dict[str, Any] = {}
+    if getattr(img, "format", None) == "PNG":
+        if png_trailing is None:
+            png_trailing = _png_has_trailing_metadata(img)
+        if png_trailing:
             text = getattr(img, "text", None)
-            if isinstance(text, dict):
-                for k, v in text.items():
-                    if isinstance(v, str):
-                        out[str(k)] = v
+        else:
+            png_stream = getattr(img, "png", None)
+            text = getattr(png_stream, "im_text", None) if png_stream is not None else getattr(img, "_text", None)
+    else:
+        text = getattr(img, "text", None)
 
-            for k, v in (img.info or {}).items():
-                if str(k) in out or _norm(k) in _SKIP_CHUNK_KEYS:
-                    continue
-                if isinstance(v, bytes):
-                    continue
-                if isinstance(v, str):
-                    out[str(k)] = v
+    if isinstance(text, dict):
+        for k, v in text.items():
+            if isinstance(v, str):
+                out[str(k)] = v
 
-            try:
-                exif = img.getexif()
-                if exif:
-                    desc = exif.get(270)  # ImageDescription
-                    if isinstance(desc, str) and desc.strip():
-                        out.setdefault("ImageDescription", desc)
-                    ifd = exif.get_ifd(0x8769) or {}
-                    uc = ifd.get(37510)  # UserComment
-                    if isinstance(uc, bytes):
-                        uc = _decode_user_comment(uc)
-                    if isinstance(uc, str) and uc.strip():
-                        out.setdefault("UserComment", uc)
-            except Exception:
-                pass
+    for k, v in (img.info or {}).items():
+        if str(k) in out or _norm(k) in _SKIP_CHUNK_KEYS:
+            continue
+        if isinstance(v, bytes):
+            continue
+        if isinstance(v, str):
+            out[str(k)] = v
 
-            if not out:
-                hidden = _read_stealth_pnginfo(img)
-                if hidden:
-                    out["stealth_pnginfo"] = hidden
-                    logger.info("%s stealth pnginfo 에서 메타데이터 복구", _TAG)
-    except UnidentifiedImageError as exc:
-        raise ValueError(f"읽을 수 없는 이미지 형식: {path}") from exc
+    try:
+        if exif is None:
+            exif = _get_exif_no_decode(img, png_trailing=png_trailing)
+        if exif:
+            desc = exif.get(270)  # ImageDescription
+            if isinstance(desc, str) and desc.strip():
+                out.setdefault("ImageDescription", desc)
+            ifd = exif.get_ifd(0x8769) or {}
+            uc = ifd.get(37510)  # UserComment
+            if isinstance(uc, bytes):
+                uc = _decode_user_comment(uc)
+            if isinstance(uc, str) and uc.strip():
+                out.setdefault("UserComment", uc)
+    except Exception:
+        pass
+
+    if not out:
+        hidden = _read_stealth_pnginfo(img)
+        if hidden:
+            out["stealth_pnginfo"] = hidden
+            logger.info("%s stealth pnginfo 에서 메타데이터 복구", _TAG)
 
     return out
+
+
+def _read_metadata(path: Path) -> Dict[str, Any]:
+    """PNG tEXt/zTXt/iTXt + EXIF UserComment/ImageDescription 을 평평한 dict로."""
+    try:
+        with Image.open(path) as img:
+            return _read_metadata_from_image(img)
+    except UnidentifiedImageError as exc:
+        raise ValueError(f"읽을 수 없는 이미지 형식: {path}") from exc
 
 
 # ─── 원본 파일 경로 역추적 ──────────────────────────────────────
