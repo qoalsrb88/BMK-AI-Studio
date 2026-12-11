@@ -1,7 +1,8 @@
 """Follow-up discovery tools integrated into the local workspace."""
 import json,calendar
 from pathlib import Path
-from PySide6.QtCore import Qt,QTimer,QDate,QStringListModel
+from PySide6.QtCore import Qt,QTimer,QDate,QStringListModel,QSize
+from PySide6.QtGui import QIcon,QPixmap
 from PySide6.QtWidgets import (QDialog,QVBoxLayout,QLabel,QComboBox,QDateEdit,QCheckBox,QDialogButtonBox,
     QListWidget,QListWidgetItem,QTreeWidget,QTreeWidgetItem,QLineEdit,QSpinBox,QCompleter,QFileDialog,QInputDialog)
 from .workspace import line,action
@@ -107,8 +108,34 @@ class DiscoveryMixin:
 
     def visible_paths(self):return [self.library.proxy.index(n,0).data(Qt.ItemDataRole.UserRole) for n in range(self.library.proxy.rowCount())]
 
-    def show_discovery_paths(self,paths):
-        self.library.transient_paths=set(paths)&set(self.library_items);self.library.proxy.beginFilterChange();self.library.proxy.endFilterChange();self.apply_browser_filters()
+    def _discovery_icons_bulk(self,paths):
+        """갤러리 캐시·큰 썸네일 큐를 오염시키지 않고 전용 벌크 SQL로 썸네일 아이콘을 일괄 로드합니다."""
+        icons={}
+        missing=[]
+        for path in dict.fromkeys(p for p in paths if p):
+            cached=self.library.records.icons.get(path)
+            if cached is not None and not cached.isNull():
+                icons[path]=cached
+            else:
+                missing.append(path)
+        if missing and self.library.database:
+            from contextlib import closing
+            from .core import connect_db
+            with closing(connect_db(self.library.database,wal=False)) as db:
+                for offset in range(0,len(missing),400):
+                    chunk=missing[offset:offset+400]
+                    placeholders=','.join('?' for _ in chunk)
+                    for path,blob in db.execute(f'SELECT path,thumbnail FROM image_index WHERE path IN ({placeholders})',chunk):
+                        if not blob:continue
+                        pix=QPixmap()
+                        if pix.loadFromData(blob):
+                            icons[path]=QIcon(pix)
+        return icons
+
+    def show_discovery_paths(self,paths,ordered=False):
+        ordered_paths=list(dict.fromkeys(p for p in paths if p in self.library_items))
+        self.library.set_transient_scope(ordered_paths,ordered=ordered)
+        self.apply_browser_filters()
         self.workspace_mode.setCurrentIndex(0)
 
     def find_similar(self):
@@ -123,13 +150,50 @@ class DiscoveryMixin:
     def similar_results(self,result):
         dialog=QDialog(self);dialog.setWindowTitle('시각적으로 비슷한 후보');fit_to_screen(dialog,720,530);layout=QVBoxLayout(dialog)
         layout.addWidget(QLabel(f"{len(result['groups'])}개 그룹 · 읽기 실패 {len(result['failed'])}개"+(' · 취소된 부분 결과' if result['cancelled'] else '')+'\n모양·평균색·비율 기준 후보입니다. 동일 파일 판정이 아니며 자동 삭제하지 않습니다.'))
-        tree=QTreeWidget();tree.setHeaderLabel('그룹 선택 후 갤러리에서 확인');layout.addWidget(tree)
+        tree=QTreeWidget();tree.setHeaderLabel('그룹 선택 후 갤러리에서 확인');tree.setIconSize(QSize(48,48));layout.addWidget(tree)
+        parents=[]
         for n,paths in enumerate(result['groups'][:500]):
-            parent=QTreeWidgetItem([f'그룹 {n+1} · {len(paths)}개']);parent.setData(0,Qt.ItemDataRole.UserRole,paths);tree.addTopLevelItem(parent)
-            for path in paths[:200]:child=QTreeWidgetItem([Path(path).name]);child.setToolTip(0,path);child.setData(0,Qt.ItemDataRole.UserRole,[path]);parent.addChild(child)
+            parent=QTreeWidgetItem([f'그룹 {n+1} · {len(paths)}개']);parent.setData(0,Qt.ItemDataRole.UserRole,paths)
+            tree.addTopLevelItem(parent);parents.append(parent)
+            for path in paths[:200]:
+                child=QTreeWidgetItem([Path(path).name]);child.setToolTip(0,path);child.setData(0,Qt.ItemDataRole.UserRole,[path])
+                parent.addChild(child)
+        def load_visible_group_icons(*_args):
+            need=[]
+            vp=tree.viewport().rect()
+            for idx,parent in enumerate(parents):
+                if parent.data(0,Qt.ItemDataRole.UserRole+2):continue
+                if idx<40 or (vp.isValid() and vp.intersects(tree.visualItemRect(parent))):
+                    paths=parent.data(0,Qt.ItemDataRole.UserRole) or []
+                    if paths:need.append((parent,paths[0]))
+            if not need:return
+            icon_map=self._discovery_icons_bulk([p for _,p in need])
+            for parent,p in need:
+                parent.setData(0,Qt.ItemDataRole.UserRole+2,True)
+                ic=icon_map.get(p)
+                if ic:parent.setIcon(0,ic)
+        def load_group_icons(parent_item):
+            if parent_item.data(0,Qt.ItemDataRole.UserRole+1):return
+            parent_item.setData(0,Qt.ItemDataRole.UserRole+1,True)
+            paths=parent_item.data(0,Qt.ItemDataRole.UserRole) or []
+            child_paths=[]
+            for idx in range(parent_item.childCount()):
+                cp=parent_item.child(idx).data(0,Qt.ItemDataRole.UserRole) or []
+                if cp:child_paths.append(cp[0])
+            icon_map=self._discovery_icons_bulk(([paths[0]] if paths else [])+child_paths)
+            if paths and parent_item.icon(0).isNull() and paths[0] in icon_map:
+                parent_item.setData(0,Qt.ItemDataRole.UserRole+2,True)
+                parent_item.setIcon(0,icon_map[paths[0]])
+            for idx in range(parent_item.childCount()):
+                child=parent_item.child(idx)
+                cp=child.data(0,Qt.ItemDataRole.UserRole) or []
+                if cp and cp[0] in icon_map:child.setIcon(0,icon_map[cp[0]])
+        load_visible_group_icons()
+        tree.itemExpanded.connect(load_group_icons)
+        tree.verticalScrollBar().valueChanged.connect(load_visible_group_icons)
         def show():
             item=tree.currentItem()
-            if item:self.show_discovery_paths(item.data(0,Qt.ItemDataRole.UserRole));dialog.accept()
+            if item:self.show_discovery_paths(item.data(0,Qt.ItemDataRole.UserRole),ordered=True);dialog.accept()
         layout.addWidget(action('선택 후보를 갤러리에서 보기',show));layout.addWidget(QLabel('최대 500개 그룹/그룹당 200개 이름 표시 · 그룹 선택 시 전체 소속 표시 · 모두 해제로 원래 목록 복귀'))
         dialog.exec()
 
@@ -161,11 +225,30 @@ class DiscoveryMixin:
     def semantic_results(self,result,query):
         dialog=QDialog(self);dialog.setWindowTitle('의미 검색 결과');fit_to_screen(dialog,700,550);layout=QVBoxLayout(dialog)
         label=QLabel(f"검색: {query}\n텍스트 없는 이미지 {result['skipped']}개 제외 · 코사인 유사도 순 상위 100개"+(' · 취소된 부분 결과' if result['cancelled'] else ''));label.setWordWrap(True);layout.addWidget(label)
-        items=QListWidget();layout.addWidget(items)
+        items=QListWidget();items.setIconSize(QSize(56,56));layout.addWidget(items)
+        entries=[]
         for score,path in result['matches']:
-            item=QListWidgetItem(f'{score:.3f} · {Path(path).name}');item.setData(Qt.ItemDataRole.UserRole,path);item.setToolTip(path);items.addItem(item)
+            item=QListWidgetItem(f'{score:.3f} · {Path(path).name}');item.setData(Qt.ItemDataRole.UserRole,path);item.setToolTip(path);items.addItem(item);entries.append((item,path))
+        # 첫 화면 20개는 즉시 벌크 로드하고, 나머지는 짧은 타이머 청크로 UI 멈춤 없이 채웁니다.
+        first_chunk=entries[:20]
+        if first_chunk:
+            first_icons=self._discovery_icons_bulk([p for _,p in first_chunk])
+            for item,p in first_chunk:
+                if p in first_icons:item.setIcon(first_icons[p])
+        rest_cursor=[20]
+        icon_timer=QTimer(dialog);icon_timer.setInterval(15)
+        def load_more_icons():
+            start=rest_cursor[0]
+            if start>=len(entries):icon_timer.stop();return
+            chunk=entries[start:start+20];rest_cursor[0]=start+len(chunk)
+            chunk_icons=self._discovery_icons_bulk([p for _,p in chunk])
+            for item,p in chunk:
+                if p in chunk_icons:item.setIcon(chunk_icons[p])
+            if rest_cursor[0]>=len(entries):icon_timer.stop()
+        icon_timer.timeout.connect(load_more_icons)
+        if len(entries)>20:icon_timer.start()
         def open_item(item):
             dialog.accept();self.safe(lambda:self.load(item.data(Qt.ItemDataRole.UserRole)));self.workspace_mode.setCurrentIndex(1)
         items.itemDoubleClicked.connect(open_item)
-        def gallery():self.show_discovery_paths([path for score,path in result['matches']]);dialog.accept()
-        layout.addWidget(action('결과를 갤러리에서 보기',gallery));layout.addWidget(QLabel('점수는 정답 확률이 아닙니다. 갤러리에서는 현재 정렬을 유지합니다.'));dialog.exec()
+        def gallery():self.show_discovery_paths([path for score,path in result['matches']],ordered=True);dialog.accept()
+        layout.addWidget(action('결과를 갤러리에서 보기',gallery));layout.addWidget(QLabel('점수는 정답 확률이 아닙니다. 갤러리에서 보기 시 유사도 점수순으로 정렬되며, 정렬 변경이나 모두 해제로 원래 정렬에 복귀합니다.'));dialog.exec()

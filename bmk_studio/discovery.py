@@ -319,12 +319,20 @@ def similar_groups(database,paths,radius=8,cancelled=lambda:False,progress=lambd
                     if stamp!=file_stamp(path):raise ValueError('읽는 중 변경됨')
                     with db:db.execute('INSERT OR REPLACE INTO visual_signatures VALUES(?,?,?,?,?)',(path,stamp,hex(value),aspect,json.dumps(color)))
                 match=None
+                rank=(0,0.0,0.0)
                 for index in tree.find(value,radius):
                     anchor=anchors[index]
-                    if abs(math.log(aspect/anchor[1]))<.15 and np.linalg.norm(np.asarray(color)-anchor[2])<.25:match=index;break
+                    aspect_diff=abs(math.log(aspect/anchor[1]))
+                    color_diff=float(np.linalg.norm(np.asarray(color)-anchor[2]))
+                    if aspect_diff<.15 and color_diff<.25:
+                        match=index
+                        rank=((anchor[0]^value).bit_count(),color_diff,aspect_diff)
+                        break
                 if match is None:
                     match=len(anchors);anchors.append((value,aspect,np.asarray(color)));groups.append([]);tree.add(value,match)
-                groups[match].append(path)
+                    rank=(-1,0.0,0.0)
+                groups[match].append((rank,n,path))
             except Exception as exc:failed.append((path,str(exc)))
             progress((n+1,len(paths),'시각 유사도 색인'))
-    return {'groups':[group for group in groups if len(group)>1],'failed':failed,'cancelled':cancelled()}
+    ordered_groups=[[path for _rank,_order,path in sorted(group,key=lambda item:(item[0],item[1]))] for group in groups if len(group)>1]
+    return {'groups':ordered_groups,'failed':failed,'cancelled':cancelled()}

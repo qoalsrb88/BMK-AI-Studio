@@ -37,6 +37,14 @@ def json_text(value):
         return str(v)
     return json.dumps(value, ensure_ascii=False, indent=2, default=fallback)
 
+def compact_json_text(value):
+    """DB 대용량 점수 캐시용 compact JSON 직렬화(기존 pretty JSON 읽기와 100% 하위 호환)."""
+    def fallback(v):
+        if isinstance(v, bytes):
+            return v.decode('utf-8', errors='replace')
+        return str(v)
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'), default=fallback)
+
 def fingerprint(path):
     h = hashlib.sha256()
     with open(path, 'rb') as f:
@@ -412,7 +420,7 @@ class Store:
 
     def cache(self, key, scores=None):
         if scores is not None:
-            self.db.execute('INSERT OR REPLACE INTO tags VALUES(?,?)', (key, json_text(scores)))
+            self.db.execute('INSERT OR REPLACE INTO tags VALUES(?,?)', (key, compact_json_text(scores)))
             self.db.commit()
             return scores
         row = self.db.execute('SELECT scores FROM tags WHERE cache_key=?', (key,)).fetchone()
@@ -549,10 +557,31 @@ class Store:
 
     def record_tag_run(self, path, model_signature, stamp, key, result):
         with self.db:
-            self.db.execute('INSERT OR REPLACE INTO tags VALUES(?,?)', (key,json_text(result)))
+            self.db.execute('INSERT OR REPLACE INTO tags VALUES(?,?)', (key,compact_json_text(result)))
             self.db.execute('INSERT OR REPLACE INTO tag_runs VALUES(?,?,?,?)', (str(path),model_signature,stamp,key))
             self.db.execute('INSERT OR REPLACE INTO tag_search VALUES(?,?,?)',(str(path),stamp,searchable_tags(result)))
             sync_image_fts_extras(self.db, path)
+
+    def link_tag_run(self, path, model_signature, stamp, key, result):
+        """tags 테이블에 이미 캐시된 key가 있을 때 scores 재쓰기를 생략하고 tag_runs·tag_search만 연결합니다."""
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO tag_runs VALUES(?,?,?,?)', (str(path), model_signature, stamp, key))
+            self.db.execute('INSERT OR REPLACE INTO tag_search VALUES(?,?,?)', (str(path), stamp, searchable_tags(result)))
+            sync_image_fts_extras(self.db, path)
+
+    def ensure_tag_search(self, path, stamp, result):
+        """saved_tags 히트 시 tag_search가 이미 같은 텍스트이면 DB 쓰기를 0회로 유지하고, 없거나 다른 모델 결과면 갱신합니다."""
+        path_str = str(path)
+        expected = searchable_tags(result)
+        row = self.db.execute(
+            'SELECT text FROM tag_search WHERE path=? AND stamp=?', (path_str, stamp)
+        ).fetchone()
+        if row is not None and row[0] == expected:
+            return False
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO tag_search VALUES(?,?,?)', (path_str, stamp, expected))
+            sync_image_fts_extras(self.db, path_str)
+        return True
 
     def saved_tags(self, path, model_signature, stamp):
         row=self.db.execute('SELECT t.scores FROM tag_runs r JOIN tags t ON t.cache_key=r.cache_key '

@@ -228,10 +228,10 @@ class WorkspaceMixin:
         self.date_filters={};self.apply_browser_filters()
 
     def clear_transient_scope(self):
-        self.library.transient_paths=None;self.apply_browser_filters()
+        self.library.clear_transient_scope();self.apply_browser_filters()
 
     def clear_browser_filters(self):
-        self.date_filters={};self.library.transient_paths=None
+        self.date_filters={};self.library.clear_transient_scope()
         self.source_filter.clear();self.models_filter.clear();self.search.clear();self.favorite_filter.setChecked(False);self.saved_search.setCurrentIndex(0)
         for widget in (self.scope,self.aspect_filter,self.pixels_filter,self.days_filter,self.tagged_filter,self.rating_filter,self.collection_filter):widget.setCurrentIndex(0)
         self.apply_browser_filters()
