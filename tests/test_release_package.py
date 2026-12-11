@@ -21,10 +21,13 @@ class ReleasePackageTests(unittest.TestCase):
             path.unlink()
         # Legitimate third-party package subdirs under _internal remain allowed.
         for rel in ('_internal/timm/data/imagenet_real_labels.json','_internal/timm/models/resnet.py',
-                    '_internal/torch/utils/data/dataset.py','_internal/sympy/utilities/mathml/data/entities.json'):
+                    '_internal/torch/utils/data/dataset.py','_internal/torch/_vendor/quack/cache/__init__.py',
+                    '_internal/sympy/utilities/mathml/data/entities.json'):
             path=self.bundle/rel;path.parent.mkdir(parents=True,exist_ok=True);path.write_text('{}',encoding='utf-8')
         report=release.inspect_bundle(self.bundle)
-        self.assertIn('_internal/timm/data/imagenet_real_labels.json',{item['path'] for item in report['files']})
+        paths={item['path'] for item in report['files']}
+        self.assertIn('_internal/timm/data/imagenet_real_labels.json',paths)
+        self.assertIn('_internal/torch/_vendor/quack/cache/__init__.py',paths)
         (self.bundle/'build-info.json').write_text(json.dumps({'source_dirty':True,'source_commit':'1'*40}))
         with self.assertRaises(ValueError):release.inspect_bundle(self.bundle)
     def test_rejects_excluded_runtime_binaries(self):

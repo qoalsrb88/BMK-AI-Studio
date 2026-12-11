@@ -11,6 +11,7 @@ ALLOWED_RUNTIME_PREFIXES=(
     ('_internal','torch','distributed','elastic','utils','data'),
     ('_internal','torch','include','torch','csrc','api','include','torch','data'),
     ('_internal','torch','testing','_internal','data'),
+    ('_internal','torch','_vendor','quack','cache'),
     ('_internal','torchvision','models'),
     ('_internal','tokenizers','models'),
     ('_internal','onnxruntime','transformers','models'),
@@ -35,7 +36,7 @@ def _is_private_path(rel):
     if len(parts)>=2 and parts[0]=='_internal' and parts[1] in DENIED_DIRS:return True
     for i,part in enumerate(dirs):
         if part not in DENIED_DIRS:continue
-        if part in ('data','models') and (tuple(dirs[:i+1]) in ALLOWED_RUNTIME_PREFIXES or (i>=3 and tuple(dirs[:2])==('_internal','third_party_licenses'))):
+        if part in ('data','models','cache') and (tuple(dirs[:i+1]) in ALLOWED_RUNTIME_PREFIXES or (part in ('data','models') and i>=3 and tuple(dirs[:2])==('_internal','third_party_licenses'))):
             continue
         return True
     return False
