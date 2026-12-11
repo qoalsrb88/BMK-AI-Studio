@@ -27,6 +27,13 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertIn('_internal/timm/data/imagenet_real_labels.json',{item['path'] for item in report['files']})
         (self.bundle/'build-info.json').write_text(json.dumps({'source_dirty':True,'source_commit':'1'*40}))
         with self.assertRaises(ValueError):release.inspect_bundle(self.bundle)
+    def test_rejects_excluded_runtime_binaries(self):
+        for rel in ('_internal/PySide6/opengl32sw.dll','_internal/PySide6/plugins/imageformats/qpdf.dll',
+                    '_internal/PySide6/plugins/platforminputcontexts/qtvirtualkeyboardplugin.dll',
+                    '_internal/torch/bin/protoc.exe','_internal/imagecodecs/_avif.pyd','_internal/imagecodecs/_brunsli.pyd'):
+            path=self.bundle/rel;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(b'stub')
+            with self.assertRaises(ValueError,msg=rel):release.inspect_bundle(self.bundle)
+            path.unlink()
     def test_archive_manifest_matches_and_existing_outputs_survive(self):
         output=self.root/'release.zip';report=release.package(self.bundle,output)
         with zipfile.ZipFile(output) as archive:

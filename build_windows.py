@@ -5,6 +5,31 @@ from pathlib import Path
 
 ROOT=Path(__file__).resolve().parent
 
+# 런타임에서 전혀 사용하지 않는 모듈만 안전 제외합니다(CUDA·torch 핵심·sympy·timm·OpenEXR·tokenizers는 보존).
+EXCLUDED_MODULES=(
+    'folder_paths','comfy',
+    'tkinter','_tkinter',
+    'hf_xet','networkx',
+    'pydoc_data','idlelib','lib2to3',
+    'onnxruntime.datasets','onnxruntime.transformers','onnxruntime.quantization','onnxruntime.tools',
+)
+# 빌드 타임 전용 실행 도구만 빌드 직후 정리합니다(CUDA DLL·런타임 라이브러리는 절대 제거하지 않음).
+POST_BUILD_PRUNE_RELATIVE=(
+    Path('_internal')/'torch'/'bin'/'protoc.exe',
+)
+
+def prune_build_only_artifacts(bundle):
+    """번들 내부에서 런타임에 불필요한 명시적 빌드 도구만 안전하게 제거합니다."""
+    bundle=Path(bundle).resolve()
+    removed=[]
+    for rel in POST_BUILD_PRUNE_RELATIVE:
+        target=(bundle/rel).resolve()
+        target.relative_to(bundle)
+        if target.is_file():
+            target.unlink()
+            removed.append(rel.as_posix())
+    return removed
+
 def main():
     from bmk_studio import __version__
     destination=(ROOT/os.environ.get('BMK_BUILD_FOLDER','package')).resolve()
@@ -42,17 +67,20 @@ def main():
         '--distpath',str(destination),'--workpath',str(work),'--specpath',str(work),
         '--version-file',str(version_file),'--additional-hooks-dir',str(ROOT/'scripts/pyinstaller_hooks'),
         '--collect-all','timm','--collect-all','safetensors','--copy-metadata','torch','--copy-metadata','torchvision',
-        '--collect-all','imagecodecs','--collect-all','OpenEXR','--collect-all','tokenizers',
+        '--hidden-import','imagecodecs','--collect-all','OpenEXR','--collect-all','tokenizers',
         '--copy-metadata','huggingface_hub','--copy-metadata','timm',
         '--add-data',str(licenses)+':third_party_licenses',
-        '--add-data',str(ROOT/'bmk_studio/vendor/BMK_LICENSE.txt')+':bmk_studio/vendor',
-        '--exclude-module','folder_paths','--exclude-module','comfy',str(ROOT/'package_entry.py')]
+        '--add-data',str(ROOT/'bmk_studio/vendor/BMK_LICENSE.txt')+':bmk_studio/vendor']
+    for module in EXCLUDED_MODULES:
+        command.extend(['--exclude-module',module])
+    command.append(str(ROOT/'package_entry.py'))
     vision=Path(metadata.distribution('torchvision').locate_file('torchvision'))
     for binary in sorted(vision.iterdir()):
         if binary.suffix.lower() in ('.pyd','.dll'):command.extend(['--add-binary',str(binary)+':torchvision'])
     destination.mkdir(parents=True,exist_ok=True)
     with (destination/'build.log').open('w',encoding='utf-8') as log:
         subprocess.run(command,env=env,cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,check=True)
+    prune_build_only_artifacts(bundle)
     for source,target in [('LICENSE','LICENSE'),('THIRD_PARTY_NOTICES.md','THIRD_PARTY_NOTICES.md'),
                           ('docs/BINARY_README.md','README.txt'),('docs/DEPENDENCY_SOURCES.md','DEPENDENCY_SOURCES.md')]:
         shutil.copy2(ROOT/source,bundle/target)

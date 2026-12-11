@@ -18,10 +18,10 @@ python scripts/package_release.py package-0.9.18-cpu/BMK-AI-Studio release-0.9.1
 
 NVIDIA판은 CUDA torch 환경에서 별도 BMK_BUILD_FOLDER를 지정하고 파일명 끝을 NVIDIA.zip으로 합니다. ZIP에는 EXE와 _internal 전체, 라이선스·사용 안내를 포함합니다. 모델은 포함하지 않습니다.
 
-4. ZIP을 새 폴더에 풀고 manifest의 모든 SHA256을 비교합니다. 격리 데이터와 OS PATH에서 frozen 진단, native 창 실행·정상 종료를 확인합니다. CPU/NVIDIA 실제 모델 진단과 Schannel TLS 확인 결과도 기록합니다.
-5. 런타임과 맞는 라이선스 고지 및 Qt/PySide 소스 아카이브를 준비합니다. 공개용 검증 요약에서 개인 경로·로그를 제외합니다.
-6. GitHub 소스와 검증된 태그를 반영하고 draft prerelease에 ZIP 2종, manifest, SHA256SUMS.txt, RELEASE_VALIDATION.json, 라이브러리 소스를 첨부합니다. 업로드 크기와 SHA256이 로컬 파일과 같은지 확인합니다.
-7. 사용자 합의에 따라 저장소를 공개하고 prerelease를 게시합니다. 비로그인 상태의 소스·Release 접근 및 앱의 공개 업데이트 조회를 확인합니다. 새 릴리스에서 실제 확인한 범위와 남은 실기기 검증을 명시합니다.
+4. `scripts/release/`의 통합 릴리스 스크립트로 ZIP 패키징·압축 해제 SHA256 대조(`package_verify.py`), 격리·네이티브·실제 모델 진단(`probe_release.py`, `--model` 또는 `BMK_TAGGER_MODEL` 지정), 컴파일된 `PYZ.pyz` 개인정보/레거시 검사(`scan_compiled.py`)를 수행합니다.
+5. 런타임과 맞는 라이선스 고지 및 Qt/PySide 소스 아카이브를 준비하고, `snapshot_and_ci.py` → `finalize.py`로 `RELEASE_VALIDATION.json`, `SHA256SUMS.txt`, `asset-index.json`, `release-notes.md`를 생성합니다. 공개용 검증 요약에서 개인 경로·로그를 제외합니다.
+6. GitHub 소스와 검증된 태그를 반영한 뒤 `github_release.py`로 draft prerelease 생성(`create`), 자산 업로드·SHA256 검증(`upload`, `verify`), 게시(`publish`)를 순차 진행합니다.
+7. 사용자 합의에 따라 게시한 뒤 `verify_public.py`와 `probe_public_updates.py`로 비로그인 상태의 소스·Release 접근, 자산 SHA256, 이전 릴리스 불변성 및 앱의 공개 업데이트 조회(Schannel TLS)를 확인합니다. 새 릴리스에서 실제 확인한 범위와 남은 실기기 검증을 명시합니다.
 8. 게시와 공개 확인이 끝나면 아래 **배포 뒤 이전 버전 로컬 산출물 정리**에 따라 개발 PC의 이전 버전 폴더를 삭제대기 폴더로 옮깁니다.
 
 ## 배포 뒤 이전 버전 로컬 산출물 정리
@@ -45,4 +45,4 @@ NVIDIA판은 CUDA torch 환경에서 별도 BMK_BUILD_FOLDER를 지정하고 파
 
 0.9.11까지의 비공개 로그인·서명 설치 흐름과 설치/서명 빌더 코드는 0.9.18 이후 소스에서 제거했습니다(과거 코드는 Git 이력과 `archive/checkpoint-20260914-141509` 태그에 보관). 관련 이력은 `DISTRIBUTION_PROGRESS.md`에 남아 있으며, 공개 앱은 로그인 없는 Release 조회와 수동 ZIP 실행만 사용합니다.
 
-Qt 가상 키보드·PDF 플러그인과 ONNX Runtime 예제 모델은 빌드 hook에서 제외합니다. 외부 라이브러리는 자체 라이선스를 유지합니다. DEPENDENCY_SOURCES.md의 런타임 버전과 소스 해시를 실제 빌드와 맞추세요.
+Qt 가상 키보드·PDF 플러그인, 소프트웨어 OpenGL(`opengl32sw.dll`), 한국어·영어 외 Qt 번역(`.qm`), ONNX Runtime 예제·변환 도구, `imagecodecs` 미사용 코덱(TIFF 필수 코덱만 화이트리스트 유지), `tkinter`/`hf_xet`/`networkx` 및 `torch/bin/protoc.exe`는 빌드 훅·제외 규칙에서 정리합니다(NVIDIA판 CUDA DLL과 런타임 핵심 라이브러리는 유지). 외부 라이브러리는 자체 라이선스를 유지합니다. DEPENDENCY_SOURCES.md의 런타임 버전과 소스 해시를 실제 빌드와 맞추세요.
