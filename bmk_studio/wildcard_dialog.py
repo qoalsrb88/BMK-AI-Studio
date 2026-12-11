@@ -66,8 +66,10 @@ class WildcardDialog(QDialog):
         idx=self.target.currentIndex()
         if callable(self._on_insert):
             updated=self._on_insert(idx,token)
-            if isinstance(updated,str):
-                self.originals[idx]=updated
+            if not isinstance(updated,str):
+                self.status.setText('편집 대상이 변경되어 삽입을 취소했습니다.')
+                return False
+            self.originals[idx]=updated
         else:
             cur=self.originals[idx]
             sep='' if (not cur or cur.endswith((',',' ','\n','\t'))) else ', '

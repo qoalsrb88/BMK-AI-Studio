@@ -1086,12 +1086,13 @@ def save_derived(image, destination, record, *, image_format=None, quality=92, l
     to_save = image
     save_kwargs = {'format': fmt}
     icc = image.info.get('icc_profile') if isinstance(getattr(image, 'info', None), dict) else None
-    if icc:
-        save_kwargs['icc_profile'] = icc
+    if isinstance(icc, (bytes, bytearray)) and len(icc) >= 20 and bytes(icc[16:20]) == b'RGB ':
+        save_kwargs['icc_profile'] = bytes(icc)
     if fmt == 'WEBP':
         save_kwargs['quality'] = quality
         if lossless:
             save_kwargs['lossless'] = True
+            save_kwargs['exact'] = True
         else:
             save_kwargs['method'] = 4
     elif fmt == 'JPEG':

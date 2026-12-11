@@ -735,7 +735,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         for editor in (self.draft,self.draft_negative,self.memo): editor.textChanged.connect(_mark_draft_dirty)
         self.note_title.textChanged.connect(_mark_draft_dirty)
         self.note_category.currentTextChanged.connect(_mark_draft_dirty)
-        for shortcut,fn in [('Ctrl+O',self.open_file),('Ctrl+Shift+V',self.paste),('Ctrl+S',lambda:self.save_note() if self.note_mode else self.save_draft()),('Ctrl+Shift+E',self.quick_export_image)]:
+        for shortcut,fn in [('Ctrl+O',self.open_file),('Ctrl+Shift+V',self.paste),('Ctrl+S',lambda:self.save_note() if self.note_mode else self.save_draft()),('Ctrl+Shift+E',self.quick_export_shortcut)]:
             action=QAction(self);action.setShortcut(QKeySequence(shortcut));action.triggered.connect(fn);self.addAction(action)
         self.app_shortcuts={}
         for key,sequences,fn in [
@@ -1097,9 +1097,17 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.safe(work)
     def expand_work_wildcards(self):
         from .prompt_highlight import _utf16_offset_to_py
-        token=(self.path,self.note_id,self.document_index)
+        doc_state={'path':self.path,'note_id':self.note_id,'note_mode':self.note_mode,'doc_index':self.document_index}
+        def _same_doc():
+            if self.note_mode!=doc_state['note_mode'] or self.document_index!=doc_state['doc_index']:
+                return False
+            if not self.note_mode:
+                return self.path==doc_state['path']
+            if doc_state['note_id'] is None and self.note_id is not None:
+                doc_state['note_id']=self.note_id
+            return self.note_id==doc_state['note_id']
         def _insert_wildcard(target_idx,wc_token):
-            if token!=(self.path,self.note_id,self.document_index):return None
+            if not _same_doc():return None
             editor=self.draft if target_idx==0 else self.draft_negative
             cur=editor.toPlainText()
             cursor=editor.textCursor()
@@ -1112,9 +1120,11 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             cursor.insertText(prefix+wc_token+suffix)
             cursor.endEditBlock()
             self.save_draft()
+            if self.note_mode and doc_state['note_id'] is None and self.note_id is not None:
+                doc_state['note_id']=self.note_id
             return editor.toPlainText()
         dialog=_lazy('WildcardDialog')(self.store.root/'wildcards',self.draft.toPlainText(),self.draft_negative.toPlainText(),self,on_insert=_insert_wildcard)
-        if dialog.exec()==QDialog.DialogCode.Accepted and dialog.result is not None and token==(self.path,self.note_id,self.document_index):
+        if dialog.exec()==QDialog.DialogCode.Accepted and dialog.result is not None and _same_doc():
             editor=self.draft if dialog.target.currentIndex()==0 else self.draft_negative
             replace_text(editor,dialog.result);self.save_draft()
             self.statusBar().showMessage(f'와일드카드 {len(dialog.used)}개 적용 · 시드 {dialog.seed.value()} · Ctrl+Z로 되돌리기')

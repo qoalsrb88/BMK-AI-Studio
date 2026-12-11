@@ -32,12 +32,31 @@ def breadcrumb_segments(folder):
     return segments
 
 
-def folder_completions(prefix,limit=100,scan_cap=300):
-    """주소창 입력 접두사에 일치하는 하위 폴더 경로 목록을 빠르게 반환합니다(UNC 네트워크 경로 제외)."""
+def _is_remote_path(path):
+    """UNC 네트워크 경로 또는 매핑된 원격 드라이브(DRIVE_REMOTE)인지 판별합니다."""
+    if not path:
+        return False
+    if path.startswith(('\\\\','//')):
+        return True
+    if os.name=='nt':
+        drive,_=os.path.splitdrive(path)
+        if drive and len(drive)==2 and drive[1]==':':
+            try:
+                import ctypes
+                return ctypes.windll.kernel32.GetDriveTypeW(drive+'\\')==4
+            except Exception:
+                return False
+    return False
+
+
+def folder_completions(prefix,limit=None,cancelled=None):
+    """주소창 입력 접두사에 일치하는 하위 폴더 경로 목록을 반환합니다(UNC·원격 드라이브 제외)."""
     text=(prefix or '').strip().strip('"')
-    if not text or text.startswith(('\\\\','//')):
+    if not text or _is_remote_path(text):
         return []
     expanded=os.path.expandvars(os.path.expanduser(text))
+    if _is_remote_path(expanded):
+        return []
     if len(expanded)==2 and expanded[1]==':':
         parent=expanded+'\\'
         needle=''
@@ -47,7 +66,7 @@ def folder_completions(prefix,limit=100,scan_cap=300):
     else:
         parent=os.path.dirname(expanded)
         needle=os.path.basename(expanded).casefold()
-    if not parent or parent.startswith(('\\\\','//')):
+    if not parent or _is_remote_path(parent):
         return []
     matches=[]
     checked=0
@@ -55,19 +74,20 @@ def folder_completions(prefix,limit=100,scan_cap=300):
         with os.scandir(parent) as entries:
             for entry in entries:
                 checked+=1
-                if checked>scan_cap:
-                    break
+                if cancelled and (checked&0x7F)==0 and cancelled():
+                    return None
+                if needle and not entry.name.casefold().startswith(needle):
+                    continue
                 try:
                     if not entry.is_dir():
                         continue
                 except OSError:
                     continue
-                if not needle or entry.name.casefold().startswith(needle):
-                    matches.append(entry.path)
+                matches.append(entry.path)
     except OSError:
         return []
     matches.sort(key=lambda p:p.casefold())
-    return matches[:limit]
+    return matches[:limit] if limit is not None else matches
 
 
 class BreadcrumbBar(QWidget):
@@ -263,7 +283,7 @@ class DiskProxy(QSortFilterProxyModel):
 class DiskBrowser(QWidget):
     def __init__(self,owner,viewer_class):
         super().__init__();self.owner=owner;self.folder='';self.history=[];self.history_at=-1;self.history_views={};self.generation=0;self.preview_generation=0;self.active=False
-        self.scan_job=None;self.thumb_job=None;self.preview_job=None;self.pending=OrderedDict();self.icons=OrderedDict();self.preview_path=None
+        self.scan_job=None;self.thumb_job=None;self.preview_job=None;self.address_complete_job=None;self.address_complete_gen=0;self.pending=OrderedDict();self.icons=OrderedDict();self.preview_path=None
         self._cache_bytes=None;self._last_skipped=0;self._library_norm_paths=set();self._library_match_cache={}
         self.cache=owner.store.root/'folder-thumbnails';self.state=owner.store.state('disk_browser') or {}
         layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0)
@@ -421,10 +441,21 @@ class DiskBrowser(QWidget):
     def update_address_completions(self):
         if not self.active:return
         text=self.address.text()
-        paths=folder_completions(text)
-        self.address_model.setStringList(paths)
-        if paths and self.address.hasFocus():
-            self.address_completer.complete()
+        self.address_complete_gen+=1;token=self.address_complete_gen
+        if self.address_complete_job:self.address_complete_job.requestInterruption()
+        if not text.strip():
+            self.address_model.setStringList([]);return
+        def compute(job):
+            return folder_completions(text,cancelled=job.isInterruptionRequested)
+        def ready(paths):
+            if token!=self.address_complete_gen or not self.active or paths is None:return
+            if self.address.text()!=text:return
+            self.address_model.setStringList(paths)
+            if paths and self.address.hasFocus():
+                self.address_completer.complete()
+        job=self.owner.run_discovery('폴더 자동완성',compute,ready)
+        self.address_complete_job=job
+        job.finished.connect(lambda:setattr(self,'address_complete_job',None) if self.address_complete_job is job else None)
 
     def set_active(self,on):
         self.active=on
@@ -435,8 +466,8 @@ class DiskBrowser(QWidget):
             elif self.preview_path and self.viewer.pixmap_item is None:self.preview_timer.start()
             if self.pending and not self.thumb_job and not self.timer.isActive():self.timer.start()
         else:
-            self.timer.stop();self.preview_timer.stop();self.address_complete_timer.stop();self.pending.clear();self.generation+=1;self.preview_generation+=1
-            for job in (self.scan_job,self.thumb_job,self.preview_job):
+            self.timer.stop();self.preview_timer.stop();self.address_complete_timer.stop();self.pending.clear();self.generation+=1;self.preview_generation+=1;self.address_complete_gen+=1
+            for job in (self.scan_job,self.thumb_job,self.preview_job,self.address_complete_job):
                 if job:job.requestInterruption()
     def save(self):
         self.state.update(folder=self.folder or self.state.get('folder',''),size=self.size.value(),sort=self.sort.currentIndex(),split=self.split.sizes(),right_split=self.right_split.sizes());self.owner.store.state('disk_browser',self.state)

@@ -326,16 +326,30 @@ class ImageEditMixin:
         outer.addLayout(preview_row)
         preview_status=QLabel('');preview_status.setWordWrap(True);outer.addWidget(preview_status)
 
-        def _pil_to_pixmap(im,max_w=280,max_h=150):
-            rgba=im.convert('RGBA')
-            rgba.thumbnail((max_w,max_h))
+        def _pil_to_qimage(im,max_w=280,max_h=150):
+            w,h=im.size
+            if w>max_w or h>max_h:
+                scale=min(max_w/max(1,w),max_h/max(1,h))
+                tw,th=max(1,int(round(w*scale))),max(1,int(round(h*scale)))
+                small=im.resize((tw,th),reducing_gap=2.0)
+            else:
+                small=im
+            rgba=small if small.mode=='RGBA' else small.convert('RGBA')
             raw=rgba.tobytes('raw','RGBA')
-            qim=QImage(raw,rgba.width,rgba.height,rgba.width*4,QImage.Format.Format_RGBA8888).copy()
-            return QPixmap.fromImage(qim)
+            return QImage(raw,rgba.width,rgba.height,rgba.width*4,QImage.Format.Format_RGBA8888).copy()
 
+        preview_state={'closed':False,'native_small':None,'icc_qim':None,'icc_err':None,'loading_native':False,'rerun':False,'job':None,'before_job':None,'gen':0}
         if self.original is not None:
-            before_lbl.setPixmap(_pil_to_pixmap(self.original))
-            before_lbl.setText('')
+            orig_snapshot=self.original
+            def load_before(job):
+                if job.isInterruptionRequested():return None
+                return _pil_to_qimage(orig_snapshot)
+            def before_ready(qim):
+                if qim is not None and not preview_state['closed']:
+                    before_lbl.setPixmap(QPixmap.fromImage(qim));before_lbl.setText('')
+            bjob=self.run_discovery('원본 미리보기 축소',load_before,before_ready)
+            preview_state['before_job']=bjob
+            bjob.finished.connect(lambda:preview_state.__setitem__('before_job',None) if preview_state['before_job'] is bjob else None)
 
         form_host=QWidget();layout=QFormLayout(form_host);layout.setContentsMargins(0,2,0,2);layout.setVerticalSpacing(6);outer.addWidget(form_host)
         mode=QComboBox();mode.addItem('내장 ICC → sRGB','icc');mode.addItem('고정밀 / 직접 입력 해석','hdr');layout.addRow('변환',mode)
@@ -354,31 +368,52 @@ class ImageEditMixin:
         exposure_slider.valueChanged.connect(_slider_to_spin)
         exposure.valueChanged.connect(_spin_to_slider)
 
-        preview_state={'closed':False,'native_small':None,'icc_img':None,'icc_err':None,'loading':False,'job':None,'gen':0}
         preview_timer=QTimer(dialog);preview_timer.setSingleShot(True);preview_timer.setInterval(120)
 
         def render_preview():
             if preview_state['closed']:return
             cur_mode=mode.currentData()
             cur_opts={'mode':cur_mode,'encoding':encoding.currentData(),'exposure':exposure.value(),'tone_map':tone.currentData(),'premultiplied':premult.isChecked()}
-            if cur_mode=='hdr' and preview_state['native_small'] is not None:
-                try:
-                    from .color import normalize_pixels
-                    im=normalize_pixels(preview_state['native_small'],cur_opts['encoding'],cur_opts['exposure'],cur_opts['tone_map'],cur_opts['premultiplied'])
-                    after_lbl.setPixmap(_pil_to_pixmap(im));after_lbl.setText('')
-                    preview_status.setText(f"실시간 미리보기 · {cur_opts['encoding']} / {cur_opts['exposure']:+.1f} EV / {cur_opts['tone_map']}")
-                except Exception as exc:
-                    after_lbl.setPixmap(QPixmap());after_lbl.setText('미리보기 불가');preview_status.setText(str(exc))
-                return
-            if cur_mode=='icc' and (preview_state['icc_img'] is not None or preview_state['icc_err'] is not None):
-                if preview_state['icc_img'] is not None:
-                    after_lbl.setPixmap(_pil_to_pixmap(preview_state['icc_img']));after_lbl.setText('')
+            if cur_mode=='icc' and (preview_state['icc_qim'] is not None or preview_state['icc_err'] is not None):
+                if preview_state['icc_qim'] is not None:
+                    after_lbl.setPixmap(QPixmap.fromImage(preview_state['icc_qim']));after_lbl.setText('')
                     preview_status.setText('실시간 미리보기 · 내장 ICC → sRGB')
                 else:
                     after_lbl.setPixmap(QPixmap());after_lbl.setText('ICC 없음');preview_status.setText(preview_state['icc_err'])
                 return
-            if preview_state['loading']:return
-            preview_state['loading']=True;preview_state['gen']+=1;gen=preview_state['gen']
+            if cur_mode=='hdr' and preview_state['loading_native']:
+                preview_state['rerun']=True
+                return
+            if preview_state['job'] is not None:
+                preview_state['job'].requestInterruption()
+            preview_state['gen']+=1;gen=preview_state['gen']
+            if cur_mode=='hdr' and preview_state['native_small'] is not None:
+                small_ref=preview_state['native_small']
+                preview_status.setText('실시간 미리보기 계산 중…')
+                def render_hdr_cached(job):
+                    if job.isInterruptionRequested():return None
+                    try:
+                        from .color import normalize_pixels
+                        im=normalize_pixels(small_ref,cur_opts['encoding'],cur_opts['exposure'],cur_opts['tone_map'],cur_opts['premultiplied'])
+                        if job.isInterruptionRequested():return None
+                        return ('hdr_cached',_pil_to_qimage(im),None)
+                    except Exception as exc:
+                        return ('hdr_cached',None,str(exc))
+                def hdr_cached_ready(payload):
+                    if payload is None or preview_state['closed'] or gen!=preview_state['gen']:return
+                    _,qim,err=payload
+                    if qim is not None:
+                        after_lbl.setPixmap(QPixmap.fromImage(qim));after_lbl.setText('')
+                        preview_status.setText(f"실시간 미리보기 · {cur_opts['encoding']} / {cur_opts['exposure']:+.1f} EV / {cur_opts['tone_map']}")
+                    else:
+                        after_lbl.setPixmap(QPixmap());after_lbl.setText('미리보기 불가');preview_status.setText(err or '')
+                job=self.run_discovery('색상 정규화 미리보기',render_hdr_cached,hdr_cached_ready)
+                preview_state['job']=job
+                job.finished.connect(lambda:preview_state.__setitem__('job',None) if preview_state['job'] is job else None)
+                return
+            if cur_mode=='hdr':
+                preview_state['loading_native']=True
+                preview_state['rerun']=False
             preview_status.setText('원본 미리보기 준비 중…')
             def load_preview(job):
                 if job.isInterruptionRequested():
@@ -387,8 +422,7 @@ class ImageEditMixin:
                     try:
                         img,_=_lazy_attr('normalize_source')(path,mode='icc')
                         if job.isInterruptionRequested():return None
-                        img.thumbnail((480,480))
-                        return ('icc',img,None)
+                        return ('icc',_pil_to_qimage(img),None)
                     except Exception as exc:
                         return ('icc',None,str(exc))
                 try:
@@ -398,25 +432,36 @@ class ImageEditMixin:
                     step=max(1,max(pixels.shape[0],pixels.shape[1])//480)
                     small=pixels[::step,::step].copy()
                     img=normalize_pixels(small,cur_opts['encoding'],cur_opts['exposure'],cur_opts['tone_map'],cur_opts['premultiplied'])
-                    return ('hdr',(small,img),None)
+                    if job.isInterruptionRequested():return None
+                    return ('hdr',(small,_pil_to_qimage(img)),None)
                 except Exception as exc:
                     return ('hdr',None,str(exc))
             def preview_ready(payload):
-                preview_state['loading']=False
+                if cur_mode=='hdr':
+                    preview_state['loading_native']=False
                 if payload is None or preview_state['closed'] or gen!=preview_state['gen']:return
                 kind,data,err=payload
                 if kind=='icc':
-                    preview_state['icc_img']=data;preview_state['icc_err']=err
+                    preview_state['icc_qim']=data;preview_state['icc_err']=err
+                    render_preview()
                 elif data is not None:
-                    preview_state['native_small']=data[0]
+                    small,qim=data
+                    preview_state['native_small']=small
+                    if preview_state['rerun']:
+                        preview_state['rerun']=False
+                        render_preview()
+                    else:
+                        after_lbl.setPixmap(QPixmap.fromImage(qim));after_lbl.setText('')
+                        preview_status.setText(f"실시간 미리보기 · {cur_opts['encoding']} / {cur_opts['exposure']:+.1f} EV / {cur_opts['tone_map']}")
                 elif err:
-                    after_lbl.setPixmap(QPixmap());after_lbl.setText('미리보기 불가');preview_status.setText(err);return
-                render_preview()
+                    after_lbl.setPixmap(QPixmap());after_lbl.setText('미리보기 불가');preview_status.setText(err)
             job=self.run_discovery('색상 정규화 미리보기',load_preview,preview_ready)
             preview_state['job']=job
             def on_done():
                 if preview_state['job'] is job:
-                    preview_state['job']=None;preview_state['loading']=False
+                    preview_state['job']=None
+                if cur_mode=='hdr':
+                    preview_state['loading_native']=False
             job.finished.connect(on_done)
 
         preview_timer.timeout.connect(render_preview)
@@ -440,8 +485,9 @@ class ImageEditMixin:
         controls.button(QDialogButtonBox.StandardButton.Apply).clicked.connect(dialog.accept);controls.rejected.connect(dialog.reject)
         def _cleanup_preview(*_a):
             preview_state['closed']=True;preview_timer.stop()
-            if preview_state['job'] is not None:
-                preview_state['job'].requestInterruption()
+            for key in ('job','before_job'):
+                if preview_state[key] is not None:
+                    preview_state[key].requestInterruption()
         dialog.finished.connect(_cleanup_preview)
         dialog.adjustSize()
         hint=dialog.sizeHint()
@@ -489,8 +535,20 @@ class ImageEditMixin:
         except (TypeError,ValueError):quality=92
         lossless=bool(app_cfg.get('export_lossless',False))
         return fmt,ext,quality,lossless
+    def _image_work_body(self):
+        """현재 이미지에 귀속된 작업 프롬프트·메모 본문을 반환합니다(별도 노트 편집 중 혼입 방지)."""
+        if not getattr(self,'note_mode',False):
+            return self.note_body()
+        saved=self.store.asset(self.path) if self.path else None
+        return {
+            'schema':1,
+            'source':str(self.path) if self.path else None,
+            'prompt':saved[0] if saved else '',
+            'negative':saved[1] if saved else '',
+            'notes':saved[2] if saved else '',
+        }
     def _save_export_file(self,destination,image_format,quality,lossless):
-        record={'schema':1,'source':str(self.path),'original_metadata':self.info,'work':self.note_body(),'crop_context':self.crop_context,'operations':self.operations}
+        record={'schema':1,'source':str(self.path),'original_metadata':self.info,'work':self._image_work_body(),'crop_context':self.crop_context,'operations':self.operations}
         saved=save_derived(self.current,destination,record,image_format=image_format,quality=quality,lossless=lossless)
         self._remember_export_dir(saved)
         self.exported_state=self.edit_state()
@@ -502,7 +560,8 @@ class ImageEditMixin:
     def export_image(self):
         if not self.require_image():return False
         fmt,ext,quality,lossless=self._export_preferences()
-        stem=self.safe(lambda:_lazy_attr('export_stem')(self.appearance.get('export_pattern','{source}_edited'),self.path or 'image.png',self.current.size,self.note_title.text()))
+        note_name='' if getattr(self,'note_mode',False) else self.note_title.text()
+        stem=self.safe(lambda:_lazy_attr('export_stem')(self.appearance.get('export_pattern','{source}_edited'),self.path or 'image.png',self.current.size,note_name))
         if stem is None:return False
         proposed=unique_path(self._export_dir(),stem,ext)
         filter_order={'PNG':['PNG (*.png)','WebP (*.webp)','JPEG (*.jpg *.jpeg)'],'WEBP':['WebP (*.webp)','PNG (*.png)','JPEG (*.jpg *.jpeg)'],'JPEG':['JPEG (*.jpg *.jpeg)','PNG (*.png)','WebP (*.webp)']}[fmt]
@@ -512,6 +571,8 @@ class ImageEditMixin:
             chosen_path=Path(path)
             if chosen_path.suffix.lower() in ('.png','.webp','.jpg','.jpeg'):
                 out_fmt,_=normalize_export_format(None,chosen_path)
+            elif 'PNG' in (chosen_filter or ''):
+                out_fmt='PNG'
             elif 'WebP' in (chosen_filter or ''):
                 out_fmt='WEBP'
             elif 'JPEG' in (chosen_filter or ''):
@@ -520,11 +581,21 @@ class ImageEditMixin:
                 out_fmt=fmt
             return bool(self.safe(lambda:self._save_export_file(chosen_path,out_fmt,quality,lossless)))
         return False
+    def quick_export_shortcut(self):
+        """Ctrl+Shift+E 단축키 진입: 이미지 라이브러리 작업 화면에서만 실행합니다."""
+        if hasattr(self,'main_tabs') and self.main_tabs.currentIndex()!=1:
+            self.statusBar().showMessage('빠른 내보내기는 이미지 라이브러리 화면에서만 사용할 수 있습니다.',3000)
+            return False
+        if getattr(self,'note_mode',False):
+            self.statusBar().showMessage('별도 노트 편집 중에는 빠른 내보내기를 실행하지 않습니다. 이미지 작업 탭으로 전환하세요.',3000)
+            return False
+        return self.quick_export_image()
     def quick_export_image(self):
         """저장된 기본 포맷·품질과 마지막 내보내기 폴더로 대화상자 없이 즉시 작업본을 내보냅니다(원본 불변)."""
         if not self.require_image():return False
         fmt,ext,quality,lossless=self._export_preferences()
-        stem=self.safe(lambda:_lazy_attr('export_stem')(self.appearance.get('export_pattern','{source}_edited'),self.path or 'image.png',self.current.size,self.note_title.text()))
+        note_name='' if getattr(self,'note_mode',False) else self.note_title.text()
+        stem=self.safe(lambda:_lazy_attr('export_stem')(self.appearance.get('export_pattern','{source}_edited'),self.path or 'image.png',self.current.size,note_name))
         if stem is None:return False
         target=unique_path(self._export_dir(),stem,ext)
         return bool(self.safe(lambda:self._save_export_file(target,fmt,quality,lossless)))

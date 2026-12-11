@@ -37,15 +37,12 @@ def edge_resized_box(before,edge,point,size,ratio=0,step=1):
         if edge=='e':
             nx2=max(bx+1,min(iw,px));return bounded_box((bx,by,nx2-bx,bh),size)
         return bounded_box(before,size)
-    # 비율 고정 시 반대편 변을 고정하고 직교 축 중심을 유지하며 이미지 경계 내로 비율을 맞춥니다.
+    # 비율 고정 시 반대편 변을 고정하고 직교 축 중심을 최대한 유지하되 경계에 붙어 있어도 반대쪽 여유로 확장할 수 있게 합니다.
     if edge in ('n','s'):
         max_h=y2 if edge=='n' else ih-by
         desired_h=max(1,min(max_h,(y2-py) if edge=='n' else (py-by)))
         cx=bx+bw/2.0
-        max_half_w=min(cx,iw-cx)
-        max_w=max(1.0,min(float(iw),max_half_w*2.0))
-        if max_w<1.0:max_w=float(iw)
-        h=min(float(desired_h),max_w/ratio)
+        h=min(float(desired_h),float(iw)/ratio)
         w=h*ratio
         w_i=max(1,min(iw,int(round(w))));h_i=max(1,min(max_h,int(round(h))))
         nx=int(round(cx-w_i/2.0))
@@ -56,10 +53,7 @@ def edge_resized_box(before,edge,point,size,ratio=0,step=1):
         max_w=x2 if edge=='w' else iw-bx
         desired_w=max(1,min(max_w,(x2-px) if edge=='w' else (px-bx)))
         cy=by+bh/2.0
-        max_half_h=min(cy,ih-cy)
-        max_h=max(1.0,min(float(ih),max_half_h*2.0))
-        if max_h<1.0:max_h=float(ih)
-        w=min(float(desired_w),max_h*ratio)
+        w=min(float(desired_w),float(ih)*ratio)
         h=w/ratio
         w_i=max(1,min(max_w,int(round(w))));h_i=max(1,min(ih,int(round(h))))
         ny=int(round(cy-h_i/2.0))
