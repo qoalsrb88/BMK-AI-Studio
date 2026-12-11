@@ -2,7 +2,7 @@
 import os,io,hashlib,time
 from pathlib import Path
 from collections import OrderedDict
-from PySide6.QtCore import Qt,QAbstractListModel,QModelIndex,QSize,QSortFilterProxyModel,QTimer,QItemSelectionModel
+from PySide6.QtCore import Qt,QAbstractListModel,QModelIndex,QSize,QSortFilterProxyModel,QTimer,QItemSelection,QItemSelectionModel
 from PySide6.QtGui import QPixmap,QIcon,QColor,QAction,QKeySequence
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QLineEdit,QComboBox,QLabel,QListView,QAbstractItemView,QSplitter,QPlainTextEdit,QFileDialog,QSlider,QTabWidget,QStyle,QMenu)
 from .core import EXTENSIONS,load_image,inspect_image,json_text,file_stamp
@@ -245,35 +245,40 @@ class DiskBrowser(QWidget):
             self.view.setLayoutMode(QListView.LayoutMode.SinglePass)
         try:
             sel_model=self.view.selectionModel()
-            sel_model.clearSelection()
-            restored_any=False
+            rows=[]
             for p in sel_paths:
                 pos=self.model.positions.get(p)
                 if pos is None:continue
                 pidx=self.proxy.mapFromSource(self.model.index(pos,0))
-                if pidx.isValid():
-                    sel_model.select(pidx,QItemSelectionModel.SelectionFlag.Select)
-                    restored_any=True
-            cur_proxy=None
+                if pidx.isValid():rows.append(pidx.row())
+            selection=QItemSelection()
+            if rows:
+                rows.sort()
+                start=prev=rows[0]
+                for r in rows[1:]:
+                    if r==prev+1:
+                        prev=r
+                    else:
+                        selection.select(self.proxy.index(start,0),self.proxy.index(prev,0))
+                        start=prev=r
+                selection.select(self.proxy.index(start,0),self.proxy.index(prev,0))
+            sel_model.select(selection,QItemSelectionModel.SelectionFlag.ClearAndSelect)
             if cur_path and cur_path in self.model.positions:
                 pidx=self.proxy.mapFromSource(self.model.index(self.model.positions[cur_path],0))
                 if pidx.isValid():
-                    cur_proxy=pidx
-                    flag=QItemSelectionModel.SelectionFlag.NoUpdate if restored_any else QItemSelectionModel.SelectionFlag.ClearAndSelect
-                    sel_model.setCurrentIndex(pidx,flag)
+                    sel_model.setCurrentIndex(pidx,QItemSelectionModel.SelectionFlag.NoUpdate)
             self.view.doItemsLayout()
             vbar=self.view.verticalScrollBar()
-            vbar.setValue(min(scroll,vbar.maximum()))
-            if cur_proxy is not None and scroll<=0:
-                self.view.scrollTo(cur_proxy)
+            vbar.setValue(min(max(0,scroll),vbar.maximum()))
         finally:
             if prev_mode!=QListView.LayoutMode.SinglePass:
                 self.view.setLayoutMode(prev_mode)
         self.selection_count()
     def _restore_history_scroll(self,scroll,token):
-        if token!=self.generation or not self.active or scroll<=0:return
+        if token!=self.generation or not self.active or scroll<0:return
         vbar=self.view.verticalScrollBar()
-        if vbar.value()==scroll and vbar.maximum()>=scroll:return
+        target=min(scroll,vbar.maximum())
+        if vbar.value()==target and vbar.maximum()>=scroll:return
         prev_mode=self.view.layoutMode()
         if prev_mode!=QListView.LayoutMode.SinglePass:
             self.view.setLayoutMode(QListView.LayoutMode.SinglePass)

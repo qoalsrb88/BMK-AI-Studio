@@ -378,5 +378,4 @@ class LibraryView(QListView):
         if self._sort_meta_loading:
             self._sort_meta_live.add(key)
         if self.proxy.sort_key in ('mtime_desc','mtime_asc','created_desc','created_asc','pixels_desc') and not self.stopped:
-            if not self._sort_meta_timer.isActive():
-                self._sort_meta_timer.start()
+            self._sort_meta_timer.start()

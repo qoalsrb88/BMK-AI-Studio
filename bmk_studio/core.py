@@ -106,7 +106,7 @@ def inspect_image(path):
                     if key in ('text', 'text_g', 'text_l', 'positive', 'negative') and isinstance(value, str):
                         candidates.append({'node': node_id, 'type': node.get('class_type'), 'field': key, 'text': value})
     characters = []
-    comment = raw.get('Comment', {})
+    comment = raw.get('Comment') or raw.get('UserComment') or {}
     if isinstance(comment, str):
         try:
             comment = json.loads(comment)

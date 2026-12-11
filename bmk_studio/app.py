@@ -858,12 +858,12 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         if to_reveal:
             self.store.reveal_paths(to_reveal)
             self.removed_paths.difference_update(to_reveal)
+        if stamps:
+            self.library.seed_mtime_meta(stamps.items())
         if new_entries:
             for item in self.library.add_paths(new_entries):
                 self.library_items[item.path]=item;self.searchable[item.path]=item.title.casefold()
             if hasattr(self,'disk_browser'):self.disk_browser.refresh_library_membership()
-        if stamps:
-            self.library.seed_mtime_meta(stamps.items())
         for key,stamp in stamps.items():
             if self.index_stamps.get(key)!=stamp:self.pending_index.add(key)
         self.start_index()

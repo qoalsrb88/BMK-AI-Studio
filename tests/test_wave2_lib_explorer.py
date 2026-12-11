@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QApplication, QDialog
 
 from bmk_studio.app import Studio, configure_app
 from bmk_studio.compare_browser import BrowserCompareDialog, compute_prompt_diff_text
+from bmk_studio.core import inspect_image
 from bmk_studio.metadata import format_key_params_summary
 
 
@@ -46,7 +47,8 @@ class Wave2LibAndExplorerTests(unittest.TestCase):
 
     def _close_studio(self, studio):
         studio.close()
-        _wait(lambda: not studio.jobs and not studio.library.search_pending)
+        _wait(lambda: studio.closed and not studio.jobs and not studio.library.search_pending)
+        studio.deleteLater()
         _app().processEvents()
 
     def test_metadata_summary_and_prompt_diff_helpers(self):
@@ -110,6 +112,26 @@ class Wave2LibAndExplorerTests(unittest.TestCase):
         self.assertIn('캐릭터 1 네거티브', nai_diff)
         self.assertIn('glasses', nai_diff)
 
+        # JPEG EXIF UserComment에 NovelAI JSON이 들어 있을 때도 inspect_image -> compute_prompt_diff_text가 캐릭터 차이를 감지
+        import json as _json
+        with tempfile.TemporaryDirectory(prefix='bmk-w22-exif-') as tmp:
+            p1 = Path(tmp) / 'nai1.webp'
+            p2 = Path(tmp) / 'nai2.webp'
+            base_im = Image.new('RGB', (32, 32), '#445566')
+            for dest, eye in ((p1, 'blue eyes'), (p2, 'amber eyes')):
+                payload = _json.dumps({
+                    'prompt': '2girls, outdoor',
+                    'uc': 'lowres',
+                    'v4_prompt': {'caption': {'base_caption': '2girls, outdoor', 'char_captions': [{'char_caption': f'1girl, {eye}'}]}},
+                    'v4_negative_prompt': {'caption': {'base_caption': 'lowres', 'char_captions': [{'char_caption': 'hat'}]}},
+                })
+                exif = base_im.getexif()
+                exif[0x9286] = b'ASCII\x00\x00\x00' + payload.encode('ascii')
+                base_im.save(dest, format='WEBP', exif=exif.tobytes())
+            exif_diff = compute_prompt_diff_text(inspect_image(p1), inspect_image(p2), p1.name, p2.name)
+            self.assertIn('blue eyes', exif_diff)
+            self.assertIn('amber eyes', exif_diff)
+
     def test_library_sort_extensions_instant_ab_compare_pin_and_inspector_organize(self):
         app = _app()
         with tempfile.TemporaryDirectory(prefix='bmk-w22-lib-') as tmp:
@@ -158,8 +180,16 @@ class Wave2LibAndExplorerTests(unittest.TestCase):
                     return orig_inv(*a, **kw)
 
                 with patch.object(studio.library.proxy, 'invalidate', side_effect=counted_inv):
+                    # 연속 25회 갱신 중에는 즉시 invalidate하지 않고 타이머를 계속 연장(디바운스)
                     for i in range(25):
                         studio.library.update_sort_meta(str(p_small.resolve()), f'{1000 + i}:10', '')
+                    self.assertTrue(studio.library._sort_meta_timer.isActive())
+                    self.assertEqual(inv_count[0], 0)
+                    time.sleep(0.08)
+                    rem_before = studio.library._sort_meta_timer.remainingTime()
+                    studio.library.update_sort_meta(str(p_small.resolve()), '2000:10', '')
+                    rem_after = studio.library._sort_meta_timer.remainingTime()
+                    self.assertGreater(rem_after, rem_before)
                     self.assertEqual(inv_count[0], 0)
                     _wait(lambda: inv_count[0] == 1, timeout=2.0)
                 self.assertEqual(inv_count[0], 1)
@@ -399,14 +429,6 @@ class Wave2LibAndExplorerTests(unittest.TestCase):
                 d.view.doItemsLayout()
                 d.view.setLayoutMode(d.view.LayoutMode.Batched)
                 app.processEvents()
-                vbar = d.view.verticalScrollBar()
-                self.assertGreater(vbar.maximum(), 100)
-                target_scroll = max(100, int(vbar.maximum() * 0.8))
-                vbar.setValue(target_scroll)
-                app.processEvents()
-                saved_scroll = vbar.value()
-                self.assertGreater(saved_scroll, 50)
-
                 targets = []
                 for name in ('img_105.png', 'img_106.png', 'img_107.png'):
                     idx = next(
@@ -419,6 +441,14 @@ class Wave2LibAndExplorerTests(unittest.TestCase):
                 for idx in targets:
                     d.view.selectionModel().select(idx, QItemSelectionModel.SelectionFlag.Select)
                 d.view.selectionModel().setCurrentIndex(targets[0], QItemSelectionModel.SelectionFlag.NoUpdate)
+                app.processEvents()
+                vbar = d.view.verticalScrollBar()
+                self.assertGreater(vbar.maximum(), 100)
+                target_scroll = max(100, int(vbar.maximum() * 0.5))
+                vbar.setValue(target_scroll)
+                app.processEvents()
+                saved_scroll = vbar.value()
+                self.assertGreater(saved_scroll, 50)
 
                 d.navigate(str(child))
                 _wait(lambda: d.folder == str(child) and not d.scan_job)
@@ -430,8 +460,23 @@ class Wave2LibAndExplorerTests(unittest.TestCase):
 
                 self.assertEqual({r[1] for r in d.selected_rows()}, {'img_105.png', 'img_106.png', 'img_107.png'})
                 self.assertEqual(d.proxy.data(d.view.currentIndex(), Qt.ItemDataRole.UserRole)[1], 'img_105.png')
-                self.assertGreaterEqual(d.view.verticalScrollBar().value(), saved_scroll - 20)
+                self.assertAlmostEqual(d.view.verticalScrollBar().value(), saved_scroll, delta=20)
                 self.assertEqual(d.view.layoutMode(), d.view.LayoutMode.Batched)
+
+                # 선택 해제(0개) + 스크롤 맨 위(0) 상태에서 이동 후 뒤로가기: 선택이 되살아나지 않고 스크롤도 0 유지
+                d.view.selectionModel().clearSelection()
+                d.view.verticalScrollBar().setValue(0)
+                app.processEvents()
+                d.navigate(str(child))
+                _wait(lambda: d.folder == str(child) and not d.scan_job)
+                d.travel(-1)
+                _wait(lambda: d.folder == str(folder) and not d.scan_job)
+                app.processEvents()
+                time.sleep(0.05)
+                app.processEvents()
+                self.assertEqual(d.selected_rows(), [])
+                self.assertEqual(d.view.verticalScrollBar().value(), 0)
+                self.assertFalse(d.add.isEnabled())
             finally:
                 self._close_studio(studio)
 
