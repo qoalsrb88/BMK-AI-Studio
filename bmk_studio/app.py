@@ -26,7 +26,7 @@ from .viewer import Viewer
 from .appearance import apply_theme, decorate, icon, ghost, caption, tokens, on_grid, ElidedLabel, CANVAS, CANVAS_TEXT, CONTROL
 from .hints import HintListWidget
 from .background import JobCenter
-from .prompt_highlight import PromptEdit, refresh_all as refresh_highlighting
+from .prompt_highlight import PromptEdit, format_prompt_stats, refresh_all as refresh_highlighting
 from .chips import ChipRow, flow
 from .metadata import format_key_params_summary
 from .adaptive_tabs import AdaptiveTabWidget
@@ -266,9 +266,17 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
     def prompt_header(self,label,editor):
         copy=button('',lambda:self.copy_text(editor.toPlainText()));decorate(copy,'copy');ghost(copy)
         copy.setFixedSize(CONTROL,CONTROL);copy.setToolTip(label+' 전체 복사');copy.setAccessibleName(label+' 전체 복사')
-        copy.setEnabled(bool(editor.toPlainText()))
-        editor.textChanged.connect(lambda:copy.setEnabled(bool(editor.toPlainText())))
-        return row(caption(label,'field'),copy)
+        counter=caption(format_prompt_stats(editor.toPlainText()),'muted')
+        counter.setToolTip('글자 수 · 주석 제외 태그 수 (작업 칸에서 Ctrl+↑/↓로 가중치 조절)')
+        def _sync_header():
+            text=editor.toPlainText()
+            copy.setEnabled(bool(text))
+            counter.setText(format_prompt_stats(text))
+        _sync_header()
+        editor.textChanged.connect(_sync_header)
+        header=bar(caption(label,'field'),None,counter,copy)
+        header.counter_label=counter
+        return header
 
     def apply_appearance(self,refresh_notes=True):
         changed=apply_theme(QApplication.instance(),self.appearance.get('theme','light'))
@@ -299,16 +307,16 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.statusBar().showMessage('미리보기 보간 설정 저장 · 원본과 내보내기 픽셀은 변경되지 않습니다.',5000)
 
     def open_settings(self):
-        dialog=QDialog(self);dialog.setWindowTitle('전역 설정');dialog.setMinimumWidth(560);outer=QVBoxLayout(dialog)
+        dialog=QDialog(self);dialog.setWindowTitle('전역 설정');dialog.setMinimumWidth(520);outer=QVBoxLayout(dialog)
         # The rows scroll when the screen is shorter than the form; save and cancel stay in view below them.
-        page=QWidget();layout=QFormLayout(page);layout.setContentsMargins(0,0,8,0);area=QScrollArea();area.setWidgetResizable(True);area.setWidget(page)
+        page=QWidget();layout=QFormLayout(page);layout.setContentsMargins(0,0,12,0);area=QScrollArea();area.setWidgetResizable(True);area.setWidget(page)
         area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff);outer.addWidget(area,1)
         def note(text):
             label=caption(text);label.setWordWrap(True);return label
         theme=QComboBox();theme.addItem('라이트 (기본)','light');theme.addItem('다크','dark');theme.setCurrentIndex(max(0,theme.findData(self.appearance.get('theme','light'))))
         interpolation=QComboBox();interpolation.addItem('부드럽게 · 일반 이미지','smooth');interpolation.addItem('필터 적용 안 함 · 도트 이미지','nearest');interpolation.setCurrentIndex(max(0,interpolation.findData(self.viewer.interpolation)))
         margin=QSpinBox();margin.setRange(0,50);margin.setSuffix(' %');margin.setValue(self.viewer.overscroll)
-        recovery=QCheckBox('10초마다 변경된 편집을 백그라운드 복구본으로 저장');recovery.setChecked(self.appearance.get('auto_checkpoint',True))
+        recovery=QCheckBox('10초마다 편집 복구본 자동 저장');recovery.setToolTip('10초마다 변경된 편집을 백그라운드 복구본으로 저장합니다.');recovery.setChecked(self.appearance.get('auto_checkpoint',True))
         # Rows are grouped by what they change; each group opens with a section caption.
         layout.addRow(caption('화면','section'))
         layout.addRow('화면 테마',theme);layout.addRow('미리보기 보간',interpolation);layout.addRow('가장자리 이동 여유',margin)
@@ -319,12 +327,31 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         except (TypeError,ValueError):pass
         tab_limit.setToolTip('넘치면 오래 사용하지 않은 노트 탭부터 닫습니다. Ctrl+Shift+T로 다시 열 수 있습니다.');layout.addRow('열린 노트 탭 최대 개수',tab_limit)
         layout.addRow(caption('편집과 내보내기','section'));layout.addRow('비정상 종료 복구',recovery)
+        export_fmt=QComboBox()
+        export_fmt.addItem('PNG · 무손실 (알파 보존)','PNG')
+        export_fmt.addItem('WebP · 고압축 (알파 보존)','WEBP')
+        export_fmt.addItem('JPEG · 범용 손실','JPEG')
+        export_fmt.setCurrentIndex(max(0,export_fmt.findData(str(self.appearance.get('export_format','PNG')).upper())))
+        export_quality=QSpinBox();export_quality.setRange(1,100);export_quality.setSuffix(' %')
+        try:export_quality.setValue(max(1,min(100,int(self.appearance.get('export_quality',92)))))
+        except (TypeError,ValueError):export_quality.setValue(92)
+        export_lossless=QCheckBox('WebP 무손실 모드');export_lossless.setChecked(bool(self.appearance.get('export_lossless',False)))
+        def _sync_export_fmt():
+            cur=export_fmt.currentData()
+            export_lossless.setEnabled(cur=='WEBP')
+            export_quality.setEnabled(cur!='PNG' and not (cur=='WEBP' and export_lossless.isChecked()))
+            preview_name()
+        layout.addRow('기본 내보내기 형식',export_fmt);layout.addRow('내보내기 품질',export_quality);layout.addRow('',export_lossless)
         naming=QLineEdit(self.appearance.get('export_pattern','{source}_edited'));layout.addRow('내보내기 이름 규칙',naming)
         name_preview=QLabel();name_preview.setWordWrap(True);layout.addRow('이름 미리보기',name_preview)
         def preview_name():
-            try:name_preview.setText(_lazy('export_stem')(naming.text(),self.path or 'image.png',self.current.size if self.current else (1024,1024),self.note_title.text())+'.png')
+            ext={'PNG':'.png','WEBP':'.webp','JPEG':'.jpg'}.get(export_fmt.currentData(),'.png')
+            try:name_preview.setText(_lazy('export_stem')(naming.text(),self.path or 'image.png',self.current.size if self.current else (1024,1024),self.note_title.text())+ext)
             except ValueError as exc:name_preview.setText(str(exc))
-        naming.textChanged.connect(preview_name);preview_name()
+        naming.textChanged.connect(preview_name)
+        export_fmt.currentIndexChanged.connect(_sync_export_fmt)
+        export_lossless.toggled.connect(_sync_export_fmt)
+        _sync_export_fmt()
         layout.addRow(note('{source} {date} {time} {width} {height} {note} · 금지 문자는 자동 정리'))
         layout.addRow(caption('데이터와 업데이트','section'))
         current_data=QLineEdit(str(self.store.root));current_data.setReadOnly(True);layout.addRow('사용자 데이터 폴더',current_data)
@@ -345,12 +372,16 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             if sync_problem():self.error(sync_problem());return
             dialog.accept()
         controls.accepted.connect(accept_settings);controls.rejected.connect(dialog.reject);outer.addWidget(controls)
-        fit_to_screen(dialog,580,page.sizeHint().height()+controls.sizeHint().height()+48,margin_y=80)
         on_grid(dialog)
+        need_w=max(620,page.minimumSizeHint().width()+56)
+        fit_to_screen(dialog,need_w,page.sizeHint().height()+controls.sizeHint().height()+48,margin_y=80)
         if dialog.exec()==QDialog.DialogCode.Accepted:
             self.appearance.update(theme=theme.currentData(),interpolation=interpolation.currentData(),overscroll=margin.value())
             self.appearance['auto_checkpoint']=recovery.isChecked()
             self.appearance['export_pattern']=naming.text();self.appearance['note_tab_limit']=tab_limit.value()
+            self.appearance['export_format']=export_fmt.currentData()
+            self.appearance['export_quality']=export_quality.value()
+            self.appearance['export_lossless']=export_lossless.isChecked()
             self.store.state('appearance',self.appearance);self.apply_appearance();self.enforce_note_tab_limit()
             self.apply_note_sync_settings(*sync_values())
 
@@ -617,32 +648,35 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         for name in ('크롭','크기 / 회전','스티치','톤 복원','고급 색상'):self.edit_tool.addTab(name)
         edit_layout.addWidget(self.edit_tool);self.edit_pages=QStackedWidget();edit_layout.addWidget(self.edit_pages,1)
         crop_page=QWidget();el=QVBoxLayout(crop_page);self.edit_pages.addWidget(crop_page)
-        self.crop_toggle=QCheckBox('크롭 영역 편집 · 드래그 / 이동 / 크기 조절');self.crop_toggle.toggled.connect(self.toggle_crop);el.addWidget(self.crop_toggle)
+        self.crop_toggle=QCheckBox('크롭 영역 편집 (드래그 / 크기 조절)');self.crop_toggle.toggled.connect(self.toggle_crop);el.addWidget(self.crop_toggle)
         self.ratio=QComboBox();self.ratio.addItems(['자유','1:1','2:3','3:2','3:4','4:3','9:16','16:9']);self.ratio.currentTextChanged.connect(self.set_ratio)
-        el.addWidget(row(self.ratio,button('90° 회전',self.rotate)))
+        self.ratio_swap_button=button('가로/세로',self.swap_crop_ratio);self.ratio_swap_button.setToolTip('선택한 비율의 가로·세로를 맞바꿉니다 (예: 2:3 ↔ 3:2)')
+        self.crop_center_button=button('중앙 정렬',self.center_crop_box);self.crop_center_button.setToolTip('현재 크롭 영역을 이미지 정중앙으로 이동합니다')
+        el.addWidget(bar(QLabel('비율'),(self.ratio,1),self.ratio_swap_button))
         self.crop_snap=QComboBox()
         for value in (1,8,16,32,64):self.crop_snap.addItem('끄기 · 1 px' if value==1 else f'{value} px',value)
         self.crop_snap.currentIndexChanged.connect(self.change_crop_snap)
-        el.addWidget(row(QLabel('스냅'),self.crop_snap,button('새 영역',self.new_crop_selection)))
-        self.crop_info=QLabel('영역 내부: 이동 · 모서리: 크기 조절');el.addWidget(self.crop_info)
+        el.addWidget(bar(QLabel('스냅'),(self.crop_snap,1)))
+        el.addWidget(flow(self.crop_center_button,button('새 영역',self.new_crop_selection),button('90° 회전',self.rotate)))
+        self.crop_info=QLabel('영역 내부: 이동 · 모서리/변: 크기 조절');self.crop_info.setWordWrap(True);el.addWidget(self.crop_info)
         hint=QLabel('바깥/Shift+드래그: 새 영역 · Alt: 스냅 해제\n휠: 확대 · Space+드래그/가운데 버튼: 화면 이동\n방향키: 스냅 단위 이동 · Esc: 현재 드래그 취소');hint.setWordWrap(True);el.addWidget(hint)
-        self.coords=[];box=QWidget();grid=QGridLayout(box);grid.setContentsMargins(0,0,0,0);grid.setHorizontalSpacing(8);grid.setVerticalSpacing(8)
+        self.coords=[];box=QWidget();grid=QGridLayout(box);grid.setContentsMargins(0,0,0,0);grid.setHorizontalSpacing(6);grid.setVerticalSpacing(6)
         for n,name in enumerate(('X','Y','너비','높이')):
-            spin=QSpinBox();spin.setRange(0,100000);spin.setKeyboardTracking(False);spin.valueChanged.connect(self.coords_changed);spin.setAccessibleName(name);self.coords.append(spin)
+            spin=QSpinBox();spin.setRange(0,100000);spin.setMinimumWidth(60);spin.setKeyboardTracking(False);spin.valueChanged.connect(self.coords_changed);spin.setAccessibleName(name);self.coords.append(spin)
             grid.addWidget(QLabel(name),n//2,n%2*2);grid.addWidget(spin,n//2,n%2*2+1)
         grid.setColumnStretch(1,1);grid.setColumnStretch(3,1);el.addWidget(box)
         el.addWidget(button('크롭 적용',self.apply_crop,True))
         el.addStretch()
         resize_page=QWidget();el=QVBoxLayout(resize_page);self.edit_pages.addWidget(resize_page)
-        el.addWidget(QLabel('출력 크기를 정하거나 작업본을 회전·반전합니다.'))
-        el.addWidget(row(button('반시계 90°',lambda:self.rotate(-90)),button('시계 90°',lambda:self.rotate(90)),button('180° 회전',lambda:self.rotate(180))))
+        resize_note=QLabel('출력 크기를 정하거나 작업본을 회전·반전합니다.');resize_note.setWordWrap(True);el.addWidget(resize_note)
+        el.addWidget(flow(button('반시계 90°',lambda:self.rotate(-90)),button('시계 90°',lambda:self.rotate(90)),button('180° 회전',lambda:self.rotate(180))))
         el.addWidget(row(button('좌우 반전',lambda:self.flip('horizontal')),button('상하 반전',lambda:self.flip('vertical'))))
         el.addWidget(button('출력 규격 / 리사이즈',self.resize_current))
         self.reset_edits_button=button('편집 초기화 (원본으로)',self.reset_edits);self.reset_edits_button.setEnabled(False)
         el.addWidget(self.reset_edits_button)
         el.addStretch()
         stitch_page=QWidget();el=QVBoxLayout(stitch_page);self.edit_pages.addWidget(stitch_page)
-        el.addWidget(QLabel('크롭 → 외부 수정 → 스티치'))
+        stitch_note=QLabel('크롭 → 외부 수정 → 스티치');stitch_note.setWordWrap(True);el.addWidget(stitch_note)
         self.feather=QSpinBox();self.feather.setRange(0,512);self.feather.setValue(24)
         el.addWidget(row(QLabel('스티치 경계 부드러움 (px)'),self.feather))
         el.addWidget(button('스티치 마스크 그리기',self.edit_stitch_mask))
@@ -650,16 +684,16 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         el.addWidget(button('저장된 크롭 작업 다시 열기',self.open_crop_record))
         el.addStretch()
         tone_page=QWidget();el=QVBoxLayout(tone_page);self.edit_pages.addWidget(tone_page)
-        el.addWidget(QLabel('TONE RESTORE · 구도가 대응하는 기준 이미지'))
+        tone_note=QLabel('TONE RESTORE · 구도가 대응하는 기준 이미지');tone_note.setWordWrap(True);el.addWidget(tone_note)
         self.tone_backend=QComboBox();self.tone_backend.addItem('CPU · 기본','cpu');self.tone_backend.addItem('CUDA GPU','cuda');el.addWidget(self.tone_backend)
         self.reference=QLineEdit();self.reference.setPlaceholderText('색·명암 기준 이미지');el.addWidget(row(self.reference,button('찾기',self.choose_reference)))
         self.strength=QDoubleSpinBox();self.strength.setRange(0,2);self.strength.setValue(.8);self.strength.setSingleStep(.1)
         self.levels=QSpinBox();self.levels.setRange(1,10);self.levels.setValue(5)
         el.addWidget(row(QLabel('강도'),self.strength,QLabel('단계'),self.levels))
         self.luminance=QCheckBox('명암만 복원 (대상 색차 유지)');el.addWidget(self.luminance)
-        el.addWidget(row(button('톤 미리보기 / 비교',self.preview_tone),button('톤 복원 적용',self.restore_tone,True)));el.addStretch()
+        el.addWidget(flow(button('톤 미리보기 / 비교',self.preview_tone),button('톤 복원 적용',self.restore_tone,True)));el.addStretch()
         color_page=QWidget();el=QVBoxLayout(color_page);self.edit_pages.addWidget(color_page)
-        el.addWidget(QLabel('원본의 색상 정보를 해석해 별도 작업본으로 변환합니다.'))
+        color_note=QLabel('원본의 색상 정보를 해석해 별도 작업본으로 변환합니다.');color_note.setWordWrap(True);el.addWidget(color_note)
         el.addWidget(button('ICC / HDR 원본 색상 정규화',self.normalize_color));el.addStretch()
         for index in range(self.edit_pages.count()):self.edit_pages.widget(index).layout().setContentsMargins(0,0,0,0)
         self.edit_tool.currentChanged.connect(self.edit_pages.setCurrentIndex)
@@ -668,7 +702,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             self.workspace_mode.setCurrentIndex(1)
         self.edit_tool.currentChanged.connect(change_tool)
         self.crop_toggle.toggled.connect(lambda on:self.workspace_mode.setCurrentIndex(1) if on else None)
-        scroll=QScrollArea();scroll.setWidgetResizable(True);scroll.setWidget(edit);self.tabs.addTab(scroll,'편집')
+        scroll=QScrollArea();scroll.setWidgetResizable(True);scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff);scroll.setWidget(edit);self.tabs.addTab(scroll,'편집')
         # Leaving the edit tab ends crop editing so the handles do not linger over other tabs.
         self.tabs.currentChanged.connect(lambda index:self.crop_toggle.setChecked(False) if self.tabs.widget(index) is not scroll and self.crop_toggle.isChecked() else None)
         metadata_panel=QWidget();ml=QVBoxLayout(metadata_panel)
@@ -701,7 +735,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         for editor in (self.draft,self.draft_negative,self.memo): editor.textChanged.connect(_mark_draft_dirty)
         self.note_title.textChanged.connect(_mark_draft_dirty)
         self.note_category.currentTextChanged.connect(_mark_draft_dirty)
-        for shortcut,fn in [('Ctrl+O',self.open_file),('Ctrl+Shift+V',self.paste),('Ctrl+S',lambda:self.save_note() if self.note_mode else self.save_draft())]:
+        for shortcut,fn in [('Ctrl+O',self.open_file),('Ctrl+Shift+V',self.paste),('Ctrl+S',lambda:self.save_note() if self.note_mode else self.save_draft()),('Ctrl+Shift+E',self.quick_export_shortcut)]:
             action=QAction(self);action.setShortcut(QKeySequence(shortcut));action.triggered.connect(fn);self.addAction(action)
         self.app_shortcuts={}
         for key,sequences,fn in [
@@ -1062,9 +1096,35 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             for editor in (self.draft,self.draft_negative):replace_text(editor,converter.convert(editor.toPlainText(),mode,1.5,False)[0])
         self.safe(work)
     def expand_work_wildcards(self):
-        token=(self.path,self.note_id,self.document_index)
-        dialog=_lazy('WildcardDialog')(self.store.root/'wildcards',self.draft.toPlainText(),self.draft_negative.toPlainText(),self)
-        if dialog.exec()==QDialog.DialogCode.Accepted and dialog.result is not None and token==(self.path,self.note_id,self.document_index):
+        from .prompt_highlight import _utf16_offset_to_py
+        doc_state={'path':self.path,'note_id':self.note_id,'note_mode':self.note_mode,'doc_index':self.document_index}
+        def _same_doc():
+            if self.note_mode!=doc_state['note_mode'] or self.document_index!=doc_state['doc_index']:
+                return False
+            if not self.note_mode:
+                return self.path==doc_state['path']
+            if doc_state['note_id'] is None and self.note_id is not None:
+                doc_state['note_id']=self.note_id
+            return self.note_id==doc_state['note_id']
+        def _insert_wildcard(target_idx,wc_token):
+            if not _same_doc():return None
+            editor=self.draft if target_idx==0 else self.draft_negative
+            cur=editor.toPlainText()
+            cursor=editor.textCursor()
+            py_start=_utf16_offset_to_py(cur,cursor.selectionStart())
+            py_end=_utf16_offset_to_py(cur,cursor.selectionEnd())
+            before=cur[:py_start];after=cur[py_end:]
+            prefix='' if (not before or before.endswith((',',' ','\n','\t'))) else ', '
+            suffix='' if (not after or after.startswith((',',' ','\n','\t'))) else ', '
+            cursor.beginEditBlock()
+            cursor.insertText(prefix+wc_token+suffix)
+            cursor.endEditBlock()
+            self.save_draft()
+            if self.note_mode and doc_state['note_id'] is None and self.note_id is not None:
+                doc_state['note_id']=self.note_id
+            return editor.toPlainText()
+        dialog=_lazy('WildcardDialog')(self.store.root/'wildcards',self.draft.toPlainText(),self.draft_negative.toPlainText(),self,on_insert=_insert_wildcard)
+        if dialog.exec()==QDialog.DialogCode.Accepted and dialog.result is not None and _same_doc():
             editor=self.draft if dialog.target.currentIndex()==0 else self.draft_negative
             replace_text(editor,dialog.result);self.save_draft()
             self.statusBar().showMessage(f'와일드카드 {len(dialog.used)}개 적용 · 시드 {dialog.seed.value()} · Ctrl+Z로 되돌리기')

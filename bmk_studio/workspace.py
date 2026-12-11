@@ -66,7 +66,18 @@ class TrackedJobs(list):
 class WorkspaceMixin:
     def viewer_menu(self,parent):
         menu=QMenu(parent)
-        for label,callback in [('원본 보기',self.show_original),('작업본 보기',self.show_current),('전후 비교',self.compare_images),('편집 초기화 (원본으로)',self.reset_edits),('이미지 복사',self.copy_image),('원본 파일 복사',self.copy_file),('편집 작업 보관',self.save_edit_session),('보관한 편집 작업 열기',self.open_edit_sessions)]:menu.addAction(label,callback)
+        for label,callback in [
+            ('원본 보기',self.show_original),
+            ('작업본 보기',self.show_current),
+            ('전후 비교',self.compare_images),
+            ('편집 초기화 (원본으로)',self.reset_edits),
+            ('빠른 내보내기 (Ctrl+Shift+E)',self.quick_export_image),
+            ('내보내기 형식 / 품질 설정…',self.export_options_dialog),
+            ('이미지 복사',self.copy_image),
+            ('원본 파일 복사',self.copy_file),
+            ('편집 작업 보관',self.save_edit_session),
+            ('보관한 편집 작업 열기',self.open_edit_sessions),
+        ]:menu.addAction(label,callback)
         return menu
 
     def pin_compare(self):

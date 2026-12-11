@@ -7,7 +7,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -18,11 +19,15 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QGraphicsView,
+    QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
     QProgressBar,
+    QSlider,
+    QSpinBox,
     QVBoxLayout,
+    QWidget,
 )
 
 from .appearance import tokens
@@ -31,6 +36,7 @@ from .core import (
     fingerprint,
     json_text,
     load_image,
+    normalize_export_format,
     resize_image,
     save_derived,
     stitch_image,
@@ -178,6 +184,30 @@ class ImageEditMixin:
         if self.current and self.box and self.viewer.ratio:
             x,y,w,h=self.box
             self.set_box(anchored_box((x,y),(x+w,y+h),self.current.size,self.viewer.ratio))
+    def swap_crop_ratio(self):
+        """선택된 크롭 비율을 가로/세로 맞바꾸고(예: 2:3 <-> 3:2), 자유/1:1에서는 현재 영역의 너비·높이를 스왑합니다."""
+        if not self.require_image():return
+        text=self.ratio.currentText()
+        if ':' in text:
+            a,b=text.split(':',1)
+            swapped=f'{b}:{a}'
+            if swapped!=text and self.ratio.findText(swapped)>=0:
+                self.ratio.setCurrentText(swapped)
+                return
+        if not self.box:return
+        x,y,w,h=self.box;iw,ih=self.current.size
+        cx,cy=x+w/2.0,y+h/2.0
+        nw,nh=min(iw,h),min(ih,w)
+        nx,ny=int(round(cx-nw/2.0)),int(round(cy-nh/2.0))
+        if not self.crop_toggle.isChecked():self.crop_toggle.setChecked(True)
+        self.set_box(bounded_box((nx,ny,nw,nh),(iw,ih)))
+    def center_crop_box(self):
+        """현재 크롭 영역의 크기를 유지한 채 이미지 정중앙으로 이동합니다."""
+        if not self.require_image() or not self.box:return
+        x,y,w,h=self.box;iw,ih=self.current.size
+        if not self.crop_toggle.isChecked():self.crop_toggle.setChecked(True)
+        nx=(iw-w)//2;ny=(ih-h)//2
+        self.set_box(bounded_box((nx,ny,w,h),(iw,ih)))
     def set_box(self,box):
         self.box=bounded_box(box,self.current.size) if self.current else tuple(box)
         for spin,value in zip(self.coords,self.box):spin.blockSignals(True);spin.setValue(value);spin.blockSignals(False)
@@ -278,23 +308,201 @@ class ImageEditMixin:
     def normalize_color(self):
         if not self.require_image():return
         token=self.current;path=self.path;source_hash=self.source_hash
-        dialog=QDialog(self);dialog.setWindowTitle('원본 색상 정규화');layout=QFormLayout(dialog)
-        text=QLabel('원본을 다시 읽어 8비트 sRGB 작업본을 만듭니다. 현재 편집은 실행 취소로 돌아갈 수 있습니다.\nHDR 출력/모니터 제어가 아닌 SDR 변환입니다. 입력 색 공간을 확인하고 선택하세요.');text.setWordWrap(True);layout.addRow(text)
+        dialog=QDialog(self);dialog.setWindowTitle('원본 색상 정규화');outer=QVBoxLayout(dialog);outer.setSpacing(6)
+        text=QLabel('원본을 다시 읽어 8비트 sRGB 작업본을 만듭니다. 현재 편집은 실행 취소로 돌아갈 수 있습니다.\nHDR 출력/모니터 제어가 아닌 SDR 변환입니다. 입력 색 공간을 확인하고 선택하세요.');text.setWordWrap(True);outer.addWidget(text)
+        # 실시간 미리보기 영역(원본 vs 변환 결과)
+        preview_row=QHBoxLayout();preview_row.setSpacing(8)
+        def _make_preview_box(title):
+            box=QWidget();bl=QVBoxLayout(box);bl.setContentsMargins(0,0,0,0);bl.setSpacing(4)
+            bl.addWidget(QLabel(title))
+            lbl=QLabel('미리보기 준비 중…');lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl.setMinimumSize(180,120);lbl.setMaximumHeight(165)
+            lbl.setStyleSheet('QLabel { background:#181a1f; color:#9aa4b2; border:1px solid #3a404c; border-radius:6px; }')
+            bl.addWidget(lbl,1)
+            return box,lbl
+        before_box,before_lbl=_make_preview_box('현재 표시본')
+        after_box,after_lbl=_make_preview_box('정규화 실시간 미리보기')
+        preview_row.addWidget(before_box,1);preview_row.addWidget(after_box,1)
+        outer.addLayout(preview_row)
+        preview_status=QLabel('');preview_status.setWordWrap(True);outer.addWidget(preview_status)
+
+        def _pil_to_qimage(im,max_w=280,max_h=150):
+            w,h=im.size
+            if w>max_w or h>max_h:
+                scale=min(max_w/max(1,w),max_h/max(1,h))
+                tw,th=max(1,int(round(w*scale))),max(1,int(round(h*scale)))
+                small=im.resize((tw,th),reducing_gap=2.0)
+            else:
+                small=im
+            rgba=small if small.mode=='RGBA' else small.convert('RGBA')
+            raw=rgba.tobytes('raw','RGBA')
+            return QImage(raw,rgba.width,rgba.height,rgba.width*4,QImage.Format.Format_RGBA8888).copy()
+
+        preview_state={'closed':False,'native_small':None,'icc_qim':None,'icc_err':None,'loading_native':False,'rerun':False,'job':None,'before_job':None,'gen':0}
+        if self.original is not None:
+            orig_snapshot=self.original
+            def load_before(job):
+                if job.isInterruptionRequested():return None
+                return _pil_to_qimage(orig_snapshot)
+            def before_ready(qim):
+                if qim is not None and not preview_state['closed']:
+                    before_lbl.setPixmap(QPixmap.fromImage(qim));before_lbl.setText('')
+            bjob=self.run_discovery('원본 미리보기 축소',load_before,before_ready)
+            preview_state['before_job']=bjob
+            bjob.finished.connect(lambda:preview_state.__setitem__('before_job',None) if preview_state['before_job'] is bjob else None)
+
+        form_host=QWidget();layout=QFormLayout(form_host);layout.setContentsMargins(0,2,0,2);layout.setVerticalSpacing(6);outer.addWidget(form_host)
         mode=QComboBox();mode.addItem('내장 ICC → sRGB','icc');mode.addItem('고정밀 / 직접 입력 해석','hdr');layout.addRow('변환',mode)
         encoding=QComboBox();encoding.addItem('선형 RGB · sRGB 원색','linear');encoding.addItem('sRGB 감마 RGB','srgb');layout.addRow('입력 해석',encoding)
-        exposure=QDoubleSpinBox();exposure.setRange(-16,16);exposure.setSuffix(' EV');layout.addRow('노출',exposure)
+        exposure=QDoubleSpinBox();exposure.setRange(-16,16);exposure.setSingleStep(0.1);exposure.setSuffix(' EV');exposure.setMinimumHeight(30)
+        exposure_slider=QSlider(Qt.Orientation.Horizontal);exposure_slider.setRange(-40,40);exposure_slider.setValue(0)
+        exposure_slider.setToolTip('노출 빠른 조절 (-4.0 ~ +4.0 EV · 더 넓은 범위는 숫자 칸 입력)')
+        exp_row=QWidget();el=QHBoxLayout(exp_row);el.setContentsMargins(0,0,0,0);el.addWidget(exposure_slider,1);el.addWidget(exposure)
+        layout.addRow('노출',exp_row)
         tone=QComboBox();tone.addItem('명암 기반 Reinhard','reinhard');tone.addItem('0~1 범위로 자르기','clip');layout.addRow('HDR → SDR',tone)
         premult=QCheckBox('입력이 알파 사전 곱 RGB');layout.addRow(premult)
+        def _slider_to_spin(val):
+            exposure.blockSignals(True);exposure.setValue(val/10.0);exposure.blockSignals(False);schedule_preview()
+        def _spin_to_slider(val):
+            exposure_slider.blockSignals(True);exposure_slider.setValue(max(-40,min(40,int(round(val*10)))));exposure_slider.blockSignals(False);schedule_preview()
+        exposure_slider.valueChanged.connect(_slider_to_spin)
+        exposure.valueChanged.connect(_spin_to_slider)
+
+        preview_timer=QTimer(dialog);preview_timer.setSingleShot(True);preview_timer.setInterval(120)
+
+        def render_preview():
+            if preview_state['closed']:return
+            cur_mode=mode.currentData()
+            cur_opts={'mode':cur_mode,'encoding':encoding.currentData(),'exposure':exposure.value(),'tone_map':tone.currentData(),'premultiplied':premult.isChecked()}
+            if cur_mode=='icc':
+                # ICC 모드로 전환되면 실행 중이던 이전 HDR 작업과 세대를 즉시 무효화합니다.
+                preview_state['gen']+=1;gen=preview_state['gen']
+                preview_state['rerun']=False
+                if preview_state['job'] is not None:
+                    preview_state['job'].requestInterruption()
+                if preview_state['icc_qim'] is not None or preview_state['icc_err'] is not None:
+                    if preview_state['icc_qim'] is not None:
+                        after_lbl.setPixmap(QPixmap.fromImage(preview_state['icc_qim']));after_lbl.setText('')
+                        preview_status.setText('실시간 미리보기 · 내장 ICC → sRGB')
+                    else:
+                        after_lbl.setPixmap(QPixmap());after_lbl.setText('ICC 없음');preview_status.setText(preview_state['icc_err'])
+                    return
+            else:
+                if preview_state['loading_native']:
+                    preview_state['rerun']=True
+                    return
+                if preview_state['job'] is not None:
+                    preview_state['job'].requestInterruption()
+                preview_state['gen']+=1;gen=preview_state['gen']
+            if cur_mode=='hdr' and preview_state['native_small'] is not None:
+                small_ref=preview_state['native_small']
+                preview_status.setText('실시간 미리보기 계산 중…')
+                def render_hdr_cached(job):
+                    if job.isInterruptionRequested():return None
+                    try:
+                        from .color import normalize_pixels
+                        im=normalize_pixels(small_ref,cur_opts['encoding'],cur_opts['exposure'],cur_opts['tone_map'],cur_opts['premultiplied'])
+                        if job.isInterruptionRequested():return None
+                        return ('hdr_cached',_pil_to_qimage(im),None)
+                    except Exception as exc:
+                        return ('hdr_cached',None,str(exc))
+                def hdr_cached_ready(payload):
+                    if payload is None or preview_state['closed'] or gen!=preview_state['gen'] or mode.currentData()!='hdr':return
+                    _,qim,err=payload
+                    if qim is not None:
+                        after_lbl.setPixmap(QPixmap.fromImage(qim));after_lbl.setText('')
+                        preview_status.setText(f"실시간 미리보기 · {cur_opts['encoding']} / {cur_opts['exposure']:+.1f} EV / {cur_opts['tone_map']}")
+                    else:
+                        after_lbl.setPixmap(QPixmap());after_lbl.setText('미리보기 불가');preview_status.setText(err or '')
+                job=self.run_discovery('색상 정규화 미리보기',render_hdr_cached,hdr_cached_ready)
+                preview_state['job']=job
+                job.finished.connect(lambda:preview_state.__setitem__('job',None) if preview_state['job'] is job else None)
+                return
+            if cur_mode=='hdr':
+                preview_state['loading_native']=True
+                preview_state['rerun']=False
+            preview_status.setText('원본 미리보기 준비 중…')
+            def load_preview(job):
+                if job.isInterruptionRequested():
+                    return None
+                if cur_mode=='icc':
+                    try:
+                        img,_=_lazy_attr('normalize_source')(path,mode='icc')
+                        if job.isInterruptionRequested():return None
+                        return ('icc',_pil_to_qimage(img),None)
+                    except Exception as exc:
+                        return ('icc',None,str(exc))
+                try:
+                    from .color import native_pixels,normalize_pixels
+                    pixels,_=native_pixels(path)
+                    if job.isInterruptionRequested():return None
+                    step=max(1,max(pixels.shape[0],pixels.shape[1])//480)
+                    small=pixels[::step,::step].copy()
+                    img=normalize_pixels(small,cur_opts['encoding'],cur_opts['exposure'],cur_opts['tone_map'],cur_opts['premultiplied'])
+                    if job.isInterruptionRequested():return None
+                    return ('hdr',(small,_pil_to_qimage(img)),None)
+                except Exception as exc:
+                    return ('hdr',None,str(exc))
+            def preview_ready(payload):
+                if cur_mode=='hdr':
+                    preview_state['loading_native']=False
+                if payload is None or preview_state['closed']:return
+                kind,data,err=payload
+                # ICC/HDR 캐시는 재사용 가능하도록 저장하되, 화면 반영은 세대·현재 모드가 일치할 때만 수행합니다.
+                if kind=='icc':
+                    preview_state['icc_qim']=data;preview_state['icc_err']=err
+                    if gen!=preview_state['gen'] or mode.currentData()!='icc':return
+                    render_preview()
+                elif data is not None:
+                    small,qim=data
+                    preview_state['native_small']=small
+                    if gen!=preview_state['gen'] or mode.currentData()!='hdr':return
+                    if preview_state['rerun']:
+                        preview_state['rerun']=False
+                        render_preview()
+                    else:
+                        after_lbl.setPixmap(QPixmap.fromImage(qim));after_lbl.setText('')
+                        preview_status.setText(f"실시간 미리보기 · {cur_opts['encoding']} / {cur_opts['exposure']:+.1f} EV / {cur_opts['tone_map']}")
+                elif err:
+                    if gen!=preview_state['gen'] or mode.currentData()!='hdr':return
+                    after_lbl.setPixmap(QPixmap());after_lbl.setText('미리보기 불가');preview_status.setText(err)
+            job=self.run_discovery('색상 정규화 미리보기',load_preview,preview_ready)
+            preview_state['job']=job
+            def on_done():
+                if preview_state['job'] is job:
+                    preview_state['job']=None
+                if cur_mode=='hdr':
+                    preview_state['loading_native']=False
+            job.finished.connect(on_done)
+
+        preview_timer.timeout.connect(render_preview)
+        def schedule_preview(*_a):
+            if not preview_state['closed']:
+                preview_timer.start()
+
         def mode_changed():
             enabled=mode.currentData()=='hdr'
-            for widget in (encoding,exposure,tone,premult):widget.setEnabled(enabled)
+            for widget in (encoding,exposure,exposure_slider,tone,premult):widget.setEnabled(enabled)
+            schedule_preview()
         mode.currentIndexChanged.connect(mode_changed)
+        encoding.currentIndexChanged.connect(schedule_preview)
+        tone.currentIndexChanged.connect(schedule_preview)
+        premult.toggled.connect(schedule_preview)
         if _lazy_attr('high_precision')(path):
             mode.setCurrentIndex(1)
             if path.suffix.lower()=='.png':encoding.setCurrentIndex(1);tone.setCurrentIndex(1)
         mode_changed()
-        controls=QDialogButtonBox(QDialogButtonBox.StandardButton.Apply|QDialogButtonBox.StandardButton.Cancel);layout.addRow(controls)
+        controls=QDialogButtonBox(QDialogButtonBox.StandardButton.Apply|QDialogButtonBox.StandardButton.Cancel);outer.addWidget(controls)
         controls.button(QDialogButtonBox.StandardButton.Apply).clicked.connect(dialog.accept);controls.rejected.connect(dialog.reject)
+        def _cleanup_preview(*_a):
+            preview_state['closed']=True;preview_timer.stop()
+            for key in ('job','before_job'):
+                if preview_state[key] is not None:
+                    preview_state[key].requestInterruption()
+        dialog.finished.connect(_cleanup_preview)
+        dialog.adjustSize()
+        hint=dialog.sizeHint()
+        fit_to_screen(dialog,max(680,hint.width()),max(540,hint.height()+12),margin_y=48)
         if dialog.exec()!=QDialog.DialogCode.Accepted or self.current is not token:return
         options={'mode':mode.currentData(),'encoding':encoding.currentData(),'exposure':exposure.value(),'tone_map':tone.currentData(),'premultiplied':premult.isChecked()}
         def work():
@@ -330,24 +538,120 @@ class ImageEditMixin:
                 self.push();self.current=result;self.operations.append({'tone':ref,'strength':strength,'levels':levels,'luminance':lum,'backend':backend});self.viewer.display(result);self.update_view_state_badge();self.schedule_workspace_status();self.statusBar().showMessage('톤 복원을 적용했습니다. 원본 보기 / 실행 취소로 비교할 수 있습니다.')
         restore=_lazy_attr('tone_restore_cuda') if backend=='cuda' else tone_restore
         self.task(lambda:restore(content,load_image(ref),strength,levels,lum),done)
+    def _export_preferences(self):
+        app_cfg=getattr(self,'appearance',None) or {}
+        try:fmt,ext=normalize_export_format(app_cfg.get('export_format','PNG'))
+        except ValueError:fmt,ext=('PNG','.png')
+        try:quality=max(1,min(100,int(app_cfg.get('export_quality',92))))
+        except (TypeError,ValueError):quality=92
+        lossless=bool(app_cfg.get('export_lossless',False))
+        return fmt,ext,quality,lossless
+    def _image_work_body(self):
+        """현재 이미지에 귀속된 작업 프롬프트·메모 본문을 반환합니다(별도 노트 편집 중 혼입 방지)."""
+        if not getattr(self,'note_mode',False):
+            return self.note_body()
+        saved=self.store.asset(self.path) if self.path else None
+        return {
+            'schema':1,
+            'source':str(self.path) if self.path else None,
+            'prompt':saved[0] if saved else '',
+            'negative':saved[1] if saved else '',
+            'notes':saved[2] if saved else '',
+        }
+    def _save_export_file(self,destination,image_format,quality,lossless):
+        record={'schema':1,'source':str(self.path),'original_metadata':self.info,'work':self._image_work_body(),'crop_context':self.crop_context,'operations':self.operations}
+        saved=save_derived(self.current,destination,record,image_format=image_format,quality=quality,lossless=lossless)
+        self._remember_export_dir(saved)
+        self.exported_state=self.edit_state()
+        self.discard_recovery(self.path)
+        self.schedule_workspace_status()
+        extra=f' · {image_format}'+(f' (무손실)' if image_format=='WEBP' and lossless else (f' (품질 {quality})' if image_format!='PNG' else ''))
+        self.statusBar().showMessage(f'저장 완료: {saved}{extra} · 기록: .bmk.json')
+        return saved
     def export_image(self):
         if not self.require_image():return False
-        stem=self.safe(lambda:_lazy_attr('export_stem')(self.appearance.get('export_pattern','{source}_edited'),self.path or 'image.png',self.current.size,self.note_title.text()))
+        fmt,ext,quality,lossless=self._export_preferences()
+        note_name='' if getattr(self,'note_mode',False) else self.note_title.text()
+        stem=self.safe(lambda:_lazy_attr('export_stem')(self.appearance.get('export_pattern','{source}_edited'),self.path or 'image.png',self.current.size,note_name))
         if stem is None:return False
-        proposed=unique_path(self._export_dir(),stem)
-        path,_=_app_attr('QFileDialog',QFileDialog).getSaveFileName(self,'PNG 작업본 내보내기',str(proposed),'PNG (*.png)')
+        proposed=unique_path(self._export_dir(),stem,ext)
+        filter_order={'PNG':['PNG (*.png)','WebP (*.webp)','JPEG (*.jpg *.jpeg)'],'WEBP':['WebP (*.webp)','PNG (*.png)','JPEG (*.jpg *.jpeg)'],'JPEG':['JPEG (*.jpg *.jpeg)','PNG (*.png)','WebP (*.webp)']}[fmt]
+        filters=';;'.join(filter_order)
+        path,chosen_filter=_app_attr('QFileDialog',QFileDialog).getSaveFileName(self,'작업본 내보내기',str(proposed),filters)
         if path:
-            def work():
-                record={'schema':1,'source':str(self.path),'original_metadata':self.info,'work':self.note_body(),'crop_context':self.crop_context,'operations':self.operations}
-                saved=save_derived(self.current,Path(path).with_suffix('.png'),record)
-                self._remember_export_dir(saved)
-                self.exported_state=self.edit_state()
-                self.discard_recovery(self.path)
-                self.schedule_workspace_status()
-                self.statusBar().showMessage(f'저장 완료: {saved} · 기록: .bmk.json')
-                return True
-            return bool(self.safe(work))
+            chosen_path=Path(path)
+            if chosen_path.suffix.lower() in ('.png','.webp','.jpg','.jpeg'):
+                out_fmt,_=normalize_export_format(None,chosen_path)
+            elif 'PNG' in (chosen_filter or ''):
+                out_fmt='PNG'
+            elif 'WebP' in (chosen_filter or ''):
+                out_fmt='WEBP'
+            elif 'JPEG' in (chosen_filter or ''):
+                out_fmt='JPEG'
+            else:
+                out_fmt=fmt
+            return bool(self.safe(lambda:self._save_export_file(chosen_path,out_fmt,quality,lossless)))
         return False
+    def quick_export_shortcut(self):
+        """Ctrl+Shift+E 단축키 진입: 이미지 라이브러리 작업 화면에서만 실행합니다."""
+        if hasattr(self,'main_tabs') and self.main_tabs.currentIndex()!=1:
+            self.statusBar().showMessage('빠른 내보내기는 이미지 라이브러리 화면에서만 사용할 수 있습니다.',3000)
+            return False
+        if getattr(self,'note_mode',False):
+            self.statusBar().showMessage('별도 노트 편집 중에는 빠른 내보내기를 실행하지 않습니다. 이미지 작업 탭으로 전환하세요.',3000)
+            return False
+        return self.quick_export_image()
+    def quick_export_image(self):
+        """저장된 기본 포맷·품질과 마지막 내보내기 폴더로 대화상자 없이 즉시 작업본을 내보냅니다(원본 불변)."""
+        if not self.require_image():return False
+        fmt,ext,quality,lossless=self._export_preferences()
+        note_name='' if getattr(self,'note_mode',False) else self.note_title.text()
+        stem=self.safe(lambda:_lazy_attr('export_stem')(self.appearance.get('export_pattern','{source}_edited'),self.path or 'image.png',self.current.size,note_name))
+        if stem is None:return False
+        target=unique_path(self._export_dir(),stem,ext)
+        return bool(self.safe(lambda:self._save_export_file(target,fmt,quality,lossless)))
+    def export_options_dialog(self):
+        """내보내기 포맷(PNG/WebP/JPEG)·품질·WebP 무손실을 지정하고 저장하거나 바로 내보냅니다."""
+        fmt,_,quality,lossless=self._export_preferences()
+        dialog=QDialog(self);dialog.setWindowTitle('내보내기 형식 / 품질 설정');layout=QFormLayout(dialog)
+        fmt_combo=QComboBox()
+        fmt_combo.addItem('PNG · 무손실 (알파 보존)','PNG')
+        fmt_combo.addItem('WebP · 고압축 (알파 보존)','WEBP')
+        fmt_combo.addItem('JPEG · 범용 손실 (알파는 흰 배경 합성)','JPEG')
+        fmt_combo.setCurrentIndex(max(0,fmt_combo.findData(fmt)))
+        quality_spin=QSpinBox();quality_spin.setRange(1,100);quality_spin.setValue(quality);quality_spin.setSuffix(' %')
+        quality_slider=QSlider(Qt.Orientation.Horizontal);quality_slider.setRange(1,100);quality_slider.setValue(quality)
+        quality_slider.valueChanged.connect(quality_spin.setValue);quality_spin.valueChanged.connect(quality_slider.setValue)
+        q_row=QWidget();ql=QHBoxLayout(q_row);ql.setContentsMargins(0,0,0,0);ql.addWidget(quality_slider,1);ql.addWidget(quality_spin)
+        lossless_check=QCheckBox('WebP 무손실 모드');lossless_check.setChecked(lossless)
+        def _sync_enabled():
+            cur=fmt_combo.currentData()
+            is_webp=cur=='WEBP';is_png=cur=='PNG'
+            lossless_check.setEnabled(is_webp)
+            q_enabled=(not is_png) and (not (is_webp and lossless_check.isChecked()))
+            quality_spin.setEnabled(q_enabled);quality_slider.setEnabled(q_enabled)
+        fmt_combo.currentIndexChanged.connect(_sync_enabled);lossless_check.toggled.connect(_sync_enabled);_sync_enabled()
+        layout.addRow('기본 형식',fmt_combo);layout.addRow('품질',q_row);layout.addRow('',lossless_check)
+        layout.addRow(QLabel('원본 이미지는 절대 덮어쓰지 않으며 .bmk.json 작업 기록을 함께 저장합니다.'))
+        controls=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel)
+        controls.button(QDialogButtonBox.StandardButton.Save).setText('설정 저장')
+        quick_btn=controls.addButton('저장 후 빠른 내보내기',QDialogButtonBox.ButtonRole.ActionRole)
+        quick_btn.setEnabled(bool(self.current))
+        run_quick={'go':False}
+        def _save_and_quick():
+            run_quick['go']=True;dialog.accept()
+        quick_btn.clicked.connect(_save_and_quick)
+        controls.accepted.connect(dialog.accept);controls.rejected.connect(dialog.reject)
+        layout.addRow(controls);fit_to_screen(dialog,460,260)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:return False
+        self.appearance['export_format']=fmt_combo.currentData()
+        self.appearance['export_quality']=quality_spin.value()
+        self.appearance['export_lossless']=lossless_check.isChecked()
+        self.store.state('appearance',self.appearance)
+        if run_quick['go']:
+            return self.quick_export_image()
+        self.statusBar().showMessage(f"기본 내보내기 설정 저장: {self.appearance['export_format']} (품질 {self.appearance['export_quality']})",4000)
+        return True
     def edit_state(self):return json_text({'operations':self.operations,'crop_context':self.crop_context})
     def image_dirty(self):return bool(self.operations) and self.edit_state() not in (self.exported_state,self.checkpoint_state)
     def checkpoint_payload(self):
