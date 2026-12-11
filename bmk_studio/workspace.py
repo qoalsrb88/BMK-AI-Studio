@@ -357,7 +357,7 @@ class WorkspaceMixin:
         def use(replace=False):
             text=selected()
             if not text:return
-            from .app import replace_text
+            from .ui_helpers import replace_text
             existing=self.draft.toPlainText();replace_text(self.draft,text if replace else existing+('\n' if existing else '')+text);dialog.accept()
         pin_button=action('고정',pin)
         def show_pin():

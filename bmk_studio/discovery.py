@@ -6,12 +6,7 @@ from contextlib import closing
 import numpy as np
 from .organize import metadata_record,field
 from .core import file_stamp,load_image
-
-SCHEMA='''
-CREATE TABLE IF NOT EXISTS visual_signatures(path TEXT PRIMARY KEY,stamp TEXT,hash TEXT,aspect REAL,color TEXT);
-CREATE TABLE IF NOT EXISTS semantic_vectors(path TEXT,source TEXT,signature TEXT,model TEXT,vector BLOB,PRIMARY KEY(path,source));
-CREATE TABLE IF NOT EXISTS large_thumbnails(path TEXT PRIMARY KEY,stamp TEXT,thumbnail BLOB,used REAL);
-'''
+from .schema import DISCOVERY_SCHEMA as SCHEMA
 
 def generated_date(searchable):
     """Only explicit creation fields; no filename, seed or file-time guessing."""

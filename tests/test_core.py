@@ -73,4 +73,18 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(conv.convert('(flat color:-12), :\\(, (cat:2), (:\\(:2), (dog:2.)','ComfyUI → Anima',1.5,False)[0],'(flat color:-18.0), :\\(, (cat:3.0), (:\\(:3.0), (dog:3.0)')
         self.assertEqual(conv.convert('(flat color:-18.0), rem_\\(re:zero\\), (cat:3.0)','Anima → ComfyUI',1.5,False)[0],'(flat color:-12.0), rem_\\(re:zero\\), (cat:2.0)')
 
+    def test_schema_user_version_and_no_circular_schema_split(self):
+        from bmk_studio import discovery, organize, schema
+        self.assertEqual(organize.SCHEMA, schema.ORGANIZE_SCHEMA)
+        self.assertEqual(discovery.SCHEMA, schema.DISCOVERY_SCHEMA)
+        store = Store(self.root)
+        self.assertEqual(store.db.execute('PRAGMA user_version').fetchone()[0], schema.SCHEMA_VERSION)
+        store.db.execute('PRAGMA user_version = 99')
+        store.db.close()
+        reopened = Store(self.root)
+        try:
+            self.assertEqual(reopened.db.execute('PRAGMA user_version').fetchone()[0], 99)
+        finally:
+            reopened.db.close()
+
 if __name__=='__main__':unittest.main()

@@ -18,6 +18,10 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
 from . import shell_actions
 from .workspace import WorkspaceMixin, bar, PANES, SIDEBAR_WIDTH
 from .discovery_ui import DiscoveryMixin
+from .main_tabs import MainTabsMixin
+from .note_sync_ui import NoteSyncMixin
+from .ui_helpers import button, row, replace_text
+from .viewer import Viewer
 from .appearance import apply_theme, decorate, icon, ghost, caption, tokens, on_grid, ElidedLabel, CANVAS, CANVAS_TEXT, CONTROL
 from .hints import HintListWidget
 from .background import JobCenter
@@ -56,24 +60,6 @@ def configure_app(app):
     app.setFont(QFont('Malgun Gothic',10))
     app.setStyle('Fusion');apply_theme(app)
 
-def button(text, fn, primary=False):
-    """Text button. Icons are not guessed from the label: a caller that wants one calls decorate() itself."""
-    b = QPushButton(text)
-    b.setProperty('primary',primary)
-    b.clicked.connect(fn)
-    return b
-
-def row(*widgets):
-    w = QWidget()
-    layout = QHBoxLayout(w)
-    layout.setContentsMargins(0,0,0,0)
-    for item in widgets:
-        layout.addWidget(item)
-    return w
-
-def replace_text(editor,text):
-    cursor=editor.textCursor();cursor.beginEditBlock();cursor.select(QTextCursor.SelectionType.Document);cursor.insertText(text);cursor.endEditBlock()
-
 class Job(QThread):
     result = Signal(object)
     failed = Signal(str)
@@ -86,108 +72,12 @@ class Job(QThread):
         except Exception as exc:
             self.failed.emit(str(exc))
 
-class Viewer(CropInteraction,QGraphicsView):
-    cropChanged = Signal(object)
-    interpolationChanged = Signal(str)
-    zoomChanged = Signal(float)
-    WELCOME='이미지와 프롬프트를 한곳에서\n\n이미지·폴더를 열거나 이 창으로 드롭하세요.\n\n원본 읽기 → 작업 프롬프트 → 편집 → 내보내기'
-    def __init__(self, placeholder=WELCOME):
-        super().__init__()
-        self.setScene(QGraphicsScene(self))
-        self.setBackgroundBrush(QColor(CANVAS))
-        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
-        # The image is moved by dragging; with the edge margin the bars would show even around an image that fits.
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff);self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.crop_mode = False
-        self.crop_item = None
-        self.image_rect = QRectF()
-        self.ratio = 0
-        self.origin = None
-        self.pixmap_item = None
-        self.interpolation = 'smooth'
-        self.overscroll = 25
-        self.init_crop()
-        self.placeholder=placeholder
-        self.show_placeholder()
-    def show_placeholder(self):
-        """Centred hint on the empty canvas; the scene rect is reset so it is not offset by a previous image."""
-        if self.pixmap_item is not None:return
-        self.scene().clear();self.scene().setSceneRect(QRectF());self.resetTransform()
-        if not self.placeholder:return
-        item=self.scene().addText(self.placeholder);item.setDefaultTextColor(QColor(CANVAS_TEXT));item.setFont(QFont('Malgun Gothic',13))
-        item.setTextWidth(min(460,max(200,self.viewport().width()-48)))
-        option=item.document().defaultTextOption();option.setAlignment(Qt.AlignmentFlag.AlignCenter);item.document().setDefaultTextOption(option)
-        # Explicit rect: the automatic scene rect only ever grows, which would leave scrollbars behind.
-        self.scene().setSceneRect(item.sceneBoundingRect())
-    def announce_zoom(self):
-        self.zoomChanged.emit(self.transform().m11() if self.pixmap_item is not None else 0.0)
-    def display(self, image, fit=True):
-        self.crop_drag=None;self.crop_pan=None;self.set_crop_box(None)
-        self.image_rect=QRectF()
-        self.scene().clear()
-        self.pixmap_item = None
-        self.crop_item = None
-        self.origin = None
-        if image is None:
-            self.show_placeholder();self.announce_zoom()
-            return
-        pix = QPixmap.fromImage(ImageQt(image.convert('RGBA')))
-        self.pixmap_item = self.scene().addPixmap(pix)
-        self.set_interpolation(self.interpolation)
-        self.image_rect = QRectF(0,0,image.width,image.height)
-        self.scene().setSceneRect(self.image_rect)
-        if fit: self.fit()
-        else:self.update_scroll_margin();self.announce_zoom()
-    def fit(self):
-        if self.image_rect.isEmpty():return
-        self.scene().setSceneRect(self.image_rect)
-        self.fitInView(self.image_rect, Qt.AspectRatioMode.KeepAspectRatio)
-        self.update_scroll_margin();self.centerOn(self.image_rect.center());self.announce_zoom()
-    def actual_size(self):
-        self.resetTransform();self.update_scroll_margin();self.centerOn(self.image_rect.center());self.announce_zoom()
-    def update_scroll_margin(self):
-        if self.image_rect.isEmpty():return
-        scale=max(self.transform().m11(),.00001)
-        # Margin is a fraction of the viewport, capped at half the displayed image.
-        x=min(self.viewport().width()/scale*self.overscroll/100,self.image_rect.width()/2)
-        y=min(self.viewport().height()/scale*self.overscroll/100,self.image_rect.height()/2)
-        self.scene().setSceneRect(self.image_rect.adjusted(-x,-y,x,y))
-    def resizeEvent(self,event):
-        super().resizeEvent(event)
-        if hasattr(self,'image_rect'):self.update_scroll_margin()
-        if getattr(self,'pixmap_item',None) is None and getattr(self,'placeholder',None):self.show_placeholder()
-    def set_interpolation(self,mode):
-        self.interpolation=mode if mode in ('nearest','smooth') else 'smooth'
-        smooth=self.interpolation=='smooth'
-        self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform,smooth)
-        if self.pixmap_item:self.pixmap_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation if smooth else Qt.TransformationMode.FastTransformation)
-        self.viewport().update()
-    def interpolation_menu(self):
-        menu=QMenu(self);group=QActionGroup(menu);group.setExclusive(True)
-        for label,mode in [('필터 적용 안 함 · 도트 이미지','nearest'),('부드럽게 · 일반 이미지','smooth')]:
-            action=menu.addAction(label);action.setCheckable(True);action.setChecked(self.interpolation==mode);group.addAction(action)
-            action.triggered.connect(lambda checked=False,m=mode:self.choose_interpolation(m))
-        menu.addSeparator();menu.addAction('화면 맞춤',self.fit);menu.addAction('100%',self.actual_size)
-        return menu
-    def choose_interpolation(self,mode):
-        self.set_interpolation(mode);self.interpolationChanged.emit(self.interpolation)
-    def contextMenuEvent(self,event):
-        menu=self.interpolation_menu();menu.exec(event.globalPos());menu.deleteLater()
-    def wheelEvent(self,event):
-        factor = 1.2 if event.angleDelta().y()>0 else 1/1.2
-        if .01<=self.transform().m11()*factor<=64:
-            self.scale(factor,factor);self.update_scroll_margin();self.announce_zoom()
-
 class CheckpointWait(QDialog):
     def reject(self):pass
     def closeEvent(self,event):event.ignore()
 
-from .main_tabs import MainTabsMixin
-from .note_sync_ui import NoteSyncMixin
-
 class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWindow):
-    def __init__(self, root=None, location_config=None):
+    def __init__(self, root=None, location_config=None, legacy_settings=False):
         super().__init__()
         self.setWindowTitle(f'BMK AI Studio {__version__} · 이미지와 프롬프트 작업실')
         self.location_config=Path(location_config) if location_config else (Path(root).parent/'test-data-location.json' if root is not None else data_location.config_path())
@@ -203,7 +93,8 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         queue=self.store.state('tag_queue') or {}
         self.tag_queue=list(dict.fromkeys(path for path in queue.get('active',[])+queue.get('pending',[]) if isinstance(path,str))) if isinstance(queue,dict) else []
         self.queue_active=[];self.queue_running=False;self.queue_dialog=None
-        self.settings = QSettings('BMK','AI-Studio')
+        self._legacy_settings=bool(legacy_settings) and not (bool(data_location.session_directory) or bool(os.environ.get('BMK_STUDIO_DATA','').strip()))
+        self.settings = None
         self.path = None
         self.info = None
         self.original = None
@@ -528,12 +419,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         ol.addWidget(button('노트에 저장…',self.save_image_to_note))
         self.tabs.addTab(work,'작업 프롬프트')
         tags=QWidget(); tl=QVBoxLayout(tags)
-        default_model=''
-        local=Path(__file__).resolve().parent.parent/'local-settings.json'
-        if local.is_file():
-            try:default_model=json.loads(local.read_text(encoding='utf-8')).get('model_path','')
-            except (ValueError,OSError):pass
-        self.model_path=QLineEdit(str(self.settings.value('model_path',default_model))); self.model_path.setPlaceholderText('WD v3 모델 폴더')
+        self.model_path=QLineEdit(self._initial_model_path()); self.model_path.setPlaceholderText('WD v3 모델 폴더')
         self.precision=QComboBox();self.precision.addItem('FP32 · 기본 / CPU·CUDA','fp32');self.precision.addItem('FP16 · CUDA 혼합 정밀도','fp16');self.precision.addItem('BF16 · 지원 CUDA GPU','bf16')
         self.precision.currentIndexChanged.connect(self.refresh_saved_tags)
         self.batch_size=QSpinBox();self.batch_size.setRange(1,16);self.batch_size.setValue(4)
@@ -1366,14 +1252,47 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
                 if key and key not in seen:keep.append(key);seen.add(key)
             lines.append(', '.join(keep))
         replace_text(self.draft,'\n'.join(lines))
+    def _local_settings_path(self):
+        return Path(__file__).resolve().parent.parent / 'local-settings.json'
+
+    def _initial_model_path(self):
+        state = self.store.state('window')
+        if isinstance(state, dict) and isinstance(state.get('model'), str):
+            return state['model']
+        # 개발·테스트·지정 데이터 폴더 프로필은 Windows 레지스트리와 local-settings.json에서 완전 격리합니다.
+        if not self._legacy_settings:
+            return ''
+        default_model = ''
+        local = self._local_settings_path()
+        if local.is_file():
+            try:
+                data = json.loads(local.read_text(encoding='utf-8'))
+                value = data.get('model_path', '') if isinstance(data, dict) else ''
+                if isinstance(value, str):
+                    default_model = value
+            except (ValueError, OSError):
+                pass
+        if self.settings is None:
+            self.settings = QSettings('BMK', 'AI-Studio')
+        legacy = self.settings.value('model_path', default_model)
+        resolved = str(legacy) if isinstance(legacy, str) else default_model
+        if resolved:
+            self._save_model_path(resolved)
+        return resolved
+
+    def _save_model_path(self, path):
+        state = self.store.state('window')
+        state = state if isinstance(state, dict) else {}
+        self.store.state('window', {**state, 'model': path})
+
     def download_model(self):
         if self.tag_busy:self.statusBar().showMessage('현재 태깅이 끝난 뒤 모델을 변경하세요.');return
         dialog=ModelDownloadDialog(self.store.root/'models',self)
         if dialog.exec()==QDialog.DialogCode.Accepted and dialog.installed:
-            self.model_path.setText(dialog.installed);self.settings.setValue('model_path',dialog.installed)
+            self.model_path.setText(dialog.installed);self._save_model_path(dialog.installed)
     def choose_model(self):
         path=QFileDialog.getExistingDirectory(self,'WD v3 모델 폴더 선택',self.model_path.text())
-        if path:self.model_path.setText(path);self.settings.setValue('model_path',path)
+        if path:self.model_path.setText(path);self._save_model_path(path)
     def run_tags(self):
         if not self.require_image() or self.tag_busy:return
         self.start_tags([str(self.path)])
@@ -1854,7 +1773,8 @@ def main():
                 finally:selection_lock.unlock()
             except Exception as error:QMessageBox.critical(None,'폴더 선택 실패',str(error))
     try:
-        window=Studio(root,location_config=data_location.config_path());window.show()
+        use_legacy=not (data_location.session_directory or os.environ.get('BMK_STUDIO_DATA','').strip())
+        window=Studio(root,location_config=data_location.config_path(),legacy_settings=use_legacy);window.show()
         if options.images:window.add_paths(options.images)
         code=app.exec()
     finally:lock.unlock()

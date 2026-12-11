@@ -426,7 +426,7 @@ class NoteSyncMixin:
             self.statusBar().showMessage(message or ('노트 폴더 동기화: ' + summary), 8000)
 
     def reload_open_note(self):
-        from .app import replace_text
+        from .ui_helpers import replace_text
         record = self.store.note(self.note_id)
         if not record:
             return

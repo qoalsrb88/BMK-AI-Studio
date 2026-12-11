@@ -1,11 +1,6 @@
 """Personal classification is separate from source metadata and model ratings."""
 import json
-
-SCHEMA='''
-CREATE TABLE IF NOT EXISTS favorites(path TEXT PRIMARY KEY, rating INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS collections(name TEXT PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS collection_items(name TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(name,path));
-'''
+from .schema import ORGANIZE_SCHEMA as SCHEMA
 
 def metadata_record(searchable):
     try:

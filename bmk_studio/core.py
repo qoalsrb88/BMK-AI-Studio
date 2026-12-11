@@ -14,6 +14,7 @@ import numpy as np
 from PIL import Image, ImageOps, ExifTags
 from .vendor.bmk_prompt_from_image import _read_metadata, extract_prompts, _decode_user_comment
 from .metadata import details
+from .schema import CORE_SCHEMA, DISCOVERY_SCHEMA, ORGANIZE_SCHEMA, SCHEMA_VERSION
 
 EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff', '.exr'}
 
@@ -116,27 +117,12 @@ class Store:
         self.root.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.root / 'library.sqlite3')
         self.db.execute('PRAGMA journal_mode=WAL')
-        from .organize import SCHEMA
-        self.db.executescript(SCHEMA)
-        from .discovery import SCHEMA as discovery_schema
-        self.db.executescript(discovery_schema)
-        self.db.executescript('''
-        CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, updated TEXT);
-        CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, note_id TEXT, body TEXT, updated TEXT);
-        CREATE TABLE IF NOT EXISTS assets(path TEXT PRIMARY KEY, metadata TEXT, draft TEXT, negative TEXT, memo TEXT);
-        CREATE TABLE IF NOT EXISTS tags(cache_key TEXT PRIMARY KEY, scores TEXT);
-        CREATE TABLE IF NOT EXISTS image_index(path TEXT PRIMARY KEY, stamp TEXT, searchable TEXT, thumbnail BLOB);
-        CREATE TABLE IF NOT EXISTS tag_runs(path TEXT, model_signature TEXT, stamp TEXT, cache_key TEXT,
-            PRIMARY KEY(path, model_signature));
-        CREATE TABLE IF NOT EXISTS note_meta(note_id TEXT PRIMARY KEY, category TEXT NOT NULL DEFAULT '', archived INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS history_meta(history_id INTEGER PRIMARY KEY, title TEXT, category TEXT);
-        CREATE TABLE IF NOT EXISTS app_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS library_hidden(path TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS source_identity(path TEXT PRIMARY KEY, hash TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS tag_search(path TEXT PRIMARY KEY, stamp TEXT NOT NULL, text TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS note_sync(note_id TEXT PRIMARY KEY, path TEXT NOT NULL, file_hash TEXT NOT NULL,
-            doc_hash TEXT NOT NULL, title TEXT NOT NULL, category TEXT NOT NULL);
-        ''')
+        self.db.executescript(ORGANIZE_SCHEMA)
+        self.db.executescript(DISCOVERY_SCHEMA)
+        self.db.executescript(CORE_SCHEMA)
+        version = self.db.execute('PRAGMA user_version').fetchone()[0]
+        if version < SCHEMA_VERSION:
+            self.db.execute(f'PRAGMA user_version = {int(SCHEMA_VERSION)}')
 
     def save_asset(self, path, metadata, draft, negative, memo):
         self.db.execute('INSERT OR REPLACE INTO assets VALUES(?,?,?,?,?)', (str(path), json_text(metadata), draft, negative, memo))
