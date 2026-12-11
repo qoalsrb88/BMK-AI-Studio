@@ -51,15 +51,17 @@ def timeline(database,kind,cancelled=lambda:False):
                         if month:counts[month]+=cnt
                         else:missing+=cnt
                 else:
-                    for (mtime_ns,) in db.execute(
-                        'SELECT m.mtime_ns '
+                    for mtime_ns,stamp in db.execute(
+                        'SELECT m.mtime_ns,m.stamp '
                         'FROM image_index i '
                         'JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
                         'WHERE i.path NOT IN (SELECT path FROM library_hidden)'
                     ):
                         if cancelled():break
                         if mtime_ns is None:
-                            missing+=1
+                            value=date_value('',stamp,kind)
+                            if value:counts[value[:7]]+=1
+                            else:missing+=1
                             continue
                         try:counts[datetime.fromtimestamp(mtime_ns/1e9).strftime('%Y-%m')]+=1
                         except (ValueError,TypeError,OverflowError,OSError):missing+=1

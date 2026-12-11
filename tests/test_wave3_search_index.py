@@ -418,6 +418,157 @@ class Wave3SearchIndexTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fts_match_query(['forest'], 'invalid_col')
 
+    def test_same_stamp_insert_or_replace_invalidates_stale_meta(self):
+        """recursive_triggers=OFF에서 같은 stamp로 INSERT OR REPLACE 교체 시 낡은 파생 행이 무효화되는지 검증."""
+        store = Store(self.root)
+        db_path = store.root / 'library.sqlite3'
+        try:
+            p1, st1 = self._index_sample(store, 'same_stamp.png', {'positive': 'forest breeze', 'size': [64, 64]})
+            refs = [(p1, 'same_stamp.png')]
+            self.assertEqual(_run_search(db_path, refs, 'forest', {'scope': 'positive'}), {p1})
+
+            # 구버전 연결 시뮬레이션(recursive_triggers=OFF + 같은 stamp로 raw INSERT OR REPLACE)
+            legacy_conn = sqlite3.connect(db_path)
+            try:
+                legacy_conn.execute('PRAGMA recursive_triggers = OFF')
+                with legacy_conn:
+                    legacy_conn.execute(
+                        'INSERT OR REPLACE INTO image_index VALUES(?,?,?,?)',
+                        (p1, st1, ('same_stamp.png\n' + json.dumps({'positive': 'ocean wave', 'size': [64, 64]})).casefold(), b''),
+                    )
+            finally:
+                legacy_conn.close()
+
+            # AFTER INSERT 트리거가 구 파생 행을 제거했으므로 낡은 forest는 사라지고 새 ocean이 검색됨
+            self.assertIsNone(store.db.execute('SELECT 1 FROM image_index_meta WHERE path=?', (p1,)).fetchone())
+            self.assertTrue(store.needs_image_index_meta_backfill())
+            self.assertEqual(_run_search(db_path, refs, 'forest', {'scope': 'positive'}), set())
+            self.assertEqual(_run_search(db_path, refs, 'ocean', {'scope': 'positive'}), {p1})
+            self.assertNotIn('forest', discovery.completions(db_path, 'for', 'positive'))
+            self.assertIn('ocean', discovery.completions(db_path, 'oce', 'positive'))
+        finally:
+            store.db.close()
+
+    def test_batched_resumable_backfill_and_hidden_exclusion(self):
+        """200건 초과 v1/v3 DB가 기동 블로킹 없이 일부만 동기 백필되고 중단·재개 가능한지, hidden이 제외되는지 검증."""
+        db_path = self.root / 'library.sqlite3'
+        legacy = sqlite3.connect(db_path)
+        legacy.executescript(schema.ORGANIZE_SCHEMA + schema.DISCOVERY_SCHEMA + schema.CORE_SCHEMA)
+        legacy.execute('PRAGMA user_version = 1')
+        now_ns = int(time.time() * 1e9)
+        rows = [
+            (
+                str(self.root / f'img_{i:03d}.png'),
+                f'{now_ns}:100',
+                (f'img_{i:03d}.png\n' + json.dumps({'positive': f'batchtoken_{i:03d} sharedword', 'size': [64, 64], 'raw': {'Creation Time': '2026-06-01'}})).casefold(),
+                b'',
+            )
+            for i in range(260)
+        ]
+        with legacy:
+            legacy.executemany('INSERT INTO image_index VALUES(?,?,?,?)', rows)
+            legacy.execute('INSERT INTO library_hidden VALUES(?)', (rows[0][0],))
+        legacy.close()
+
+        store = Store(self.root)
+        try:
+            self.assertEqual(store.db.execute('PRAGMA user_version').fetchone()[0], 4)
+            # 기동 시 동기 백필은 200건 상한으로 제한되어 나머지 60건이 대기
+            self.assertEqual(store.db.execute('SELECT COUNT(*) FROM image_index_meta').fetchone()[0], 200)
+            self.assertTrue(store.needs_image_index_meta_backfill())
+
+            # 미백필 60건이 남은 상태에서도 검색 정확도 100% 유지
+            refs = [(r[0], Path(r[0]).name) for r in rows]
+            self.assertEqual(_run_search(db_path, refs, 'batchtoken_259', {'scope': 'positive'}), {rows[259][0]})
+
+            # 중단(cancelled) 후 재개: 첫 배치 20건만 처리 후 중단, 이어서 나머지 40건 완료
+            batches = {'calls': 0}
+            def cancel_after_one():
+                batches['calls'] += 1
+                return batches['calls'] > 2
+
+            first_part = store.backfill_image_index_meta(batch_size=20, cancelled=cancel_after_one)
+            self.assertEqual(first_part, 20)
+            self.assertEqual(store.db.execute('SELECT COUNT(*) FROM image_index_meta').fetchone()[0], 220)
+            self.assertTrue(store.needs_image_index_meta_backfill())
+
+            rest = store.backfill_image_index_meta(batch_size=25)
+            self.assertEqual(rest, 40)
+            self.assertEqual(store.db.execute('SELECT COUNT(*) FROM image_index_meta').fetchone()[0], 260)
+            self.assertFalse(store.needs_image_index_meta_backfill())
+
+            # 동기화 완료 상태에서 library_hidden 경로(rows[0])가 timeline/completions에서 제외됨
+            months, missing = discovery.timeline(db_path, 'generated')
+            self.assertEqual((months, missing), ([('2026-06', 259)], 0))
+            self.assertNotIn('batchtoken_000', discovery.completions(db_path, 'batchtoken_000', 'positive'))
+            self.assertIn('batchtoken_001', discovery.completions(db_path, 'batchtoken_001', 'positive'))
+        finally:
+            store.db.close()
+
+    def test_out_of_int64_range_stamp_does_not_crash_migration_or_dates(self):
+        """64비트 정수 범위를 벗어난 NTFS 1601년·2300년 stamp가 마이그레이션·날짜 조회를 깨뜨리지 않는지 검증."""
+        db_path = self.root / 'library.sqlite3'
+        legacy = sqlite3.connect(db_path)
+        legacy.executescript(schema.ORGANIZE_SCHEMA + schema.DISCOVERY_SCHEMA + schema.CORE_SCHEMA + schema.INDEX_SCHEMA)
+        legacy.execute('PRAGMA user_version = 3')
+        p_old = str(self.root / 'ntfs_1601.png')
+        p_future = str(self.root / 'future_2300.png')
+        stamp_1601 = '-11644473600000000000:100'
+        stamp_2300 = '10413792000000000000:100'
+        with legacy:
+            legacy.execute('INSERT INTO image_index VALUES(?,?,?,?)', (p_old, stamp_1601, 'ntfs_1601.png\n{"positive":"old"}', b''))
+            legacy.execute('INSERT INTO image_index VALUES(?,?,?,?)', (p_future, stamp_2300, 'future_2300.png\n{"positive":"future"}', b''))
+        legacy.close()
+
+        store = Store(self.root)
+        try:
+            self.assertEqual(store.db.execute('PRAGMA user_version').fetchone()[0], 4)
+            self.assertEqual(store.db.execute('SELECT COUNT(*) FROM image_index_meta').fetchone()[0], 2)
+            # 둘 다 SQLite int64 범위 밖이므로 mtime_ns=NULL, 원본 stamp 보존
+            self.assertEqual(store.db.execute('SELECT mtime_ns FROM image_index_meta WHERE path=?', (p_old,)).fetchone()[0], None)
+            self.assertEqual(store.db.execute('SELECT mtime_ns FROM image_index_meta WHERE path=?', (p_future,)).fetchone()[0], None)
+
+            refs = [(p_old, 'ntfs_1601.png'), (p_future, 'future_2300.png')]
+            # 1601년(OS date_value='') -> date_unknown, 2300년 -> date_value 폴백 일치
+            expected_future = discovery.date_value('', stamp_2300, 'modified')
+            if expected_future:
+                self.assertEqual(_run_search(db_path, refs, '', {'date_kind': 'modified', 'date_from': expected_future, 'date_to': expected_future}), {p_future})
+                self.assertEqual(_run_search(db_path, refs, '', {'date_kind': 'modified', 'date_unknown': True}), {p_old})
+                months, missing = discovery.timeline(db_path, 'modified')
+                self.assertEqual(missing, 1)
+                self.assertEqual(months, [(expected_future[:7], 1)])
+            self.assertEqual(_run_search(db_path, refs, '', {'days': 7}), {p_future})
+        finally:
+            store.db.close()
+
+    def test_apng_no_decode_without_trailing_and_reads_trailing(self):
+        """후행 메타 없는 APNG는 프레임 디코딩 없이, 후행 tEXt 있는 APNG는 정상 추출되는지 검증."""
+        import struct, zlib
+        apng_path = self.root / 'anim_front.png'
+        meta = PngInfo()
+        meta.add_text('parameters', 'apng_front_prompt\nNegative prompt: none\nSteps: 10, Seed: 1')
+        f1 = Image.new('RGBA', (32, 32), (255, 0, 0, 255))
+        f2 = Image.new('RGBA', (32, 32), (0, 255, 0, 255))
+        f1.save(apng_path, format='PNG', save_all=True, append_images=[f2], duration=100, pnginfo=meta)
+
+        with patch('PIL.Image.open', wraps=Image.open) as open_spy, \
+             patch.object(Image.Image, 'load', side_effect=AssertionError('후행 메타 없는 APNG 프레임 디코딩 금지!')):
+            info = inspect_image(apng_path)
+            self.assertEqual(open_spy.call_count, 1)
+            self.assertEqual(info['positive'], 'apng_front_prompt')
+            self.assertEqual(info['size'], (32, 32))
+
+        # 후행 tEXt가 붙은 APNG
+        raw_apng = self.root / 'anim_bare.png'
+        f1.save(raw_apng, format='PNG', save_all=True, append_images=[f2], duration=100)
+        raw_bytes = raw_apng.read_bytes()
+        chunk_data = b'parameters\x00apng_trailing_prompt\nNegative prompt: none\nSteps: 5, Seed: 2'
+        chunk = struct.pack('>I', len(chunk_data)) + b'tEXt' + chunk_data + struct.pack('>I', zlib.crc32(b'tEXt' + chunk_data) & 0xffffffff)
+        trailing_apng = self.root / 'anim_trailing.png'
+        trailing_apng.write_bytes(raw_bytes[:-12] + chunk + raw_bytes[-12:])
+        t_info = inspect_image(trailing_apng)
+        self.assertEqual(t_info['positive'], 'apng_trailing_prompt')
+
 
 if __name__ == '__main__':
     unittest.main()

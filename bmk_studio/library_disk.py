@@ -5,14 +5,27 @@ from collections import OrderedDict
 from PySide6.QtCore import QThread,Signal
 from .core import connect_db, fts_match_query, has_image_fts, has_image_index_meta
 
-def _mtime_date_from_ns(mtime_ns):
-    if mtime_ns is None:
-        return ''
+def _mtime_date_from_meta(mtime_ns, stamp):
     from datetime import datetime
+    if mtime_ns is not None:
+        try:
+            return datetime.fromtimestamp(mtime_ns / 1e9).strftime('%Y-%m-%d')
+        except (ValueError, TypeError, OverflowError, OSError):
+            return ''
+    if isinstance(stamp, str) and ':' in stamp:
+        try:
+            return datetime.fromtimestamp(int(stamp.split(':', 1)[0]) / 1e9).strftime('%Y-%m-%d')
+        except (ValueError, TypeError, OverflowError, OSError):
+            return ''
+    return ''
+
+def _stamp_ge_ns(stamp, cutoff_ns):
+    if not isinstance(stamp, str) or ':' not in stamp:
+        return 0
     try:
-        return datetime.fromtimestamp(mtime_ns / 1e9).strftime('%Y-%m-%d')
-    except (ValueError, TypeError, OverflowError, OSError):
-        return ''
+        return 1 if int(stamp.split(':', 1)[0]) >= cutoff_ns else 0
+    except ValueError:
+        return 0
 
 class ThumbnailPages:
     def __init__(self,database,page_size=64,max_pages=8):
@@ -61,7 +74,8 @@ class SearchJob(QThread):
             db.create_function('metadata_field',2,field)
             from .discovery import date_value
             db.create_function('image_date',3,date_value)
-            db.create_function('mtime_date',1,_mtime_date_from_ns)
+            db.create_function('mtime_date',2,_mtime_date_from_meta)
+            db.create_function('stamp_ge_ns',2,_stamp_ge_ns)
             db.execute('CREATE TEMP TABLE refs(path TEXT PRIMARY KEY,title TEXT)')
             db.executemany('INSERT OR IGNORE INTO refs VALUES(?,?)',self.references)
 
@@ -150,7 +164,7 @@ class SearchJob(QThread):
                 pix_expr="coalesce(m.pixels,0)"
                 asp_expr="coalesce(m.aspect,'unknown')"
                 gen_expr="coalesce(m.generated_date,'')"
-                mod_date_expr='mtime_date(m.mtime_ns)'
+                mod_date_expr='mtime_date(m.mtime_ns,m.stamp)'
                 mtime_expr='m.mtime_ns'
             elif has_any_meta:
                 pos_expr="CASE WHEN m.path IS NOT NULL THEN m.positive ELSE metadata_field(i.searchable,'positive') END"
@@ -160,7 +174,7 @@ class SearchJob(QThread):
                 pix_expr="CASE WHEN m.path IS NOT NULL THEN m.pixels ELSE metadata_field(i.searchable,'pixels') END"
                 asp_expr="CASE WHEN m.path IS NOT NULL THEN m.aspect ELSE metadata_field(i.searchable,'aspect') END"
                 gen_expr="CASE WHEN m.path IS NOT NULL THEN m.generated_date ELSE image_date(i.searchable,i.stamp,'generated') END"
-                mod_date_expr="CASE WHEN m.path IS NOT NULL THEN mtime_date(m.mtime_ns) ELSE image_date(i.searchable,i.stamp,'modified') END"
+                mod_date_expr="CASE WHEN m.path IS NOT NULL THEN mtime_date(m.mtime_ns,m.stamp) ELSE image_date(i.searchable,i.stamp,'modified') END"
                 mtime_expr=None
             else:
                 pos_expr="metadata_field(i.searchable,'positive')"
@@ -193,10 +207,10 @@ class SearchJob(QThread):
                 import time
                 cutoff_ns=int((time.time()-int(self.filters['days'])*86400)*1e9)
                 if mtime_expr is not None:
-                    clauses.append(f'{mtime_expr} IS NOT NULL AND {mtime_expr}>=?');params.append(cutoff_ns)
+                    clauses.append(f'({mtime_expr}>=? OR ({mtime_expr} IS NULL AND stamp_ge_ns(m.stamp,?)=1))');params.extend([cutoff_ns,cutoff_ns])
                 elif has_any_meta:
-                    clauses.append("(CASE WHEN m.path IS NOT NULL THEN coalesce(m.mtime_ns,-1) ELSE CAST(substr(i.stamp,1,instr(i.stamp,':')-1) AS INTEGER) END)>=?")
-                    params.append(cutoff_ns)
+                    clauses.append("(CASE WHEN m.path IS NOT NULL THEN (CASE WHEN m.mtime_ns IS NOT NULL THEN m.mtime_ns>=? ELSE stamp_ge_ns(m.stamp,?)=1 END) ELSE CAST(substr(i.stamp,1,instr(i.stamp,':')-1) AS INTEGER)>=? END)")
+                    params.extend([cutoff_ns,cutoff_ns,cutoff_ns])
                 else:
                     clauses.append("CAST(substr(i.stamp,1,instr(i.stamp,':')-1) AS INTEGER)>=?");params.append(cutoff_ns)
             if self.filters.get('aspect'):

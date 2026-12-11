@@ -667,11 +667,9 @@ _PNG_META_CHUNKS = frozenset((b"tEXt", b"zTXt", b"iTXt", b"eXIf"))
 
 
 def _png_has_trailing_metadata(img: "Image.Image") -> bool:
-    """PNG 첫 IDAT 이후에 텍스트/EXIF 메타데이터 청크가 존재하는지 픽셀 디코딩 없이 검사한다."""
+    """PNG/APNG 첫 IDAT 이후에 텍스트/EXIF 메타데이터 청크가 존재하는지 픽셀 디코딩 없이 검사한다."""
     if getattr(img, "format", None) != "PNG":
         return False
-    if getattr(img, "is_animated", False):
-        return True
     fp = getattr(img, "fp", None)
     if fp is None:
         return True
@@ -692,7 +690,7 @@ def _png_has_trailing_metadata(img: "Image.Image") -> bool:
             ctype = header[4:8]
             if ctype == b"IEND":
                 return False
-            if ctype == b"IDAT":
+            if ctype in (b"IDAT", b"fdAT"):
                 seen_idat = True
             elif seen_idat and ctype in _PNG_META_CHUNKS:
                 return True
@@ -713,6 +711,8 @@ def _get_exif_no_decode(img: "Image.Image", *, png_trailing: Optional[bool] = No
             png_trailing = _png_has_trailing_metadata(img)
         if not png_trailing:
             return Image.Image.getexif(img)
+        # APNG에서 getexif()가 load()를 먼저 호출하면 frame 0에서 _text가 빈 dict로 고정되므로 text를 먼저 읽는다.
+        _ = getattr(img, "text", None)
     return img.getexif()
 
 

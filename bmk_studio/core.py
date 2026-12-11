@@ -10,7 +10,7 @@ import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
-from .schema import ALL_SCHEMA, SCHEMA_VERSION
+from .schema import ALL_SCHEMA, FTS_SCHEMA, SCHEMA_VERSION
 
 EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff', '.exr'}
 
@@ -146,9 +146,14 @@ class Store:
         self.root.mkdir(parents=True, exist_ok=True)
         self.db = connect_db(self.root / 'library.sqlite3', wal=True)
         self.db.executescript(ALL_SCHEMA)
+        try:
+            self.db.executescript(FTS_SCHEMA)
+        except sqlite3.OperationalError:
+            pass
         version = self.db.execute('PRAGMA user_version').fetchone()[0]
         if version < SCHEMA_VERSION:
-            self.backfill_image_index_meta()
+            # 소규모 DB는 기동 시 즉시 완료하고, 대규모 DB는 창 표시를 막지 않도록 백그라운드에서 이어서 백필합니다.
+            self.backfill_image_index_meta(batch_size=200, max_rows=200)
             self.db.execute(f'PRAGMA user_version = {int(SCHEMA_VERSION)}')
         self._note_search_cache = {}
 
@@ -412,37 +417,79 @@ class Store:
             self.db.execute('INSERT OR REPLACE INTO image_index VALUES(?,?,?,?)', (str(path), stamp, searchable, thumbnail))
             sync_image_index_meta(self.db, path, stamp, searchable)
 
-    def backfill_image_index_meta(self):
-        """기존 image_index 행의 파생 검색 컬럼(image_index_meta)과 FTS5(image_fts)를 백필·정합화합니다."""
+    def needs_image_index_meta_backfill(self):
+        """파생 검색 컬럼·FTS5 백필 또는 정합화가 필요한 행이 있는지 커버링 인덱스로 빠르게 확인합니다."""
         if not has_image_index_meta(self.db):
-            return 0
-        rows = self.db.execute(
-            'SELECT i.path, i.stamp, i.searchable '
-            'FROM image_index i '
+            return False
+        if self.db.execute(
+            'SELECT 1 FROM image_index i '
             'LEFT JOIN image_index_meta m ON m.path = i.path AND m.stamp IS i.stamp '
-            'WHERE m.path IS NULL OR m.fts_dirty <> 0'
-        ).fetchall()
-        has_orphans = self.db.execute(
+            'WHERE m.path IS NULL LIMIT 1'
+        ).fetchone() is not None:
+            return True
+        if self.db.execute(
+            'SELECT 1 FROM image_index_meta WHERE fts_dirty <> 0 LIMIT 1'
+        ).fetchone() is not None:
+            return True
+        return self.db.execute(
             'SELECT 1 FROM image_index_meta WHERE path NOT IN (SELECT path FROM image_index) LIMIT 1'
         ).fetchone() is not None
-        if not rows and not has_orphans:
+
+    def backfill_image_index_meta(self, *, batch_size=256, max_rows=None, cancelled=None):
+        """기존 image_index 행을 rowid 배치 단위로 스트리밍 백필·정합화합니다(중단·재개 가능)."""
+        if not has_image_index_meta(self.db):
             return 0
-        assets_map = {}
-        tags_map = {}
-        if rows:
-            for p, draft, neg, memo in self.db.execute('SELECT path, draft, negative, memo FROM assets'):
-                assets_map[p] = '\n'.join(v or '' for v in (draft, neg, memo)).casefold()
-            for p, st, txt in self.db.execute('SELECT path, stamp, text FROM tag_search'):
-                tags_map[p] = (st, (txt or '').casefold())
-        with self.db:
-            if has_orphans:
+        batch_size = max(1, int(batch_size))
+        if cancelled and cancelled():
+            return 0
+        if self.db.execute(
+            'SELECT 1 FROM image_index_meta WHERE path NOT IN (SELECT path FROM image_index) LIMIT 1'
+        ).fetchone() is not None:
+            with self.db:
                 self.db.execute('DELETE FROM image_index_meta WHERE path NOT IN (SELECT path FROM image_index)')
-            for p, stamp, searchable in rows:
-                work = assets_map.get(p, '')
-                t_entry = tags_map.get(p)
-                tags = t_entry[1] if (t_entry is not None and t_entry[0] == stamp) else ''
-                sync_image_index_meta(self.db, p, stamp, searchable, work=work, tags=tags)
-        return len(rows)
+        processed = 0
+        last_rowid = 0
+        while True:
+            if cancelled and cancelled():
+                break
+            limit = batch_size if max_rows is None else min(batch_size, max_rows - processed)
+            if limit <= 0:
+                break
+            rows = self.db.execute(
+                'SELECT i.rowid, i.path, i.stamp, i.searchable '
+                'FROM image_index i '
+                'LEFT JOIN image_index_meta m ON m.path = i.path AND m.stamp IS i.stamp '
+                'WHERE i.rowid > ? AND (m.path IS NULL OR m.fts_dirty <> 0) '
+                'ORDER BY i.rowid LIMIT ?',
+                (last_rowid, limit),
+            ).fetchall()
+            if not rows:
+                break
+            last_rowid = rows[-1][0]
+            paths = [r[1] for r in rows]
+            placeholders = ','.join('?' for _ in paths)
+            assets_map = {}
+            for p, draft, neg, memo in self.db.execute(
+                f'SELECT path, draft, negative, memo FROM assets WHERE path IN ({placeholders})',
+                paths,
+            ):
+                assets_map[p] = '\n'.join(v or '' for v in (draft, neg, memo)).casefold()
+            tags_map = {}
+            for p, st, txt in self.db.execute(
+                f'SELECT path, stamp, text FROM tag_search WHERE path IN ({placeholders})',
+                paths,
+            ):
+                tags_map[p] = (st, (txt or '').casefold())
+            with self.db:
+                for _rowid, p, stamp, searchable in rows:
+                    work = assets_map.get(p, '')
+                    t_entry = tags_map.get(p)
+                    tags = t_entry[1] if (t_entry is not None and t_entry[0] == stamp) else ''
+                    sync_image_index_meta(self.db, p, stamp, searchable, work=work, tags=tags)
+            processed += len(rows)
+            if len(rows) < limit:
+                break
+        return processed
 
     def indexed_images(self):
         return self.db.execute('SELECT path,stamp,searchable,thumbnail FROM image_index WHERE path NOT IN (SELECT path FROM library_hidden) ORDER BY rowid DESC').fetchall()
@@ -497,16 +544,21 @@ def file_stamp(path):
 
 FTS_MAX_EXTRA_CHARS = 16384
 _FTS_COLUMNS = frozenset({'filename', 'positive', 'negative', 'source', 'models', 'work', 'tags', 'extra'})
+_SQLITE_INT64_MIN = -(1 << 63)
+_SQLITE_INT64_MAX = (1 << 63) - 1
 
 
 def parse_stamp_mtime_ns(stamp):
-    """stamp 문자열('mtime_ns:size')에서 mtime_ns 정수를 추출하고, 파싱 불가 시 None을 반환합니다."""
+    """stamp 문자열('mtime_ns:size')에서 SQLite 64비트 정수 범위의 mtime_ns를 추출하고, 불가 시 None을 반환합니다."""
     if not isinstance(stamp, str) or ':' not in stamp:
         return None
     try:
-        return int(stamp.split(':', 1)[0])
+        value = int(stamp.split(':', 1)[0])
     except ValueError:
         return None
+    if not (_SQLITE_INT64_MIN <= value <= _SQLITE_INT64_MAX):
+        return None
+    return value
 
 
 def has_image_index_meta(db):

@@ -69,17 +69,6 @@ CREATE INDEX IF NOT EXISTS idx_image_index_meta_aspect ON image_index_meta(aspec
 CREATE INDEX IF NOT EXISTS idx_image_index_meta_mtime ON image_index_meta(mtime_ns);
 CREATE INDEX IF NOT EXISTS idx_image_index_meta_dirty ON image_index_meta(fts_dirty) WHERE fts_dirty <> 0;
 CREATE INDEX IF NOT EXISTS idx_image_index_meta_partial ON image_index_meta(has_full_fts) WHERE has_full_fts = 0;
-CREATE VIRTUAL TABLE IF NOT EXISTS image_fts USING fts5(
-    filename,
-    positive,
-    negative,
-    source,
-    models,
-    work,
-    tags,
-    extra,
-    tokenize='trigram case_sensitive 1'
-);
 CREATE TRIGGER IF NOT EXISTS trg_assets_ai AFTER INSERT ON assets BEGIN
     UPDATE image_index_meta SET fts_dirty = 1 WHERE path = NEW.path;
 END;
@@ -98,12 +87,29 @@ END;
 CREATE TRIGGER IF NOT EXISTS trg_tag_search_ad AFTER DELETE ON tag_search BEGIN
     UPDATE image_index_meta SET fts_dirty = 1 WHERE path = OLD.path;
 END;
+CREATE TRIGGER IF NOT EXISTS trg_image_index_ai AFTER INSERT ON image_index BEGIN
+    DELETE FROM image_index_meta WHERE path = NEW.path;
+END;
 CREATE TRIGGER IF NOT EXISTS trg_image_index_au AFTER UPDATE OF stamp, searchable ON image_index BEGIN
     DELETE FROM image_index_meta WHERE path = OLD.path;
 END;
 CREATE TRIGGER IF NOT EXISTS trg_image_index_ad AFTER DELETE ON image_index BEGIN
     DELETE FROM image_index_meta WHERE path = OLD.path;
 END;
+'''
+
+FTS_SCHEMA = '''
+CREATE VIRTUAL TABLE IF NOT EXISTS image_fts USING fts5(
+    filename,
+    positive,
+    negative,
+    source,
+    models,
+    work,
+    tags,
+    extra,
+    tokenize='trigram case_sensitive 1'
+);
 CREATE TRIGGER IF NOT EXISTS trg_image_index_meta_ad AFTER DELETE ON image_index_meta BEGIN
     DELETE FROM image_fts WHERE rowid = OLD.id;
 END;
