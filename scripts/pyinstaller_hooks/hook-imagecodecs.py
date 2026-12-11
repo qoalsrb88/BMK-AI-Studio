@@ -25,5 +25,6 @@ TIFF_IMAGECODECS_MODULES = frozenset({
 
 datas, binaries, hiddenimports = collect_all(
     "imagecodecs",
+    include_py_files=False,
     filter_submodules=lambda name: name in TIFF_IMAGECODECS_MODULES,
 )

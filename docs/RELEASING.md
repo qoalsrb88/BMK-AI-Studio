@@ -9,16 +9,15 @@
 3. CPU 환경과 NVIDIA 환경에서 각각 새 출력 폴더로 빌드합니다. 기존 패키지를 덮어쓰지 않습니다.
 
 ```powershell
-$env:BMK_BUILD_FOLDER='package-0.9.18-cpu'
+$env:BMK_BUILD_FOLDER='package-0.9.19-cpu'
 $env:BMK_RELEASE_BUILD='1'
 # CPU torch를 설치한 독립 환경의 Python을 사용합니다.
 python build_windows.py
-python scripts/package_release.py package-0.9.18-cpu/BMK-AI-Studio release-0.9.18/BMK-AI-Studio-0.9.18-Windows-x64-CPU.zip
 ```
 
-NVIDIA판은 CUDA torch 환경에서 별도 BMK_BUILD_FOLDER를 지정하고 파일명 끝을 NVIDIA.zip으로 합니다. ZIP에는 EXE와 _internal 전체, 라이선스·사용 안내를 포함합니다. 모델은 포함하지 않습니다.
+NVIDIA판은 CUDA torch 환경에서 별도 `BMK_BUILD_FOLDER='package-0.9.19-nvidia'`를 지정해 빌드합니다. ZIP에는 EXE와 `_internal` 전체, 라이선스·사용 안내를 포함하며 모델은 포함하지 않습니다.
 
-4. `scripts/release/`의 통합 릴리스 스크립트로 ZIP 패키징·압축 해제 SHA256 대조(`package_verify.py`), 격리·네이티브·실제 모델 진단(`probe_release.py`, `--model` 또는 `BMK_TAGGER_MODEL` 지정), 컴파일된 `PYZ.pyz` 개인정보/레거시 검사(`scan_compiled.py`)를 수행합니다.
+4. `scripts/release/`의 통합 릴리스 스크립트로 ZIP 패키징·새 포터블 폴더 압축 해제·전수 SHA256 대조(`package_verify.py`), 격리·네이티브·실제 모델 진단(`probe_release.py`, `--model` 또는 `BMK_TAGGER_MODEL` 지정), 컴파일된 `PYZ.pyz` 개인정보/레거시 검사(`scan_compiled.py`)를 수행합니다(단독 ZIP 생성만 필요할 때는 `scripts/package_release.py` 또는 `package_verify.py --package-only` 사용).
 5. 런타임과 맞는 라이선스 고지 및 Qt/PySide 소스 아카이브를 준비하고, `snapshot_and_ci.py` → `finalize.py`로 `RELEASE_VALIDATION.json`, `SHA256SUMS.txt`, `asset-index.json`, `release-notes.md`를 생성합니다. 공개용 검증 요약에서 개인 경로·로그를 제외합니다.
 6. GitHub 소스와 검증된 태그를 반영한 뒤 `github_release.py`로 draft prerelease 생성(`create`), 자산 업로드·SHA256 검증(`upload`, `verify`), 게시(`publish`)를 순차 진행합니다.
 7. 사용자 합의에 따라 게시한 뒤 `verify_public.py`와 `probe_public_updates.py`로 비로그인 상태의 소스·Release 접근, 자산 SHA256, 이전 릴리스 불변성 및 앱의 공개 업데이트 조회(Schannel TLS)를 확인합니다. 새 릴리스에서 실제 확인한 범위와 남은 실기기 검증을 명시합니다.

@@ -24,7 +24,8 @@ ALLOWED_RUNTIME_PREFIXES=(
 )
 PRIVATE_NAMES={'local-settings.json','data-location.json','.env','.bmk_meta.json','.bmk_param_presets.json'}
 PRIVATE_SUFFIXES={'.db','.onnx','.safetensors','.pt','.pth','.ckpt','.lnk','.log'}
-EXCLUDED_RUNTIME_FILES={'qpdf.dll','opengl32sw.dll','protoc.exe','_avif.pyd','_brunsli.pyd'}
+EXCLUDED_RUNTIME_FILES={'qpdf.dll','opengl32sw.dll','protoc.exe'}
+EXCLUDED_IMAGECODECS_MODULES={'_avif','_brunsli'}
 
 def _is_private_path(rel):
     parts=[part.lower() for part in rel.parts]
@@ -57,6 +58,8 @@ def inspect_bundle(folder):
         if _is_private_path(rel):
             raise ValueError('Private data, weights or logs in release: '+str(rel))
         if 'virtualkeyboard' in name or name in EXCLUDED_RUNTIME_FILES:raise ValueError('Excluded runtime binary in release: '+str(rel))
+        if rel.suffix.lower()=='.pyd' and len(rel.parts)>=3 and rel.parts[0].lower()=='_internal' and rel.parts[1].lower()=='imagecodecs' and name.split('.')[0] in EXCLUDED_IMAGECODECS_MODULES:
+            raise ValueError('Excluded imagecodecs binary in release: '+str(rel))
         files.append({'path':rel.as_posix(),'bytes':path.stat().st_size,'sha256':digest(path)})
     return {'build':info,'files':files,'file_count':len(files),'total_bytes':sum(item['bytes'] for item in files)}
 

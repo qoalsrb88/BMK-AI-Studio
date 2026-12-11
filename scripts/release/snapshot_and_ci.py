@@ -33,16 +33,19 @@ def snapshot_previous_releases(version: str, repo: str = DEFAULT_REPO, root: Pat
     info = release_paths(version, root)
     info['evidence_dir'].mkdir(parents=True, exist_ok=True)
     req_headers = headers or github_headers(repo=repo, prefer_gh=True, root=root)
+    all_releases = api_get(repo, '/releases?per_page=100', req_headers)
+    if any(r['tag_name'] == info['tag'] for r in all_releases):
+        raise RuntimeError(f'{info["tag"]} 릴리스가 이미 존재합니다.')
+    # 비로그인 verify_public은 공개된 릴리스만 조회할 수 있으므로 draft 릴리스는 스냅샷에서 제외합니다.
     releases = [
         {
             'id': r['id'],
             'tag_name': r['tag_name'],
             'assets': [{key: a.get(key) for key in ('id', 'name', 'size', 'digest')} for a in r['assets']],
         }
-        for r in api_get(repo, '/releases?per_page=100', req_headers)
+        for r in all_releases
+        if not r.get('draft')
     ]
-    if any(r['tag_name'] == info['tag'] for r in releases):
-        raise RuntimeError(f'{info["tag"]} 릴리스가 이미 존재합니다.')
     target = info['evidence_dir'] / 'previous-releases.json'
     with target.open('x', encoding='utf-8') as stream:
         json.dump(releases, stream, indent=2)

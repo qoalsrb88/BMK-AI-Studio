@@ -21,13 +21,21 @@ FORBIDDEN_LEGACY_MODULES = frozenset({
 
 
 def iter_code_strings(code: types.CodeType):
-    """코드 객체와 중첩 코드 상수에서 파일명·문자열 리터럴을 재귀적으로 추출합니다."""
-    yield code.co_filename
-    for value in code.co_consts:
+    """코드 객체와 중첩 상수(tuple·frozenset·bytes 포함)에서 문자열을 재귀적으로 추출합니다."""
+    def _walk(value):
         if isinstance(value, types.CodeType):
-            yield from iter_code_strings(value)
+            yield value.co_filename
+            for item in value.co_consts:
+                yield from _walk(item)
         elif isinstance(value, str):
             yield value
+        elif isinstance(value, (bytes, bytearray)):
+            yield value.decode('latin-1')
+        elif isinstance(value, (tuple, frozenset)):
+            for item in value:
+                yield from _walk(item)
+
+    yield from _walk(code)
 
 
 def scan_executable(exe_path: Path) -> dict:
@@ -66,19 +74,20 @@ def scan_executable(exe_path: Path) -> dict:
 
 
 def scan_compiled(version: str, flavors: tuple[str, ...] = ('CPU', 'NVIDIA'), root: Path = REPO_ROOT) -> dict:
-    """지정 배포 구성들의 빌드 EXE를 검사하고 compiled-scan.json을 기록합니다."""
+    """지정 배포 구성들의 빌드 EXE를 검사하고 compiled-scan.json에 병합 기록합니다."""
     info = release_paths(version, root)
     info['evidence_dir'].mkdir(parents=True, exist_ok=True)
-    result = {}
+    output = info['evidence_dir'] / 'compiled-scan.json'
+    result = json.loads(output.read_text(encoding='utf-8')) if output.is_file() else {}
     for flavor in flavors:
         fp = flavor_paths(version, flavor, root)
         exe = fp['bundle_dir'] / 'BMK-AI-Studio.exe'
         result[fp['flavor'].lower()] = scan_executable(exe)
 
-    output = info['evidence_dir'] / 'compiled-scan.json'
-    output.write_text(json.dumps(result, indent=2), encoding='utf-8')
-    print(json.dumps(result, indent=2))
-    return result
+    ordered = {k: result[k] for k in sorted(result)}
+    output.write_text(json.dumps(ordered, indent=2), encoding='utf-8')
+    print(json.dumps(ordered, indent=2))
+    return ordered
 
 
 def build_parser() -> argparse.ArgumentParser:

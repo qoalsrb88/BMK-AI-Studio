@@ -30,7 +30,9 @@ class ReleasePackageTests(unittest.TestCase):
     def test_rejects_excluded_runtime_binaries(self):
         for rel in ('_internal/PySide6/opengl32sw.dll','_internal/PySide6/plugins/imageformats/qpdf.dll',
                     '_internal/PySide6/plugins/platforminputcontexts/qtvirtualkeyboardplugin.dll',
-                    '_internal/torch/bin/protoc.exe','_internal/imagecodecs/_avif.pyd','_internal/imagecodecs/_brunsli.pyd'):
+                    '_internal/torch/bin/protoc.exe',
+                    '_internal/imagecodecs/_avif.pyd','_internal/imagecodecs/_avif.cp312-win_amd64.pyd',
+                    '_internal/imagecodecs/_brunsli.pyd','_internal/imagecodecs/_brunsli.cp312-win_amd64.pyd'):
             path=self.bundle/rel;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(b'stub')
             with self.assertRaises(ValueError,msg=rel):release.inspect_bundle(self.bundle)
             path.unlink()

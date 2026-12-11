@@ -51,10 +51,10 @@ def finalize_release(
     dpi_checked: bool = True,
     qt_version: str | None = None,
     pyside_version: str | None = None,
-    expected_assets: int = 8,
+    extra_assets: tuple[str, ...] = (),
     root: Path = REPO_ROOT,
 ) -> dict:
-    """모든 로컬·CI 검증 증거를 대조하고 릴리스 최종 매니페스트·해시·노트를 생성합니다."""
+    """모든 로컬·CI 검증 증거와 릴리스 폴더 자산 집합을 선행 검증한 뒤 최종 매니페스트·해시·노트를 생성합니다."""
     info = release_paths(version, root)
     ver = info['version']
     tag = info['tag']
@@ -66,6 +66,8 @@ def finalize_release(
         raise ValueError('unit_tests와 qt_suites는 1 이상이어야 합니다.')
     if not review.strip() or not review_ko.strip():
         raise ValueError('review와 review_ko 요약이 모두 필요합니다.')
+    if not folder.is_dir():
+        raise FileNotFoundError(f'릴리스 폴더가 없습니다: {folder}')
 
     expected_commit = read_commit(evidence, commit)
     revision = git_head(info['root'])
@@ -78,23 +80,85 @@ def finalize_release(
     if ci.get('head_sha') != revision or ci.get('conclusion') != 'success':
         raise RuntimeError(f'CI 검증 결과가 일치하지 않습니다: {ci}')
 
-    candidates = {
-        flavor: json.loads((evidence / flavor / 'result.json').read_text(encoding='utf-8'))
-        for flavor in FLAVORS
+    qt_ver, pyside_ver = _detect_qt_versions(qt_version, pyside_version)
+
+    # 파일 쓰기 전에 릴리스 폴더의 정확한 공개 자산 집합(불명 파일·로그 혼입 차단, 필수 소스 누락 차단)을 검증합니다.
+    validation_file = folder / 'RELEASE_VALIDATION.json'
+    sums_file = folder / 'SHA256SUMS.txt'
+    if validation_file.exists() or sums_file.exists():
+        raise FileExistsError('기존 RELEASE_VALIDATION.json 또는 SHA256SUMS.txt를 보존합니다.')
+
+    expected_core = set()
+    for flavor in FLAVORS:
+        expected_core.add(f'BMK-AI-Studio-{ver}-Windows-x64-{flavor}.zip')
+        expected_core.add(f'BMK-AI-Studio-{ver}-Windows-x64-{flavor}.manifest.json')
+    expected_sources = {
+        f'qt-everywhere-src-{qt_ver}.tar.xz',
+        f'pyside-setup-everywhere-src-{pyside_ver}.tar.xz',
     }
-    if not all(item.get('passed') and item.get('source_commit') == revision for item in candidates.values()):
-        raise RuntimeError('CPU/NVIDIA 후보 검증 결과 또는 커밋이 일치하지 않습니다.')
+    clean_extras = set()
+    for name in extra_assets:
+        if not name or Path(name).name != name or name in ('RELEASE_VALIDATION.json', 'SHA256SUMS.txt'):
+            raise ValueError(f'유효하지 않은 추가 자산 파일명입니다: {name!r}')
+        clean_extras.add(name)
+    expected_before_write = expected_core | expected_sources | clean_extras
+
+    existing_files = {p.name for p in folder.iterdir() if p.is_file()}
+    missing = sorted(expected_before_write - existing_files)
+    if missing:
+        raise RuntimeError(f'필수 릴리스 자산이 누락되었습니다: {missing}')
+    unexpected = sorted(existing_files - expected_before_write)
+    if unexpected:
+        raise RuntimeError(f'허용되지 않은 파일이 릴리스 폴더에 있습니다: {unexpected}')
+
+    # 후보 result.json, manifest.json, 실제 디스크 ZIP의 커밋·크기·SHA256·CUDA 구성을 3자 대조합니다.
+    candidates = {}
+    for flavor in FLAVORS:
+        item = json.loads((evidence / flavor / 'result.json').read_text(encoding='utf-8'))
+        expected_archive = f'BMK-AI-Studio-{ver}-Windows-x64-{flavor}.zip'
+        archive_path = folder / expected_archive
+        manifest_path = folder / f'BMK-AI-Studio-{ver}-Windows-x64-{flavor}.manifest.json'
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        build = manifest.get('build', {})
+        if (
+            not item.get('passed')
+            or item.get('source_commit') != revision
+            or item.get('archive') != expected_archive
+            or build.get('version') != ver
+            or build.get('source_commit') != revision
+            or build.get('source_dirty') is not False
+        ):
+            raise RuntimeError(f'{flavor} 후보 검증 결과 또는 manifest 빌드 출처가 일치하지 않습니다.')
+        if flavor == 'CPU' and build.get('cuda') is not None:
+            raise RuntimeError(f'CPU 배포 manifest에 CUDA 빌드가 기록되어 있습니다: {build.get("cuda")!r}')
+        if flavor == 'NVIDIA' and not build.get('cuda'):
+            raise RuntimeError(f'NVIDIA 배포 manifest에 CUDA 정보가 없습니다: {build!r}')
+        actual_size = archive_path.stat().st_size
+        actual_sha = sha256_file(archive_path)
+        if (
+            actual_size != item.get('archive_bytes')
+            or actual_size != manifest.get('archive_bytes')
+            or actual_sha != item.get('archive_sha256')
+            or actual_sha != manifest.get('archive_sha256')
+        ):
+            raise RuntimeError(f'{flavor} ZIP 파일이 검증 시점의 크기/SHA256과 일치하지 않습니다: {expected_archive}')
+        candidates[flavor] = item
 
     scan = json.loads((evidence / 'compiled-scan.json').read_text(encoding='utf-8'))
+    expected_scan_keys = {flavor.lower() for flavor in FLAVORS}
+    if set(scan) != expected_scan_keys:
+        raise RuntimeError(f'compiled-scan.json에 모든 배포 구성({sorted(expected_scan_keys)})이 필요합니다: 실제 {sorted(scan)}')
     if not all(
-        item.get('private_marker_findings') == 0
-        and not item.get('legacy_ui_bundled')
-        and not item.get('installer_worker_bundled')
+        isinstance(item, dict)
+        and isinstance(item.get('app_modules_scanned'), int)
+        and item['app_modules_scanned'] > 0
+        and item.get('private_marker_findings') == 0
+        and item.get('legacy_ui_bundled') is False
+        and item.get('installer_worker_bundled') is False
         for item in scan.values()
     ):
-        raise RuntimeError(f'컴파일된 EXE 검사에서 위반이 발견되었습니다: {scan}')
+        raise RuntimeError(f'컴파일된 EXE 검사에서 위반 또는 미검사 항목이 발견되었습니다: {scan}')
 
-    qt_ver, pyside_ver = _detect_qt_versions(qt_version, pyside_version)
     report = {
         'version': ver,
         'source_commit': revision,
@@ -116,23 +180,18 @@ def finalize_release(
         'pyside_version': pyside_ver,
     }
 
-    with (folder / 'RELEASE_VALIDATION.json').open('x', encoding='utf-8') as stream:
+    with validation_file.open('x', encoding='utf-8') as stream:
         json.dump(report, stream, indent=2)
 
-    files = sorted(p for p in folder.iterdir() if p.is_file())
-    if expected_assets > 0 and len(files) != expected_assets - 1:
-        raise RuntimeError(f'SHA256SUMS 생성 전 릴리스 파일 수 불일치: 기대 {expected_assets - 1}, 실제 {len(files)}')
+    verified_names_for_sums = sorted(expected_before_write | {'RELEASE_VALIDATION.json'})
+    with sums_file.open('x', encoding='utf-8') as stream:
+        stream.write(''.join(f'{sha256_file(folder / name)}  {name}\n' for name in verified_names_for_sums))
 
-    with (folder / 'SHA256SUMS.txt').open('x', encoding='utf-8') as stream:
-        stream.write(''.join(f'{sha256_file(p)}  {p.name}\n' for p in files))
-
+    final_names = sorted(expected_before_write | {'RELEASE_VALIDATION.json', 'SHA256SUMS.txt'})
     assets = [
-        {'name': p.name, 'size': p.stat().st_size, 'sha256': sha256_file(p)}
-        for p in sorted(folder.iterdir())
-        if p.is_file()
+        {'name': name, 'size': (folder / name).stat().st_size, 'sha256': sha256_file(folder / name)}
+        for name in final_names
     ]
-    if expected_assets > 0 and len(assets) != expected_assets:
-        raise RuntimeError(f'최종 자산 수 불일치: 기대 {expected_assets}, 실제 {len(assets)}')
     (evidence / 'asset-index.json').write_text(json.dumps(assets, indent=2), encoding='utf-8')
 
     rows = '\n'.join(
@@ -207,7 +266,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--no-dpi-check', action='store_true', help='125%%/150%% 배율 미검증 표시')
     parser.add_argument('--qt-version', help='Qt 버전 문자열 (생략 시 현재 환경 자동 조회)')
     parser.add_argument('--pyside-version', help='PySide6 버전 문자열 (생략 시 현재 환경 자동 조회)')
-    parser.add_argument('--expected-assets', type=int, default=8, help='SHA256SUMS 포함 최종 자산 수 (0이면 개수 검사 생략)')
+    parser.add_argument('--extra-asset', action='append', default=[], help='표준 6종 외 명시적으로 허용할 추가 공개 자산 파일명(반복 지정 가능)')
     parser.add_argument('--repo', default=DEFAULT_REPO, help='GitHub 저장소 (owner/name)')
     parser.add_argument('--commit', help='대상 40자 커밋 SHA (생략 시 validation-<버전>/commit.txt)')
     parser.add_argument('--root', type=Path, default=REPO_ROOT, help='저장소 루트 경로')
@@ -231,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
         dpi_checked=not args.no_dpi_check,
         qt_version=args.qt_version,
         pyside_version=args.pyside_version,
-        expected_assets=args.expected_assets,
+        extra_assets=tuple(args.extra_asset),
         root=args.root,
     )
     return 0

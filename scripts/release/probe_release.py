@@ -32,6 +32,13 @@ def probe_release(
     if not extraction.get('passed'):
         raise RuntimeError('ZIP 압축 해제 해시 검증이 먼저 통과해야 합니다.')
 
+    build = report.get('build', {})
+    build_cuda = build.get('cuda')
+    if paths['flavor'] == 'CPU' and build_cuda is not None:
+        raise RuntimeError(f'CPU 배포 후보에 CUDA 빌드가 혼입되었습니다: cuda={build_cuda!r}')
+    if paths['flavor'] == 'NVIDIA' and not build_cuda:
+        raise RuntimeError(f'NVIDIA 배포 후보에 CUDA 버전 정보가 없습니다: build={build!r}')
+
     raw_model = str(model_dir).strip() if model_dir is not None else os.environ.get('BMK_TAGGER_MODEL', '').strip()
     if not raw_model:
         raise ValueError('WD v3 모델 폴더를 --model 인자 또는 BMK_TAGGER_MODEL 환경변수로 지정하세요.')

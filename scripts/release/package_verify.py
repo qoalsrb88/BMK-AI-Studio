@@ -16,6 +16,15 @@ from package_release import digest, package  # noqa: E402
 from release.common import REPO_ROOT, flavor_paths, read_commit  # noqa: E402
 
 
+def _validate_build_info(build: dict, expected_version: str, expected_commit: str) -> None:
+    if (
+        build.get('version') != expected_version
+        or build.get('source_commit') != expected_commit
+        or build.get('source_dirty') is not False
+    ):
+        raise ValueError(f'빌드 출처 정보가 일치하지 않습니다: {build}')
+
+
 def verify_package(
     version: str,
     flavor: str,
@@ -29,14 +38,21 @@ def verify_package(
     evidence = paths['flavor_evidence']
     evidence.mkdir(parents=True, exist_ok=True)
 
-    report = package(paths['bundle_dir'], paths['archive_path'])
-    build = report['build']
-    if (
-        build.get('version') != paths['version']
-        or build.get('source_commit') != expected_commit
-        or build.get('source_dirty') is not False
-    ):
-        raise ValueError(f'빌드 출처 정보가 일치하지 않습니다: {build}')
+    archive_path = paths['archive_path']
+    manifest_path = archive_path.with_suffix('.manifest.json')
+    if not package_only and archive_path.is_file() and manifest_path.is_file():
+        # --package-only 이후 압축 해제 검증만 이어서 재실행할 때 기존 ZIP·manifest 무결성을 재검증합니다.
+        report = json.loads(manifest_path.read_text(encoding='utf-8'))
+        _validate_build_info(report.get('build', {}), paths['version'], expected_commit)
+        if archive_path.stat().st_size != report.get('archive_bytes') or digest(archive_path) != report.get('archive_sha256'):
+            raise ValueError(f'기존 ZIP과 manifest의 크기/SHA256이 일치하지 않습니다: {archive_path}')
+    else:
+        build_info_file = paths['bundle_dir'] / 'build-info.json'
+        if not build_info_file.is_file():
+            raise FileNotFoundError(f'build-info.json이 없습니다: {build_info_file}')
+        _validate_build_info(json.loads(build_info_file.read_text(encoding='utf-8-sig')), paths['version'], expected_commit)
+        report = package(paths['bundle_dir'], archive_path)
+        _validate_build_info(report['build'], paths['version'], expected_commit)
 
     if package_only:
         return {'passed': True, 'package_only': True, 'files': report['file_count']}
@@ -47,8 +63,11 @@ def verify_package(
     dest.mkdir(parents=True)
     resolved_dest = dest.resolve()
 
-    with zipfile.ZipFile(paths['archive_path']) as packed:
+    with zipfile.ZipFile(archive_path) as packed:
         for entry in packed.infolist():
+            mode = (entry.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise ValueError(f'ZIP 내부 심볼릭 링크는 허용하지 않습니다: {entry.filename}')
             parts = Path(entry.filename).parts
             if not parts or parts[0] != report['archive_root'] or '..' in parts or Path(entry.filename).is_absolute():
                 raise ValueError(f'안전하지 않은 ZIP 엔트리 경로입니다: {entry.filename}')
