@@ -12,3 +12,4 @@
 - 2026-12-11 · 비공개 로그인·서명·자동설치 레거시 14개 + 구형 `tests/release_gate.py` + 미사용 vendor 2개(`bmk_nai_to_anima.py`, `bmk_tag_subtractor.py`) 완전 제거 · 배포 EXE(`PYZ.pyz`) 레거시 누출 차단 및 드리프트 제거(과거 코드는 Git 이력/`archive/checkpoint-20260914-141509` 보존)
 - 2026-12-11 · 구조 리팩토링은 점진적 안전 분할 원칙 채택(순환 import·`Viewer`·`QSettings` 격리·DB `user_version` 선행 정리, 대형 영역·`;` 압축 해제는 기능별 수정 시 `Studio` 파사드 유지하며 점진 분리) · 30개 기존 회귀 테스트 100% 보존
 - 2026-12-11 · EXE 빌드·릴리스는 큰 마일스톤 단위(Wave 1+2 등 대형 묶음 완료 또는 치명적 장애 수정 시)로 낮은 빈도로 묶어 진행 · 배포 오버헤드 최소화 및 2 GiB 자산 한도(여유 18.9 MiB)는 Wave 1-4 단기 슬림화(~30–42 MiB)로 선제 해소
+- 2026-12-11 · Wave 3 핵심 기준 확정: SQLite v4(`image_index_meta`+trigram FTS5·비동기 `BEGIN IMMEDIATE` 백필), 의미 검색 ONNX single-flight 캐싱·청크 행렬곱, 비파괴 내보내기(PNG/WebP `exact=True`/JPEG·RGB ICC 선별·이미지 귀속 본문 분리), 주소창 자동완성 비동기·무절단(원격 드라이브·UNC 제외) · 대형 라이브러리 성능·원본 불변·미승인 제한 금지 동시 충족
