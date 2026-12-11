@@ -302,6 +302,12 @@ class NoteSyncMixin:
             return
         if manual:
             self.note_sync_paused = False
+            # 수동 동기화에서는 (mtime_ns, size) 동일 내용 교체 등 드문 경우도 놓치지 않도록 파일 캐시를 재검증합니다.
+            for key in [k for k in self.note_sync_cache if isinstance(k, str)]:
+                self.note_sync_cache.pop(key, None)
+            skip_cache = self.note_sync_cache.get(('_skip',))
+            if isinstance(skip_cache, dict):
+                skip_cache.clear()
         elif self.note_sync_paused:
             return
         self.flush_note_editor()  # the open editor's last keystrokes go to the database first
@@ -565,15 +571,21 @@ class NoteSyncMixin:
             try:
                 engine = NoteFolderSync(self.store, folder, self.note_sync_cache)
                 target = engine.abs(rel)
+                root_resolved = engine.root.resolve()
                 if not target.exists():
                     file_text = '(폴더에 파일이 없습니다 · [파일 내용으로 앱 바꾸기]를 고르면 앱 노트를 보관함으로 옮깁니다)'
                 else:
-                    file_doc = json.loads(target.read_bytes().decode('utf-8-sig'))
-                    if isinstance(file_doc, dict):
-                        file_text = format_note_for_diff(file_title, file_cat, file_doc)
+                    try:
+                        target.resolve().relative_to(root_resolved)
+                    except ValueError:
+                        file_text = '(동기화 폴더 밖을 가리키는 링크 파일은 보안상 읽지 않습니다)'
                     else:
-                        file_doc = None
-                        file_text = '(JSON 객체가 아닌 파일입니다)'
+                        file_doc = json.loads(target.read_bytes().decode('utf-8-sig'))
+                        if isinstance(file_doc, dict):
+                            file_text = format_note_for_diff(file_title, file_cat, file_doc)
+                        else:
+                            file_doc = None
+                            file_text = '(JSON 객체가 아닌 파일입니다)'
             except Exception as exc:
                 file_text = f'(폴더 파일을 읽지 못함: {exc})'
         summary = describe_diff_summary(app_title, app_cat, app_doc, file_title, file_cat, file_doc)

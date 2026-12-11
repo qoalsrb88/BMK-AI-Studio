@@ -431,6 +431,15 @@ class NoteFolderSync:
         """Note files by OS-normalized path key. Like the node: dot folders/files are hidden and the root holds no notes."""
         files, seen, top = {}, {}, os.fspath(self.root)
 
+        root_resolved = self.root.resolve()
+
+        def within_root(file_path):
+            try:
+                Path(file_path).resolve().relative_to(root_resolved)
+                return True
+            except (OSError, ValueError):
+                return False
+
         def walk(dir_path, rel_prefix, is_top):
             try:
                 with os.scandir(dir_path) as it:
@@ -448,6 +457,11 @@ class NoteFolderSync:
                         dirs.append(entry)
                         continue
                     if not is_top and name.lower().endswith('.json') and entry.is_file(follow_symlinks=True):
+                        if entry.is_symlink() and not within_root(entry.path):
+                            if problems is not None:
+                                rel_link = f'{rel_prefix}/{name}'
+                                problems.append({'title': None, 'path': rel_link, 'reason': '동기화 폴더 밖을 가리키는 심볼릭 링크는 읽지 않음'})
+                            continue
                         json_entries.append(entry)
                 except OSError:
                     continue
@@ -986,9 +1000,11 @@ class NoteFolderSync:
                         else:
                             os.link(temp, path)
                     except FileExistsError:
+                        self._invalidate_file_cache(rel)
                         raise Changed()
                     return
                 if self.current_hash(path) != expected:
+                    self._invalidate_file_cache(rel)
                     raise Changed()
                 os.replace(temp, path)
             _retry(replace)
@@ -1005,6 +1021,8 @@ class NoteFolderSync:
 
         def unchanged():
             if self.current_hash(source) != expected or (target.exists() and not os.path.samefile(source, target)):
+                self._invalidate_file_cache(old)
+                self._invalidate_file_cache(new)
                 raise Changed()
         unchanged()
         self.ensure_dir(target.parent)
@@ -1033,6 +1051,7 @@ class NoteFolderSync:
 
         def unchanged():
             if expected is not None and self.current_hash(path) != expected:
+                self._invalidate_file_cache(rel)
                 raise Changed()
         moved = self.to_trash(path, unchanged)
         mirror = path.with_suffix('.txt')
@@ -1230,7 +1249,11 @@ def format_note_for_diff(title, category, doc):
                 name = str(entry.get('name', ''))
                 weight = entry.get('weight', 1.0)
                 enabled = 'ON' if entry.get('enabled', True) else 'OFF'
-                lines.append(f'{name} | weight={weight} | {enabled}')
+                extra_lora = {k: v for k, v in entry.items() if k not in ('name', 'weight', 'enabled')}
+                line = f'{name} | weight={weight} | {enabled}'
+                if extra_lora:
+                    line += ' | ' + json.dumps(extra_lora, ensure_ascii=False, sort_keys=True)
+                lines.append(line)
             else:
                 lines.append(json.dumps(entry, ensure_ascii=False, sort_keys=True))
     notes = str(doc.get('notes', ''))

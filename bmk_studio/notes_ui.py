@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QSignalBlocker, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QTextCursor
+from PySide6.QtGui import QColor, QIcon, QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -91,6 +91,28 @@ def find_text_matches(text, needle, case_sensitive=False):
     return matches
 
 
+def _document_matches(editor, needle, case_sensitive=False):
+    """QTextDocument.find()를 사용해 UTF-16/유니코드 길이 변화(이모지·ß 등)에도 정확한 커서 범위를 반환합니다."""
+    if not needle:
+        return []
+    doc = editor.document()
+    flags = QTextDocument.FindFlag.FindCaseSensitively if case_sensitive else QTextDocument.FindFlag(0)
+    matches = []
+    cursor = QTextCursor(doc)
+    cursor.setPosition(0)
+    while True:
+        found = doc.find(needle, cursor, flags)
+        if found.isNull() or not found.hasSelection():
+            break
+        start, end = found.selectionStart(), found.selectionEnd()
+        matches.append((start, end))
+        if end <= cursor.position():
+            break
+        cursor = QTextCursor(doc)
+        cursor.setPosition(end)
+    return matches
+
+
 class NoteTreeWidget(QTreeWidget):
     """다중 선택과 드래그앤드롭 폴더 이동을 지원하는 노트 트리 위젯."""
 
@@ -126,6 +148,9 @@ class NoteTreeWidget(QTreeWidget):
             return
         pos = event.position().toPoint() if hasattr(event, 'position') else event.pos()
         target_item = self.itemAt(pos)
+        if target_item is None:
+            event.ignore()
+            return
         target_category = self._item_category(target_item)
         selected = self.selectedItems()
         note_ids = [it.data(0, Qt.ItemDataRole.UserRole) for it in selected if it.data(0, Qt.ItemDataRole.UserRole)]
@@ -155,6 +180,8 @@ class NoteFindReplaceBar(QFrame):
         self.editors = list(editors)
         self.target = self.editors[0] if self.editors else None
         self._on_status = on_status
+        self._last_batch_undo = []
+        self._replacing_batch = False
         self.setFrameShape(QFrame.Shape.StyledPanel)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(6, 4, 6, 4)
@@ -230,8 +257,37 @@ class NoteFindReplaceBar(QFrame):
             ed.textChanged.connect(self._on_editor_text_changed)
 
     def _on_editor_text_changed(self):
+        if not self._replacing_batch:
+            self._last_batch_undo.clear()
         if self.isVisible() and self.find_input.text():
             self.update_matches()
+
+    def has_pending_batch_undo(self):
+        if not self._last_batch_undo:
+            return False
+        return all(
+            ed.document() is doc and doc.availableUndoSteps() == steps and doc.isUndoAvailable()
+            for ed, doc, steps in self._last_batch_undo
+        )
+
+    def undo_last_replace(self):
+        """직전 '모두 바꾸기'로 수정된 모든 칸을 한 번에 되돌립니다."""
+        if not self.has_pending_batch_undo():
+            self._last_batch_undo.clear()
+            return False
+        entries = list(self._last_batch_undo)
+        self._last_batch_undo.clear()
+        self._replacing_batch = True
+        try:
+            for ed, _, _ in entries:
+                ed.undo()
+        finally:
+            self._replacing_batch = False
+        if self.isVisible():
+            self.update_matches()
+        if self._on_status:
+            self._on_status(f'모두 바꾸기({len(entries)}개 영역)를 되돌렸습니다.')
+        return True
 
     def active_editors(self):
         if self.all_fields_check.isChecked():
@@ -301,7 +357,7 @@ class NoteFindReplaceBar(QFrame):
             if ed not in active_set:
                 ed.setExtraSelections([])
                 continue
-            matches = find_text_matches(ed.toPlainText(), needle, case_sensitive)
+            matches = _document_matches(ed, needle, case_sensitive)
             cur = ed.textCursor()
             sel_range = (cur.selectionStart(), cur.selectionEnd()) if cur.hasSelection() else None
             selections = []
@@ -348,7 +404,7 @@ class NoteFindReplaceBar(QFrame):
         cur_idx = editors.index(self.target)
         # 현재 에디터에서 먼저 탐색
         cur_ed = editors[cur_idx]
-        cur_matches = find_text_matches(cur_ed.toPlainText(), needle, case_sensitive)
+        cur_matches = _document_matches(cur_ed, needle, case_sensitive)
         cursor = cur_ed.textCursor()
         if step >= 0:
             anchor = cursor.selectionEnd() if cursor.hasSelection() else cursor.position()
@@ -359,7 +415,7 @@ class NoteFindReplaceBar(QFrame):
             # 다음 에디터들 순회 후 래핑
             for offset in range(1, len(editors) + 1):
                 ed = editors[(cur_idx + offset) % len(editors)]
-                matches = find_text_matches(ed.toPlainText(), needle, case_sensitive)
+                matches = _document_matches(ed, needle, case_sensitive)
                 if matches:
                     self._select_range(ed, matches[0][0], matches[0][1])
                     return True
@@ -371,7 +427,7 @@ class NoteFindReplaceBar(QFrame):
                     return True
             for offset in range(1, len(editors) + 1):
                 ed = editors[(cur_idx - offset) % len(editors)]
-                matches = find_text_matches(ed.toPlainText(), needle, case_sensitive)
+                matches = _document_matches(ed, needle, case_sensitive)
                 if matches:
                     self._select_range(ed, matches[-1][0], matches[-1][1])
                     return True
@@ -384,9 +440,9 @@ class NoteFindReplaceBar(QFrame):
             return False
         case_sensitive = self.case_check.isChecked()
         cursor = self.target.textCursor()
-        selected = cursor.selectedText().replace('\u2029', '\n')
-        matches_selected = (selected == needle) if case_sensitive else (selected.casefold() == needle.casefold())
-        if not matches_selected:
+        sel_range = (cursor.selectionStart(), cursor.selectionEnd()) if cursor.hasSelection() else None
+        matches = _document_matches(self.target, needle, case_sensitive)
+        if sel_range not in matches:
             return self.find_next(1)
         replacement = self.replace_input.text()
         cursor.beginEditBlock()
@@ -403,18 +459,26 @@ class NoteFindReplaceBar(QFrame):
         case_sensitive = self.case_check.isChecked()
         replacement = self.replace_input.text()
         total = 0
-        for ed in self.active_editors():
-            matches = find_text_matches(ed.toPlainText(), needle, case_sensitive)
-            if not matches:
-                continue
-            cursor = ed.textCursor()
-            cursor.beginEditBlock()
-            for start, end in reversed(matches):
-                cursor.setPosition(start)
-                cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-                cursor.insertText(replacement)
-            cursor.endEditBlock()
-            total += len(matches)
+        batch_undo = []
+        self._replacing_batch = True
+        try:
+            for ed in self.active_editors():
+                matches = _document_matches(ed, needle, case_sensitive)
+                if not matches:
+                    continue
+                cursor = ed.textCursor()
+                cursor.beginEditBlock()
+                for start, end in reversed(matches):
+                    cursor.setPosition(start)
+                    cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+                    cursor.insertText(replacement)
+                cursor.endEditBlock()
+                total += len(matches)
+                doc = ed.document()
+                batch_undo.append((ed, doc, doc.availableUndoSteps()))
+        finally:
+            self._replacing_batch = False
+        self._last_batch_undo = batch_undo
         self.update_matches()
         if self._on_status:
             self._on_status(f'{total}곳을 바꿨습니다. Ctrl+Z로 되돌릴 수 있습니다.' if total else '바꿀 일치 항목이 없습니다.')
@@ -632,8 +696,8 @@ class NotesMixin:
             self.statusBar().showMessage('자기 자신의 하위 폴더로는 옮길 수 없습니다.')
             return False
         self.save_draft()
-        archived_only = self.show_archived.isChecked()
-        changed = self.store.rename_note_category(old, new, archived=archived_only)
+        # 폴더 이름 변경은 보관함 노트를 포함해 해당 폴더 전체를 함께 옮겨 폴더 분리를 막습니다.
+        changed = self.store.rename_note_category(old, new, archived=None)
         prefix = old + '/'
         old_folders = self.note_folders()
         new_folders = []

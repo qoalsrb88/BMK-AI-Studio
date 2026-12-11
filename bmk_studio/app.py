@@ -691,6 +691,10 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         return False
     def undo_shortcut(self):
         focus=QApplication.focusWidget()
+        find_bar=getattr(self,'find_bar',None)
+        in_find_bar=find_bar is not None and focus is not None and (focus is find_bar or find_bar.isAncestorOf(focus))
+        if find_bar is not None and find_bar.has_pending_batch_undo() and (in_find_bar or focus in (self.draft,self.draft_negative,self.memo)):
+            find_bar.undo_last_replace();return
         if self._is_text_input(focus):
             if hasattr(focus,'undo'):focus.undo()
             return

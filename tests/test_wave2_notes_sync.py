@@ -60,7 +60,8 @@ class Wave2CoreAndSyncTests(unittest.TestCase):
                 'prompt': '1girl, blue eyes, sunset',
                 'negative': 'blurry',
                 'notes': 'lighting study',
-                'loras': [{'name': 'anime_style', 'weight': 0.8, 'enabled': True}],
+                'loras': [{'name': 'anime_style', 'weight': 0.75, 'enabled': True, 'tag_hint': 'cel_shade'}],
+                'params': [{'label': 'CFG', 'value': True, 'enabled': True}],
                 'custom': {'mood': 'warm_glow'},
             },
             category='Characters/Main',
@@ -82,8 +83,10 @@ class Wave2CoreAndSyncTests(unittest.TestCase):
             self.assertEqual(self.store.note_entries(noise), [], f'JSON 키 오탐: {noise}')
             self.assertEqual(self.store.note_headers(noise), [], f'헤더 JSON 키 오탐: {noise}')
 
-        # 다중 단어 AND 검색: 제목·분류·본문·LoRA·추가필드 값 조합
+        # 다중 단어 AND 검색: 제목·분류·본문·LoRA(강도/추가필드)·파라미터(불리언 값)·추가필드 값 조합
         self.assertEqual([r[0] for r in self.store.note_entries('blue anime_style')], [n1])
+        self.assertEqual([r[0] for r in self.store.note_entries('0.75 cel_shade')], [n1])
+        self.assertEqual([r[0] for r in self.store.note_entries('CFG true')], [n1])
         self.assertEqual([r[0] for r in self.store.note_headers('characters warm_glow')], [n1])
         self.assertEqual([r[0] for r in self.store.note_entries('armor metal')], [n2])
         self.assertEqual(self.store.note_entries('blue armor'), [])
@@ -149,20 +152,40 @@ class Wave2CoreAndSyncTests(unittest.TestCase):
         engine2.owned('MOSS/mine.json', nid)  # 자기 자신은 통과
 
     def test_diff_helpers_side_by_side_and_unified(self):
-        left = format_note_for_diff('Hero', 'Char', {'prompt': 'a\nb\nc', 'negative': 'low', 'loras': [{'name': 'L1', 'weight': 0.8, 'enabled': True}], 'notes': ''})
-        right = format_note_for_diff('Hero', 'Char', {'prompt': 'a\nb2\nc\nd', 'negative': 'low', 'loras': [{'name': 'L1', 'weight': 0.6, 'enabled': True}], 'notes': ''})
+        left = format_note_for_diff('Hero', 'Char', {'prompt': 'a\nb\nc', 'negative': 'low', 'loras': [{'name': 'L1', 'weight': 0.8, 'enabled': True, 'clip': 0.5}], 'notes': ''})
+        right = format_note_for_diff('Hero', 'Char', {'prompt': 'a\nb2\nc\nd', 'negative': 'low', 'loras': [{'name': 'L1', 'weight': 0.8, 'enabled': True, 'clip': 0.9}], 'notes': ''})
         ll, rl, lt, rt = compute_side_by_side_diff(left, right)
         self.assertEqual(len(ll), len(rl))
         self.assertEqual(len(ll), len(lt))
         self.assertEqual(len(rl), len(rt))
         self.assertIn('replace', lt)
         self.assertIn('insert', rt)
+        self.assertIn('"clip": 0.5', left)
+        self.assertIn('"clip": 0.9', right)
         summary = describe_diff_summary('Hero', 'Char', {'prompt': 'a', 'loras': [1]}, 'Hero', 'Char', {'prompt': 'b', 'loras': [2]})
         self.assertIn('프롬프트', summary)
         self.assertIn('LoRA', summary)
         unified = compute_unified_diff(left, right)
         self.assertIn('-b', unified)
         self.assertIn('+b2', unified)
+        self.assertIn('"clip": 0.9', unified)
+
+    def test_rename_note_category_ignores_like_wildcards_and_moves_archived_together(self):
+        keep_similar = self.store.save_note('n_other', {'prompt': 'x'}, category='PoseXB/Sub')
+        keep_case = self.store.save_note('n_case', {'prompt': 'y'}, category='pose_b/Sub')
+        move_active = self.store.save_note('n_act', {'prompt': 'a'}, category='Pose_B')
+        move_sub = self.store.save_note('n_sub', {'prompt': 'b'}, category='Pose_B/Hands')
+        move_arch = self.store.save_note('n_arch', {'prompt': 'c'}, category='Pose_B/Old')
+        self.store.archive_note(move_arch, True)
+
+        changed = self.store.rename_note_category('Pose_B', 'Renamed')
+        self.assertEqual(set(changed), {move_active, move_sub, move_arch})
+        self.assertEqual(self.store.note(keep_similar)[3], 'PoseXB/Sub')
+        self.assertEqual(self.store.note(keep_case)[3], 'pose_b/Sub')
+        self.assertEqual(self.store.note(move_active)[3], 'Renamed')
+        self.assertEqual(self.store.note(move_sub)[3], 'Renamed/Hands')
+        self.assertEqual(self.store.note(move_arch)[3], 'Renamed/Old')
+        self.assertTrue(self.store.note(move_arch)[4])
 
 
 class Wave2NotesUiTests(unittest.TestCase):
@@ -186,7 +209,8 @@ class Wave2NotesUiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='bmk-w21-find-') as tmp:
             studio = self._make_studio(Path(tmp))
             try:
-                nid = studio.store.save_note('Find Test', {'prompt': 'cat, dog, CAT', 'negative': 'bad cat', 'notes': 'cat memo'})
+                # 이모지(UTF-16 서로게이트)와 ß(casefold 길이 변화) 뒤에서도 정확한 위치로 치환 및 Ctrl+Z 일괄 3칸 복원
+                nid = studio.store.save_note('Find Test', {'prompt': '😀 cat, ß dog, CAT', 'negative': '🔥 bad cat', 'notes': 'cat memo'})
                 studio.open_note_id(nid)
                 studio.open_find_replace(replace=True)
                 app.processEvents()
@@ -197,17 +221,20 @@ class Wave2NotesUiTests(unittest.TestCase):
                 studio.find_bar.replace_input.setText('fox')
                 self.assertEqual(studio.find_bar.update_matches(), 2)  # 현재 칸(draft) 2건
 
-                # 3칸 전체 체크 시 총 4건, 모두 바꾸기 후 단일 Ctrl+Z로 각 칸 복원
+                # 3칸 전체 체크 시 총 4건, 모두 바꾸기 후 찾기 바 포커스 상태에서 Ctrl+Z 1회로 3칸 모두 원복
                 studio.find_bar.all_fields_check.setChecked(True)
                 self.assertEqual(studio.find_bar.update_matches(), 4)
+                studio.find_bar.replace_all_button.setFocus()
                 changed = studio.find_bar.replace_all()
                 self.assertEqual(changed, 4)
-                self.assertEqual(studio.draft.toPlainText(), 'fox, dog, fox')
-                self.assertEqual(studio.draft_negative.toPlainText(), 'bad fox')
+                self.assertEqual(studio.draft.toPlainText(), '😀 fox, ß dog, fox')
+                self.assertEqual(studio.draft_negative.toPlainText(), '🔥 bad fox')
                 self.assertEqual(studio.memo.toPlainText(), 'fox memo')
 
-                studio.draft.undo()
-                self.assertEqual(studio.draft.toPlainText(), 'cat, dog, CAT')
+                studio.undo_shortcut()
+                self.assertEqual(studio.draft.toPlainText(), '😀 cat, ß dog, CAT')
+                self.assertEqual(studio.draft_negative.toPlainText(), '🔥 bad cat')
+                self.assertEqual(studio.memo.toPlainText(), 'cat memo')
 
                 # 닫기 시 하이라이트 해제
                 studio.find_bar.close_bar()

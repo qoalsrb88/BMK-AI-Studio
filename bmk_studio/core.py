@@ -132,6 +132,7 @@ class Store:
         version = self.db.execute('PRAGMA user_version').fetchone()[0]
         if version < SCHEMA_VERSION:
             self.db.execute(f'PRAGMA user_version = {int(SCHEMA_VERSION)}')
+        self._note_search_cache = {}
 
     def save_asset(self, path, metadata, draft, negative, memo):
         self.db.execute('INSERT OR REPLACE INTO assets VALUES(?,?,?,?,?)', (str(path), json_text(metadata), draft, negative, memo))
@@ -188,8 +189,15 @@ class Store:
         if not tokens:
             return rows
         matched = []
+        cache = self._note_search_cache
         for row in rows:
-            haystack = note_searchable_text(row[1], row[2], row[3])
+            nid, title, body, cat = row[0], row[1], row[2], row[3]
+            cached = cache.get(nid)
+            if cached is not None and cached[0] == title and cached[1] == cat and cached[2] == body:
+                haystack = cached[3]
+            else:
+                haystack = note_searchable_text(title, body, cat)
+                cache[nid] = (title, cat, body, haystack)
             if all(tok in haystack for tok in tokens):
                 matched.append(row)
         return matched
@@ -229,8 +237,8 @@ class Store:
                 changed.append(nid)
         return changed
 
-    def rename_note_category(self, old_category, new_category, archived=False):
-        """지정한 폴더와 모든 하위 폴더의 노트 분류를 새 접두사로 일괄 변경합니다."""
+    def rename_note_category(self, old_category, new_category, archived=None):
+        """지정한 폴더와 모든 하위 폴더의 노트 분류를 새 접두사로 일괄 변경합니다(와일드카드/대소문자 오매칭 없음)."""
         old = normalize_category(old_category)
         new = normalize_category(new_category)
         if not old or not new or old == new:
@@ -238,15 +246,23 @@ class Store:
         if new.split('/')[0] == '미분류':
             raise ValueError('"미분류"는 최상위 폴더 이름으로 쓸 수 없습니다.')
         prefix = old + '/'
-        rows = self.db.execute(
-            "SELECT n.id, COALESCE(m.category,''), COALESCE(m.archived,0) "
-            "FROM notes n LEFT JOIN note_meta m ON m.note_id=n.id "
-            "WHERE COALESCE(m.archived,0)=? AND (COALESCE(m.category,'')=? OR COALESCE(m.category,'') LIKE ?)",
-            (int(archived), old, prefix + '%'),
-        ).fetchall()
+        if archived is None:
+            rows = self.db.execute(
+                "SELECT n.id, COALESCE(m.category,''), COALESCE(m.archived,0) "
+                "FROM notes n LEFT JOIN note_meta m ON m.note_id=n.id"
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                "SELECT n.id, COALESCE(m.category,''), COALESCE(m.archived,0) "
+                "FROM notes n LEFT JOIN note_meta m ON m.note_id=n.id "
+                "WHERE COALESCE(m.archived,0)=?",
+                (int(archived),),
+            ).fetchall()
         changed = []
         with self.db:
             for nid, cat, arch in rows:
+                if cat != old and not cat.startswith(prefix):
+                    continue
                 updated = new if cat == old else new + cat[len(old):]
                 if updated != cat:
                     self.db.execute('INSERT OR REPLACE INTO note_meta VALUES(?,?,?)', (nid, updated, arch))
@@ -450,20 +466,23 @@ def note_searchable_text(title, body, category=''):
             parts.append(body)
             doc = None
 
-    def collect(value):
+    def collect(value, include_bool=False):
         if isinstance(value, str):
             if value:
                 parts.append(value)
-        elif isinstance(value, bool) or value is None:
+        elif value is None:
             return
+        elif isinstance(value, bool):
+            if include_bool:
+                parts.append('true' if value else 'false')
         elif isinstance(value, (int, float)):
             parts.append(str(value))
         elif isinstance(value, list):
             for item in value:
-                collect(item)
+                collect(item, include_bool=include_bool)
         elif isinstance(value, dict):
             for v in value.values():
-                collect(v)
+                collect(v, include_bool=include_bool)
 
     if isinstance(doc, dict):
         for key, value in doc.items():
@@ -471,19 +490,27 @@ def note_searchable_text(title, body, category=''):
                 continue
             if key == 'loras' and isinstance(value, list):
                 for item in value:
-                    if isinstance(item, dict) and isinstance(item.get('name'), str) and item['name']:
-                        parts.append(item['name'])
+                    if isinstance(item, dict):
+                        for lkey, lval in item.items():
+                            if lkey == 'enabled':
+                                continue
+                            collect(lval, include_bool=False)
+                    else:
+                        collect(item, include_bool=False)
                 continue
             if key == 'params' and isinstance(value, list):
                 for item in value:
                     if isinstance(item, dict):
-                        for field in ('label', 'hint', 'widget', 'node', 'value'):
-                            if field in item:
-                                collect(item[field])
+                        for pkey, pval in item.items():
+                            if pkey == 'enabled':
+                                continue
+                            collect(pval, include_bool=(pkey == 'value'))
+                    else:
+                        collect(item, include_bool=False)
                 continue
-            collect(value)
+            collect(value, include_bool=False)
     elif doc is not None:
-        collect(doc)
+        collect(doc, include_bool=False)
     return '\n'.join(parts).casefold()
 
 def validate_note(doc):
