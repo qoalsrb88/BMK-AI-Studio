@@ -154,8 +154,14 @@ class LibraryView(QListView):
         super().wheelEvent(event)
     def keyPressEvent(self,event):
         # The keypad Del arrives with KeypadModifier; only user-held modifiers disable removal.
-        if self.hasFocus() and event.modifiers()&~Qt.KeyboardModifier.KeypadModifier==Qt.KeyboardModifier.NoModifier and event.key()==Qt.Key.Key_Delete:
-            self.removeSelectionRequested.emit();event.accept();return
+        mods=event.modifiers()&~Qt.KeyboardModifier.KeypadModifier
+        if self.hasFocus() and mods==Qt.KeyboardModifier.NoModifier:
+            if event.key()==Qt.Key.Key_Delete:
+                self.removeSelectionRequested.emit();event.accept();return
+            if self.owner and Qt.Key.Key_0<=event.key()<=Qt.Key.Key_5 and self.selectionModel().hasSelection():
+                self.owner.rate_selection(event.key()-Qt.Key.Key_0);event.accept();return
+            if self.owner and event.modifiers()==Qt.KeyboardModifier.NoModifier and event.key()==Qt.Key.Key_F and self.selectionModel().hasSelection():
+                self.owner.toggle_selection_favorite();event.accept();return
         super().keyPressEvent(event)
         if event.modifiers()==Qt.KeyboardModifier.NoModifier and event.key() in (Qt.Key.Key_Left,Qt.Key.Key_Right,Qt.Key.Key_Up,Qt.Key.Key_Down,Qt.Key.Key_Return):
             index=self.currentIndex()
@@ -203,8 +209,14 @@ class LibraryView(QListView):
         if self.database:
             self.generation+=1;self.search_timer.stop()
             if self.search_job:self.search_job.requestInterruption()
-            self.proxy.beginFilterChange();self.proxy.words=query.casefold().split() or ([''] if self.filters else []);self.proxy.accepted=set() if self.proxy.words else None;self.proxy.endFilterChange()
-            if self.proxy.words and not self.stopped:self.search_timer.start();self.searching.emit(True)
+            words=query.casefold().split() or ([''] if self.filters else [])
+            if not words:
+                self.proxy.beginFilterChange();self.proxy.words=[];self.proxy.accepted=None;self.proxy.endFilterChange()
+                self.searching.emit(False);return
+            # 기존 카드가 표시 중이면 새 DB 결과가 도착할 때까지 유지해 입력 중 0개 깜빡임을 방지합니다.
+            if self.proxy.rowCount()==0:
+                self.proxy.beginFilterChange();self.proxy.words=words;self.proxy.accepted=set();self.proxy.endFilterChange()
+            if not self.stopped:self.search_timer.start();self.searching.emit(True);self.viewport().update()
             else:self.searching.emit(False)
             return
         self.proxy.beginFilterChange();self.proxy.words=query.casefold().split();self.proxy.endFilterChange()
@@ -222,7 +234,8 @@ class LibraryView(QListView):
         def result(payload):
             generation,matches=payload
             if generation!=self.generation:return
-            self.proxy.beginFilterChange();self.proxy.accepted=matches;self.proxy.endFilterChange();self.searching.emit(False)
+            words=self.query.casefold().split() or ([''] if self.filters else [])
+            self.proxy.beginFilterChange();self.proxy.words=words;self.proxy.accepted=matches if words else None;self.proxy.endFilterChange();self.searching.emit(False)
         def failed(error):
             if job.generation==self.generation and self.owner:self.owner.statusBar().showMessage('목록 검색 실패: '+error)
         def finish():

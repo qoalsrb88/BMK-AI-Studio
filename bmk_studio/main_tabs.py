@@ -9,7 +9,8 @@ class MainTabsMixin:
     def build_main_tabs(self,outer):
         self.main_switching=False;self.editor_contexts={};self.last_note_index=1;self.last_image_mode=0
         self.main_tabs=QTabBar();self.main_tabs.setExpanding(False);self.main_tabs.setDrawBase(False);self.main_tabs.setObjectName('mainNav')
-        for title in ('파일 탐색','이미지 라이브러리','노트'):self.main_tabs.addTab(title)
+        for i,(title,tip) in enumerate([('파일 탐색','파일 탐색 · Ctrl+1'),('이미지 라이브러리','이미지 라이브러리 · Ctrl+2'),('노트','노트 · Ctrl+3')]):
+            self.main_tabs.addTab(title);self.main_tabs.setTabToolTip(i,tip)
         self.main_tabs.setCurrentIndex(1);self.header_layout.insertWidget(1,self.main_tabs)
         self.notes_page=QSplitter();self.notes_page.addWidget(self.note_browser);self.note_editor_host=QWidget();self.note_editor_layout=QVBoxLayout(self.note_editor_host);self.note_editor_scroll=QScrollArea();self.note_editor_scroll.setWidgetResizable(True);self.note_editor_scroll.setWidget(self.note_editor_host);self.notes_page.addWidget(self.note_editor_scroll);self.notes_page.setSizes([300,1000]);self.notes_page.hide();outer.addWidget(self.notes_page,1)
         self.open_saved_note=action('저장한 노트 열기',self.open_transferred_note);self.open_saved_note.setProperty('primary',True)

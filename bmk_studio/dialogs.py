@@ -5,9 +5,9 @@ import numpy as np
 from PIL import Image, ImageDraw
 from PIL.ImageQt import ImageQt
 from PySide6.QtCore import Qt,QThread,Signal,QRectF
-from PySide6.QtGui import QPixmap,QColor
+from PySide6.QtGui import QPixmap,QColor,QKeySequence,QShortcut
 from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QSlider,
-    QGraphicsView,QGraphicsScene,QSpinBox,QComboBox,QDialogButtonBox,QPlainTextEdit,
+    QGraphicsView,QGraphicsScene,QSpinBox,QComboBox,QCheckBox,QDialogButtonBox,QPlainTextEdit,
     QListWidget,QListWidgetItem,QSplitter,QWidget)
 from .core import resize_image,tone_delta,apply_tone_delta
 from .appearance import CANVAS
@@ -22,11 +22,18 @@ class ImageCanvas(QGraphicsView):
     def __init__(self):
         super().__init__();self.setScene(QGraphicsScene(self));self.setBackgroundBrush(QColor(CANVAS))
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag);self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self._pixmap_item=None;self._image_size=None
     def display(self,image,fit=False):
-        self.scene().clear();self.scene().addPixmap(QPixmap.fromImage(ImageQt(image.convert('RGBA'))))
-        self.scene().setSceneRect(QRectF(0,0,*image.size))
+        pix=QPixmap.fromImage(ImageQt(image.convert('RGBA')))
+        if self._pixmap_item is not None and self._image_size==image.size:
+            self._pixmap_item.setPixmap(pix)
+        else:
+            self.scene().clear();self._pixmap_item=self.scene().addPixmap(pix);self._image_size=image.size
+            self.scene().setSceneRect(QRectF(0,0,*image.size))
         if fit:self.fitInView(self.sceneRect(),Qt.AspectRatioMode.KeepAspectRatio)
-    def wheelEvent(self,event):self.scale(*([1.2 if event.angleDelta().y()>0 else 1/1.2]*2))
+    def wheelEvent(self,event):
+        factor=1.2 if event.angleDelta().y()>0 else 1/1.2
+        if 0.05<=self.transform().m11()*factor<=64:self.scale(factor,factor)
 
 class CompareDialog(QDialog):
     def __init__(self,before,after,parent=None):
@@ -52,21 +59,49 @@ class CompareDialog(QDialog):
 class ResizeDialog(QDialog):
     def __init__(self,image,parent=None):
         super().__init__(parent);self.setWindowTitle('출력 규격 · 비율과 크기');fit_to_screen(self,820,780);self.image=image
+        self._aspect_ratio=image.width/max(1,image.height);self._syncing=False
         layout=QVBoxLayout(self);self.presets=QComboBox();self.presets.addItems(['직접 입력','1024 × 1024','832 × 1216','1216 × 832','1920 × 1080','1080 × 1920'])
         self.width=QSpinBox();self.height=QSpinBox()
         for w,value in ((self.width,image.width),(self.height,image.height)):w.setRange(1,32768);w.setValue(value)
+        self.lock_ratio=QCheckBox('비율 유지');self.lock_ratio.setChecked(True)
         self.mode=QComboBox();self.mode.addItem('전체 유지 + 여백','contain');self.mode.addItem('가운데 크롭으로 채우기','cover');self.mode.addItem('지정 크기로 늘리기','stretch')
         self.background=QComboBox();self.background.addItems(['white','black','transparent'])
-        layout.addWidget(self.presets);layout.addWidget(line(QLabel('너비'),self.width,QLabel('높이'),self.height));layout.addWidget(line(self.mode,self.background))
+        layout.addWidget(self.presets);layout.addWidget(line(QLabel('너비'),self.width,QLabel('높이'),self.height,self.lock_ratio));layout.addWidget(line(self.mode,self.background))
         self.canvas=ImageCanvas();layout.addWidget(self.canvas,1);self.message=QLabel('');layout.addWidget(self.message)
         self.buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel);self.buttons.accepted.connect(self.accept);self.buttons.rejected.connect(self.reject);layout.addWidget(self.buttons)
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText('적용');self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText('취소')
         self.presets.currentIndexChanged.connect(self.preset)
-        self.width.valueChanged.connect(self.preview);self.height.valueChanged.connect(self.preview);self.mode.currentIndexChanged.connect(self.preview);self.background.currentIndexChanged.connect(self.preview)
+        self.width.valueChanged.connect(self.width_changed);self.height.valueChanged.connect(self.height_changed)
+        self.lock_ratio.toggled.connect(self.lock_toggled)
+        self.mode.currentIndexChanged.connect(self.preview);self.background.currentIndexChanged.connect(self.preview)
         self.preview()
     def preset(self,index):
         if index:
-            w,h=map(int,self.presets.currentText().split(' × '));self.width.setValue(w);self.height.setValue(h)
+            w,h=map(int,self.presets.currentText().split(' × '))
+            self._syncing=True
+            try:
+                self.width.setValue(w);self.height.setValue(h)
+                if abs((w/max(1,h))-self._aspect_ratio)>1e-3:self.lock_ratio.setChecked(False)
+            finally:self._syncing=False
+            self.preview()
+    def width_changed(self,value):
+        if self._syncing:return
+        self._syncing=True
+        try:
+            if self.presets.currentIndex()!=0:self.presets.blockSignals(True);self.presets.setCurrentIndex(0);self.presets.blockSignals(False)
+            if self.lock_ratio.isChecked():self.height.setValue(max(1,min(32768,round(value/self._aspect_ratio))))
+        finally:self._syncing=False
+        self.preview()
+    def height_changed(self,value):
+        if self._syncing:return
+        self._syncing=True
+        try:
+            if self.presets.currentIndex()!=0:self.presets.blockSignals(True);self.presets.setCurrentIndex(0);self.presets.blockSignals(False)
+            if self.lock_ratio.isChecked():self.width.setValue(max(1,min(32768,round(value*self._aspect_ratio))))
+        finally:self._syncing=False
+        self.preview()
+    def lock_toggled(self,checked):
+        if checked and not self._syncing:self._aspect_ratio=self.width.value()/max(1,self.height.value())
     def settings(self):return self.width.value(),self.height.value(),self.mode.currentData(),self.background.currentText()
     def preview(self,*args):
         w,h,mode,bg=self.settings();valid=w*h<=64_000_000;self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(valid)
@@ -111,7 +146,8 @@ class MaskDialog(QDialog):
         self.canvas=MaskCanvas(image,mask);layout.addWidget(self.canvas,1)
         mode=QComboBox();mode.addItems(['선택 추가','선택 지우기']);mode.currentIndexChanged.connect(lambda i:setattr(self.canvas,'erase',bool(i)))
         brush=QSpinBox();brush.setRange(1,1000);brush.setValue(40);brush.valueChanged.connect(lambda v:setattr(self.canvas,'brush',v))
-        full=QPushButton('전체 선택');full.clicked.connect(lambda:self.canvas.fill(255));clear=QPushButton('전체 지우기');clear.clicked.connect(lambda:self.canvas.fill(0));undo=QPushButton('획 취소');undo.clicked.connect(self.canvas.undo)
+        full=QPushButton('전체 선택');full.clicked.connect(lambda:self.canvas.fill(255));clear=QPushButton('전체 지우기');clear.clicked.connect(lambda:self.canvas.fill(0));undo=QPushButton('획 취소');undo.setToolTip('획 취소 · Ctrl+Z');undo.clicked.connect(self.canvas.undo)
+        self._undo_shortcut=QShortcut(QKeySequence('Ctrl+Z'),self);self._undo_shortcut.activated.connect(self.canvas.undo)
         layout.addWidget(line(mode,QLabel('브러시 px'),brush,full,clear,undo))
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel);buttons.accepted.connect(self.accept);buttons.rejected.connect(self.reject);layout.addWidget(buttons)
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText('마스크 적용');buttons.button(QDialogButtonBox.StandardButton.Cancel).setText('취소')

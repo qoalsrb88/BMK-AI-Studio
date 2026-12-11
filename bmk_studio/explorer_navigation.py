@@ -80,7 +80,7 @@ class NavigationPane(QWidget):
         self.fs.directoryLoaded.connect(lambda path:self.sync() if self.panel.folder and (os.path.normcase(self.panel.folder)==os.path.normcase(path) or os.path.normcase(self.panel.folder).startswith(os.path.normcase(path).rstrip('\\/')+os.sep)) else None);self.refresh_quick()
         for view in (self.tree,self.quick):
             view.viewport().installEventFilter(self);view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu);view.customContextMenuRequested.connect(lambda pos,view=view:self.show_context_menu(view,pos))
-        for sequence,callback in [('Alt+Left',lambda:panel.travel(-1)),('Alt+Right',lambda:panel.travel(1)),('Alt+Up',self.up),('Alt+D',self.address),('Ctrl+L',self.address),('Ctrl+F',self.search)]:
+        for sequence,callback in [('Alt+Left',lambda:panel.travel(-1)),('Alt+Right',lambda:panel.travel(1)),('Alt+Up',self.up),('Alt+D',self.address),('Ctrl+L',self.address)]:
             shortcut=QShortcut(QKeySequence(sequence),panel);shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut);shortcut.activated.connect(callback)
         panel.view.viewport().installEventFilter(self)
     def eventFilter(self,obj,event):

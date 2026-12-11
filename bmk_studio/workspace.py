@@ -261,11 +261,21 @@ class WorkspaceMixin:
         count=shell_actions.copy_paths(paths,names=names);self.statusBar().showMessage(f'{"파일명" if names else "경로"} {count}개를 복사했습니다.',4000)
 
     def mark_favorite(self,on):
-        paths=self.selection_paths();set_favorites(self.store.db,paths,on);self.refresh_favorite_badges();self.library.refresh_query();self.update_workspace_status()
+        paths=self.selection_paths()
+        if not paths:return
+        set_favorites(self.store.db,paths,on);self.refresh_favorite_badges();self.library.refresh_query();self.update_workspace_status()
         self.statusBar().showMessage(f'{len(paths)}개 즐겨찾기 '+('추가' if on else '해제'),4000)
 
+    def toggle_selection_favorite(self):
+        paths=self.selection_paths()
+        if not paths:return
+        self.mark_favorite(not all(path in self.library.favorite_ratings for path in paths))
+
     def rate_selection(self,n):
-        paths=self.selection_paths();set_rating(self.store.db,paths,n);self.refresh_favorite_badges();self.library.refresh_query();self.update_workspace_status()
+        paths=self.selection_paths()
+        if not paths:return
+        set_rating(self.store.db,paths,n);self.refresh_favorite_badges();self.library.refresh_query();self.update_workspace_status()
+        self.statusBar().showMessage(f'{len(paths)}개 별점 해제' if n==0 else f'{len(paths)}개 ★{n} 적용',4000)
 
     def refresh_favorite_badges(self):
         self.library.favorite_ratings=dict(self.store.db.execute('SELECT path,rating FROM favorites'))

@@ -10,8 +10,8 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QThread, Signal, QMimeData, QUrl, QRectF, QTimer, QSettings, QSize, QEvent, QSignalBlocker
 from PySide6.QtGui import QPixmap, QColor, QPen, QKeySequence, QAction, QActionGroup, QPainter, QDesktopServices, QFontDatabase, QFont, QTextCursor, QIcon, QTextOption
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QSplitter, QLabel, QPushButton, QLineEdit, QPlainTextEdit, QTabWidget, QListWidget,
-    QListWidgetItem, QFileDialog, QMessageBox, QComboBox, QDoubleSpinBox, QSpinBox,
+    QSplitter, QLabel, QPushButton, QLineEdit, QPlainTextEdit, QTextEdit, QTabWidget, QListWidget,
+    QListWidgetItem, QFileDialog, QMessageBox, QComboBox, QAbstractSpinBox, QDoubleSpinBox, QSpinBox,
     QCheckBox, QGraphicsView, QGraphicsScene, QGraphicsRectItem, QAbstractItemView,
     QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QProgressBar, QTreeWidget, QTreeWidgetItem, QScrollArea, QTabBar, QMenu, QSlider, QStackedWidget, QFrame, QHeaderView, QInputDialog)
 from . import shell_actions
@@ -452,9 +452,9 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         self.viewer.zoomChanged.connect(lambda z:self.zoom_label.setText(f'{z*100:.0f}%' if z>0 else '—'))
         self.viewer.interpolationChanged.connect(self.save_interpolation)
         fit=button('',self.viewer.fit);decorate(fit,'fit');undo=button('',self.undo);decorate(undo,'undo')
-        for item,label in ((fit,'화면 맞춤'),(undo,'실행 취소')):ghost(item);item.setFixedSize(CONTROL,CONTROL);item.setToolTip(label);item.setAccessibleName(label)
+        for item,label,tip in ((fit,'화면 맞춤','화면 맞춤 · Ctrl+0 / 0'),(undo,'실행 취소','실행 취소 · Ctrl+Z')):ghost(item);item.setFixedSize(CONTROL,CONTROL);item.setToolTip(tip);item.setAccessibleName(label)
         self.viewer_more=QPushButton('더 보기');self.viewer_more.setToolTip('보기 / 복사 / 보관');self.viewer_more.setMenu(self.viewer_menu(self.viewer_more))
-        actual=ghost(button('1:1',self.viewer.actual_size));actual.setToolTip('실제 크기 (100%)');actual.setAccessibleName('실제 크기 (100%)')
+        actual=ghost(button('1:1',self.viewer.actual_size));actual.setToolTip('실제 크기 (100%) · 1');actual.setAccessibleName('실제 크기 (100%)')
         cl.addWidget(bar(fit,actual,self.zoom_label,None,undo,self.viewer_more,button('작업본 내보내기',self.export_image,True)))
         center_layout.addWidget(center,1);center_layout.addWidget(self.library,1);center_layout.addWidget(self.gallery_footer)
         # Save and job state live in the status bar; the job segment opens the job list.
@@ -631,6 +631,18 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         self.note_category.currentTextChanged.connect(_mark_draft_dirty)
         for shortcut,fn in [('Ctrl+O',self.open_file),('Ctrl+Shift+V',self.paste),('Ctrl+S',lambda:self.save_note() if self.note_mode else self.save_draft())]:
             action=QAction(self);action.setShortcut(QKeySequence(shortcut));action.triggered.connect(fn);self.addAction(action)
+        self.app_shortcuts={}
+        for key,sequences,fn in [
+            ('Ctrl+F',['Ctrl+F'],self.focus_search),
+            ('Ctrl+1',['Ctrl+1'],lambda:self.main_tabs.setCurrentIndex(0)),
+            ('Ctrl+2',['Ctrl+2'],lambda:self.main_tabs.setCurrentIndex(1)),
+            ('Ctrl+3',['Ctrl+3'],lambda:self.main_tabs.setCurrentIndex(2)),
+            ('Ctrl+Z',['Ctrl+Z'],self.undo_shortcut),
+            ('Ctrl+=',['Ctrl+=','Ctrl++'],lambda:self.zoom_active_viewer('in')),
+            ('Ctrl+-',['Ctrl+-'],lambda:self.zoom_active_viewer('out')),
+            ('Ctrl+0',['Ctrl+0'],lambda:self.zoom_active_viewer('fit')),
+        ]:
+            action=QAction(self);action.setShortcuts([QKeySequence(seq) for seq in sequences]);action.triggered.connect(fn);self.addAction(action);self.app_shortcuts[key]=action
         self.note_shortcuts={}
         for shortcut,label,fn in [('Ctrl+N','새 노트',lambda:self.from_notes_tab(self.new_note)),('Ctrl+Shift+T','닫은 탭 다시 열기',lambda:self.from_notes_tab(self.reopen_note)),
                                  ('Ctrl+W','현재 노트 탭 닫기',lambda:self.close_document(self.note_tabs.currentIndex())),
@@ -638,6 +650,36 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
             action=QAction(label,self);action.setShortcut(QKeySequence(shortcut));action.triggered.connect(fn);self.addAction(action);self.note_shortcuts[shortcut]=action
         self.update_note_shortcuts()
 
+    def focus_search(self):
+        tab=self.main_tabs.currentIndex() if hasattr(self,'main_tabs') else 1
+        if tab==0:
+            self.disk_browser.search.setFocus();self.disk_browser.search.selectAll()
+        elif tab==2:
+            self.note_search.setFocus();self.note_search.selectAll()
+        else:
+            section=getattr(self,'sections',{}).get('search')
+            if section is not None and not section.header.isChecked():section.set_expanded(True)
+            self.search.setFocus();self.search.selectAll()
+    def _is_text_input(self,widget):
+        if isinstance(widget,(QLineEdit,QPlainTextEdit,QTextEdit,QAbstractSpinBox)):return not widget.isReadOnly()
+        return False
+    def undo_shortcut(self):
+        focus=QApplication.focusWidget()
+        if self._is_text_input(focus):
+            if hasattr(focus,'undo'):focus.undo()
+            return
+        if hasattr(self,'main_tabs') and self.main_tabs.currentIndex()==1:self.undo()
+    def active_viewer(self):
+        tab=self.main_tabs.currentIndex() if hasattr(self,'main_tabs') else 1
+        if tab==0 and self.disk_browser.isVisible():return self.disk_browser.viewer
+        if tab==1 and self.preview_panel.isVisible():return self.viewer
+        return None
+    def zoom_active_viewer(self,mode):
+        viewer=self.active_viewer()
+        if viewer is None or viewer.pixmap_item is None:return
+        if mode=='in':viewer.zoom_in()
+        elif mode=='out':viewer.zoom_out()
+        elif mode=='fit':viewer.fit()
     def safe(self,fn):
         try: return fn()
         except Exception as exc: self.error(str(exc))
@@ -725,8 +767,8 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         # Unknown dynamic inputs must not silently replace a good work prompt.
         if branch['warnings'] or not (branch['positive'] or branch['negative']):
             self.error('이 분기에 동적/미지원 연결이 있습니다. 원문에서 텍스트를 확인해 복사하세요.');return
-        self.draft.setPlainText('\n'.join(p['text'] for p in branch['positive']))
-        self.draft_negative.setPlainText('\n'.join(p['text'] for p in branch['negative']))
+        replace_text(self.draft,'\n'.join(p['text'] for p in branch['positive']))
+        replace_text(self.draft_negative,'\n'.join(p['text'] for p in branch['negative']))
         self.statusBar().showMessage('선택한 정적 텍스트를 작업 프롬프트로 복사했습니다. 원본 메타데이터는 유지됩니다.')
     def add_paths(self,paths,open_first=True,restore_hidden=True):
         self.index_cancelled=False
@@ -1326,9 +1368,25 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
             self.note_extra=doc.copy();self.draft.setPlainText(doc.get('prompt',''));self.draft_negative.setPlainText(doc.get('negative',''));self.memo.setPlainText(doc.get('notes',''))
             self.save_draft();dialog.accept()
         buttons.accepted.connect(apply);buttons.rejected.connect(dialog.reject);layout.addWidget(buttons);dialog.exec()
+    def _export_dir(self,fallback=None):
+        state=self.store.state('window')
+        if isinstance(state,dict) and isinstance(state.get('export_dir'),str) and state['export_dir'].strip():
+            candidate=Path(state['export_dir'])
+            if candidate.is_dir():return candidate
+        return fallback if fallback is not None else (self.store.root/'exports')
+    def _remember_export_dir(self,saved_path):
+        try:folder=str(Path(saved_path).resolve().parent)
+        except OSError:return
+        state=self.store.state('window');state=state if isinstance(state,dict) else {}
+        if state.get('export_dir')!=folder:self.store.state('window',{**state,'export_dir':folder})
     def export_note(self):
-        path,_=QFileDialog.getSaveFileName(self,'노트 내보내기',str(self.store.root/'note.json'),'JSON (*.json)')
-        if path:self.safe(lambda:Path(path).write_text(json_text({**self.note_body(),'_studio_category':normalize_category(self.note_category.currentText())}),encoding='utf-8'))
+        target=self._export_dir(self.store.root)/'note.json'
+        path,_=QFileDialog.getSaveFileName(self,'노트 내보내기',str(target),'JSON (*.json)')
+        if path:
+            def work():
+                Path(path).write_text(json_text({**self.note_body(),'_studio_category':normalize_category(self.note_category.currentText())}),encoding='utf-8')
+                self._remember_export_dir(path)
+            self.safe(work)
     def copy_text(self,text):
         QApplication.clipboard().setText(text);self.statusBar().showMessage('텍스트를 복사했습니다.')
     def copy_image(self):
@@ -1355,7 +1413,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
             else:paths.append(p)
         self.add_paths(paths);event.acceptProposedAction()
     def use_original(self):
-        self.draft.setPlainText(self.positive.toPlainText());self.draft_negative.setPlainText(self.negative.toPlainText());self.tabs.setCurrentIndex(1)
+        replace_text(self.draft,self.positive.toPlainText());replace_text(self.draft_negative,self.negative.toPlainText());self.tabs.setCurrentIndex(1)
     def convert(self):
         def work():
             converter=BMKPromptSyntaxConverter();mode=self.conversion.currentText()
@@ -1512,9 +1570,13 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         self.render_tags()
     def export_tags(self):
         if not self.scores:self.statusBar().showMessage('현재 이미지의 태깅 결과가 없습니다.');return
-        target=unique_path(self.store.root/'exports',self.path.stem+'_tags','.json')
+        target=unique_path(self._export_dir(),self.path.stem+'_tags','.json')
         path,_=QFileDialog.getSaveFileName(self,'추정 태그 내보내기',str(target),'JSON (*.json)')
-        if path:self.safe(lambda:Path(path).write_text(json_text({'kind':'inferred_tags','source':str(self.path),'model':self.scores['model'],'threshold':self.threshold.value(),'character_threshold':self.char_threshold.value(),'selected_text':self.tag_text(),'prediction':self.scores}),encoding='utf-8'))
+        if path:
+            def work():
+                Path(path).write_text(json_text({'kind':'inferred_tags','source':str(self.path),'model':self.scores['model'],'threshold':self.threshold.value(),'character_threshold':self.char_threshold.value(),'selected_text':self.tag_text(),'prediction':self.scores}),encoding='utf-8')
+                self._remember_export_dir(path)
+            self.safe(work)
     def tag_finished(self):
         self.tag_busy=False;self.tag_button.setEnabled(True);self.batch_button.setEnabled(True);self.cancel_button.setEnabled(False);self.tag_progress_row.hide()
         self.precision.setEnabled(True)
@@ -1738,12 +1800,13 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         if not self.require_image():return False
         stem=self.safe(lambda:_lazy('export_stem')(self.appearance.get('export_pattern','{source}_edited'),self.path or 'image.png',self.current.size,self.note_title.text()))
         if stem is None:return False
-        proposed=unique_path(self.store.root/'exports',stem)
+        proposed=unique_path(self._export_dir(),stem)
         path,_=QFileDialog.getSaveFileName(self,'PNG 작업본 내보내기',str(proposed),'PNG (*.png)')
         if path:
             def work():
                 record={'schema':1,'source':str(self.path),'original_metadata':self.info,'work':self.note_body(),'crop_context':self.crop_context,'operations':self.operations}
                 saved=save_derived(self.current,Path(path).with_suffix('.png'),record)
+                self._remember_export_dir(saved)
                 self.exported_state=self.edit_state()
                 self.discard_recovery(self.path)
                 self.schedule_workspace_status()

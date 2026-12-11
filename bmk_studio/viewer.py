@@ -92,10 +92,29 @@ class Viewer(CropInteraction, QGraphicsView):
         self.announce_zoom()
 
     def actual_size(self):
+        if self.image_rect.isEmpty():
+            return
         self.resetTransform()
         self.update_scroll_margin()
         self.centerOn(self.image_rect.center())
         self.announce_zoom()
+
+    def zoom_by(self, factor):
+        if self.pixmap_item is None or self.image_rect.isEmpty():
+            return False
+        target = self.transform().m11() * factor
+        if 0.01 <= target <= 64:
+            self.scale(factor, factor)
+            self.update_scroll_margin()
+            self.announce_zoom()
+            return True
+        return False
+
+    def zoom_in(self):
+        return self.zoom_by(1.2)
+
+    def zoom_out(self):
+        return self.zoom_by(1 / 1.2)
 
     def update_scroll_margin(self):
         if self.image_rect.isEmpty():
@@ -147,9 +166,27 @@ class Viewer(CropInteraction, QGraphicsView):
         menu.exec(event.globalPos())
         menu.deleteLater()
 
+    def keyPressEvent(self, event):
+        if self.pixmap_item is not None:
+            mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+            key = event.key()
+            if mods in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier) and key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+                self.zoom_in()
+                event.accept()
+                return
+            if mods == Qt.KeyboardModifier.NoModifier and key == Qt.Key.Key_Minus:
+                self.zoom_out()
+                event.accept()
+                return
+            if mods == Qt.KeyboardModifier.NoModifier and key == Qt.Key.Key_0:
+                self.fit()
+                event.accept()
+                return
+            if mods == Qt.KeyboardModifier.NoModifier and key == Qt.Key.Key_1:
+                self.actual_size()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
     def wheelEvent(self, event):
-        factor = 1.2 if event.angleDelta().y() > 0 else 1 / 1.2
-        if 0.01 <= self.transform().m11() * factor <= 64:
-            self.scale(factor, factor)
-            self.update_scroll_margin()
-            self.announce_zoom()
+        self.zoom_by(1.2 if event.angleDelta().y() > 0 else 1 / 1.2)
