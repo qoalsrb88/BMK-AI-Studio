@@ -70,7 +70,9 @@ class WorkspaceMixin:
         return menu
 
     def pin_compare(self):
-        if not self.path:return
+        if not self.path:
+            self.pin_button.setChecked(bool(getattr(self,'compare_path',None)))
+            return
         target=str(self.path)
         if getattr(self,'compare_path',None)==target:
             self.compare_path=None
@@ -104,6 +106,7 @@ class WorkspaceMixin:
         def show(result):
             if self.closing_requested or getattr(self,'_compare_gen',0)!=token:return
             if mode=='pinned' and (str(self.path)!=second or getattr(self,'compare_path',None)!=first):return
+            if mode=='selection' and self.selection_paths()!=[first,second]:return
             BrowserCompareDialog(*result,self).exec()
         self.task(read,show)
 
@@ -111,6 +114,7 @@ class WorkspaceMixin:
         if not hasattr(self,'library') or not hasattr(self,'sort_order'):return
         key=self.sort_order.currentData() or 'added'
         self.library.proxy.set_sort_key(key)
+        self.library.ensure_sort_meta(key)
 
     def refresh_inspector_organize(self):
         if not hasattr(self,'inspector_fav_btn'):return
@@ -413,7 +417,6 @@ class WorkspaceMixin:
         self.library.removeSelectionRequested.connect(self.remove_library_selection)
         state=self.store.state('browser_workspace') or {};self.workspace_positions=state.get('positions',{});self.workspace_sizes=state.get('sizes',{})
         self.refresh_favorite_badges()
-        self.library.load_sort_meta(self.store.db)
         saved_sort=state.get('sort')
         if isinstance(saved_sort,str) and hasattr(self,'sort_order'):
             sidx=self.sort_order.findData(saved_sort)

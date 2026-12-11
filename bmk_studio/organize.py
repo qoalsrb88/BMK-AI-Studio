@@ -3,6 +3,7 @@ import json
 from .schema import ORGANIZE_SCHEMA as SCHEMA
 
 def metadata_record(searchable):
+    if isinstance(searchable,dict):return searchable
     try:
         value=json.loads((searchable or '').partition('\n')[2])
         return value if isinstance(value,dict) else {}

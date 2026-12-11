@@ -49,7 +49,7 @@ class DiscoveryMixin:
         if not self.store.db.execute('SELECT 1 FROM collections WHERE name=?',(name,)).fetchone():return
         paths=list(dict.fromkeys(p for p in paths if p in self.library_items))
         with self.store.db:self.store.db.executemany('INSERT OR IGNORE INTO collection_items VALUES(?,?)',[(name,path) for path in paths])
-        self.library.refresh_query();self.statusBar().showMessage(f'{name}에 {len(paths)}개 추가 · 원본 위치 유지',5000)
+        self.library.refresh_query();self.refresh_inspector_organize();self.statusBar().showMessage(f'{name}에 {len(paths)}개 추가 · 원본 위치 유지',5000)
 
     def delete_collection(self,name):
         paths=[path for path, in self.store.db.execute('SELECT path FROM collection_items WHERE name=?',(name,))]

@@ -13,21 +13,70 @@ def _split_prompt_tags(text):
     return [part.strip() for part in str(text or '').replace('\n', ',').split(',') if part.strip()]
 
 
+def _extract_character_captions(info):
+    """NovelAI V4/V5 characters 블록에서 (필드키, 캐릭터번호) -> 캡션 문자열 매핑을 추출합니다."""
+    result = {}
+    entries = (info or {}).get('characters')
+    if not isinstance(entries, list):
+        return result
+    for block in entries:
+        if not isinstance(block, dict):
+            continue
+        field = str(block.get('field') or '')
+        if field not in ('v4_prompt', 'v4_negative_prompt'):
+            continue
+        chars = block.get('characters')
+        if not isinstance(chars, list):
+            continue
+        for idx, item in enumerate(chars, 1):
+            if isinstance(item, dict):
+                text = str(item.get('char_caption') or '')
+            elif isinstance(item, str):
+                text = item
+            else:
+                text = ''
+            result[(field, idx)] = text
+    return result
+
+
 def compute_prompt_diff_text(a_info, b_info, a_name='A', b_name='B'):
-    """두 이미지 메타정보의 positive/negative 텍스트 Diff와 태그 추가/제거 요약을 생성합니다."""
+    """두 이미지 메타정보의 positive/negative 및 NovelAI 캐릭터 프롬프트 Diff와 태그 차이를 생성합니다."""
+    items = [
+        ('프롬프트', str((a_info or {}).get('positive') or ''), str((b_info or {}).get('positive') or '')),
+        ('네거티브', str((a_info or {}).get('negative') or ''), str((b_info or {}).get('negative') or '')),
+    ]
+    a_chars = _extract_character_captions(a_info)
+    b_chars = _extract_character_captions(b_info)
+    for field, prefix in (('v4_prompt', '캐릭터'), ('v4_negative_prompt', '캐릭터 네거티브')):
+        indices = sorted({idx for f, idx in (*a_chars.keys(), *b_chars.keys()) if f == field})
+        for idx in indices:
+            av = a_chars.get((field, idx), '')
+            bv = b_chars.get((field, idx), '')
+            if av or bv:
+                label = f'{prefix} {idx} 프롬프트' if field == 'v4_prompt' else f'캐릭터 {idx} 네거티브'
+                items.append((label, av, bv))
+
+    has_any = any(av or bv for _, av, bv in items)
+    if not has_any:
+        return '두 이미지 모두 파일에 기록된 프롬프트/네거티브가 없습니다.'
+
     sections = []
-    for key, label in (('positive', '프롬프트'), ('negative', '네거티브')):
-        a_val = str((a_info or {}).get(key) or '')
-        b_val = str((b_info or {}).get(key) or '')
+    for label, a_val, b_val in items:
         if a_val == b_val:
             continue
-        diff = compute_unified_diff(a_val, b_val, f'A ({a_name}) {label}', f'B ({b_name}) {label}')
+        a_display = a_val if a_val else '(기록 없음)'
+        b_display = b_val if b_val else '(기록 없음)'
+        diff = compute_unified_diff(a_display, b_display, f'A ({a_name}) {label}', f'B ({b_name}) {label}')
         a_tags = _split_prompt_tags(a_val)
         b_tags = _split_prompt_tags(b_val)
         a_set, b_set = set(a_tags), set(b_tags)
         only_a = [t for t in dict.fromkeys(a_tags) if t not in b_set]
         only_b = [t for t in dict.fromkeys(b_tags) if t not in a_set]
         block = [f'=== {label} 차이 ===']
+        if not a_val:
+            block.append('· A: 기록 없음')
+        if not b_val:
+            block.append('· B: 기록 없음')
         if only_a:
             block.append('- A에만 있음: ' + ', '.join(only_a))
         if only_b:
@@ -63,7 +112,7 @@ class BrowserCompareDialog(QDialog):
         self.info_tabs.addTab(self.prompt_diff,'프롬프트 Diff')
         text=QPlainTextEdit();text.setReadOnly(True);self.diff_details=text
         left,right=a[1],b[1];differences=[]
-        for name in ('positive','negative','source','size','settings','branches'):
+        for name in ('positive','negative','characters','source','size','settings','branches'):
             av,bv=left.get(name),right.get(name)
             if av!=bv:
                 render=lambda value:json.dumps(value,ensure_ascii=False,indent=2) if value else '정보 없음'

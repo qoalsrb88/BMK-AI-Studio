@@ -862,6 +862,8 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             for item in self.library.add_paths(new_entries):
                 self.library_items[item.path]=item;self.searchable[item.path]=item.title.casefold()
             if hasattr(self,'disk_browser'):self.disk_browser.refresh_library_membership()
+        if stamps:
+            self.library.seed_mtime_meta(stamps.items())
         for key,stamp in stamps.items():
             if self.index_stamps.get(key)!=stamp:self.pending_index.add(key)
         self.start_index()
@@ -874,7 +876,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         references=self.store.indexed_references()
         for item in self.library.add_references(references):self.library_items[item.path]=item
         self.index_stamps.update(references)
-        self.library.load_sort_meta(self.store.db)
+        self.library.seed_mtime_meta(references,reset_full=True)
         if hasattr(self,'disk_browser'):self.disk_browser.refresh_library_membership()
         self.library_status.setText(f'{self.library.count()}개 이미지 · 폴더 감시는 기본 꺼짐')
         if references:
@@ -923,6 +925,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         item=self.library_items.get(path)
         if item is None:
             item=self.library.add_path(path,Path(path).name);self.library_items[path]=item
+            if hasattr(self,'disk_browser'):self.disk_browser.refresh_library_membership()
         self.index_stamps[path]=stamp
         self.library.update_sort_meta(path,stamp,searchable)
         self.library.update_item(item,blob=blob);self.update_library_search(path)

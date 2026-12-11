@@ -75,18 +75,23 @@ class LibraryModel(QAbstractListModel):
         for path in paths:self.icons.pop(path,None)
         self.endResetModel()
 
-def _parse_sort_meta(stamp, searchable):
-    """image_index의 stamp·searchable에서 정렬용 (mtime_ns, generated_date, pixels)를 추출합니다."""
-    mtime_ns = 0
+def _parse_mtime_ns(stamp):
     if isinstance(stamp, str) and ':' in stamp:
         try:
-            mtime_ns = int(stamp.split(':', 1)[0])
+            return int(stamp.split(':', 1)[0])
         except ValueError:
-            mtime_ns = 0
-    from .discovery import date_value
-    from .organize import field
-    generated = date_value(searchable, stamp, 'generated') or ''
-    pixels = int(field(searchable, 'pixels') or 0)
+            return 0
+    return 0
+
+
+def _parse_sort_meta(stamp, searchable):
+    """image_index의 stamp·searchable에서 JSON 1회 파싱으로 (mtime_ns, generated_date, pixels)를 추출합니다."""
+    mtime_ns = _parse_mtime_ns(stamp)
+    from .discovery import generated_date
+    from .organize import field, metadata_record
+    record = metadata_record(searchable)
+    generated = generated_date(record) or ''
+    pixels = int(field(record, 'pixels') or 0)
     return (mtime_ns, generated, pixels)
 
 
@@ -98,8 +103,10 @@ class SearchProxy(QSortFilterProxyModel):
         if self.sort_key=='added':
             self.sort(-1)
             return
-        self.sort(0,Qt.SortOrder.AscendingOrder)
-        self.invalidate()
+        if self.sortColumn()==0:
+            self.invalidate()
+        else:
+            self.sort(0,Qt.SortOrder.AscendingOrder)
     def lessThan(self,left,right):
         rows=self.sourceModel().rows
         a=rows[left.row()];b=rows[right.row()]
@@ -156,6 +163,8 @@ class LibraryView(QListView):
         self.large=LargeThumbnails(self) if database else None
         self.setDragEnabled(True)
         self.favorite_ratings={};self.sort_meta={};self.wheel_remainder=0
+        self._sort_meta_full=False;self._sort_meta_loading=False;self._sort_meta_gen=0;self._sort_meta_job=None;self._sort_meta_live=set()
+        self._sort_meta_timer=QTimer(self);self._sort_meta_timer.setSingleShot(True);self._sort_meta_timer.setInterval(200);self._sort_meta_timer.timeout.connect(self._flush_sort_meta)
         self.search_timer=QTimer(self);self.search_timer.setSingleShot(True);self.search_timer.setInterval(100);self.search_timer.timeout.connect(self.start_search)
         self.proxy.setSourceModel(self.records);self.proxy.setFilterRole(ROLE.UserRole+1);self.setModel(self.proxy)
         self.setUniformItemSizes(True);self.setLayoutMode(QListView.LayoutMode.Batched);self.setBatchSize(200);self.setItemDelegate(LibraryCardDelegate(self))
@@ -302,6 +311,8 @@ class LibraryView(QListView):
         job.result.connect(result);job.failed.connect(failed);job.finished.connect(finish);job.start()
     def stop_search(self):
         self.stopped=True;self.generation+=1;self.search_timer.stop();self.searching.emit(False)
+        self._sort_meta_timer.stop();self._sort_meta_gen+=1;self._sort_meta_loading=False
+        if self._sort_meta_job:self._sort_meta_job.requestInterruption()
         if self.large:self.large.pause()
         for job in self.search_jobs:job.requestInterruption()
     def resume_search(self):
@@ -311,15 +322,61 @@ class LibraryView(QListView):
         drop=set(paths)
         for p in drop:self.sort_meta.pop(p,None)
         self.records.remove_paths(drop)
-    def load_sort_meta(self,db):
-        """image_index 테이블에서 정렬 메타(수정일·생성일·해상도)를 일괄 적재합니다."""
-        meta={}
-        for path,stamp,searchable in db.execute('SELECT path,stamp,searchable FROM image_index'):
-            meta[path]=_parse_sort_meta(stamp,searchable)
-        self.sort_meta=meta
-        if self.proxy.sort_key not in ('added','name_asc','name_desc'):
-            self.proxy.invalidate()
-    def update_sort_meta(self,path,stamp,searchable):
-        self.sort_meta[str(path)]=_parse_sort_meta(stamp,searchable)
+    def seed_mtime_meta(self,references,reset_full=False):
+        """기동 시 추가 DB 조회·JSON 파싱 없이 stamp만으로 mtime_ns를 채웁니다."""
+        if reset_full:
+            self._sort_meta_full=False
+        for path,stamp in references:
+            mtime=_parse_mtime_ns(stamp)
+            prev=self.sort_meta.get(path)
+            self.sort_meta[path]=(mtime,prev[1],prev[2]) if prev else (mtime,'',0)
+    def ensure_sort_meta(self,key=None):
+        """생성일·해상도 정렬이 처음 필요할 때만 백그라운드 워커에서 image_index를 1회 적재합니다."""
+        active=key or self.proxy.sort_key
+        if active not in ('created_desc','created_asc','pixels_desc'):return
+        if self._sort_meta_full or self._sort_meta_loading or not self.database or self.stopped:return
+        self._sort_meta_gen+=1;gen=self._sort_meta_gen
+        self._sort_meta_loading=True;self._sort_meta_live=set()
+        database=self.database
+        def read(job):
+            from contextlib import closing
+            from .core import connect_db
+            loaded={}
+            with closing(connect_db(database,wal=False)) as db:
+                for path,stamp,searchable in db.execute(
+                    'SELECT path,stamp,searchable FROM image_index WHERE path NOT IN (SELECT path FROM library_hidden)'
+                ):
+                    if job.isInterruptionRequested():return None
+                    loaded[path]=_parse_sort_meta(stamp,searchable)
+            return loaded
+        def ready(loaded):
+            if gen!=self._sort_meta_gen or self.stopped or loaded is None:return
+            live=self._sort_meta_live
+            for path,value in loaded.items():
+                if path not in live:
+                    self.sort_meta[path]=value
+            self._sort_meta_full=True
+            if self.proxy.sort_key in ('created_desc','created_asc','pixels_desc'):
+                self.proxy.invalidate()
+        if self.owner and hasattr(self.owner,'run_discovery'):
+            job=self.owner.run_discovery('정렬 정보 준비',read,ready)
+            self._sort_meta_job=job
+            def finish():
+                if self._sort_meta_job is job:
+                    self._sort_meta_job=None
+                    self._sort_meta_loading=False
+            job.finished.connect(finish)
+        else:
+            self._sort_meta_loading=False
+    def _flush_sort_meta(self):
+        if self.stopped:return
         if self.proxy.sort_key in ('mtime_desc','mtime_asc','created_desc','created_asc','pixels_desc'):
             self.proxy.invalidate()
+    def update_sort_meta(self,path,stamp,searchable):
+        key=str(path)
+        self.sort_meta[key]=_parse_sort_meta(stamp,searchable)
+        if self._sort_meta_loading:
+            self._sort_meta_live.add(key)
+        if self.proxy.sort_key in ('mtime_desc','mtime_asc','created_desc','created_asc','pixels_desc') and not self.stopped:
+            if not self._sort_meta_timer.isActive():
+                self._sort_meta_timer.start()

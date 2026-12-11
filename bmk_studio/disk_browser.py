@@ -184,7 +184,7 @@ class DiskBrowser(QWidget):
         self.viewer=viewer_class();self.viewer.placeholder='이미지를 선택하면 원본을 여기에서 미리 봅니다.';self.viewer.display(None);top_l.addWidget(self.viewer,1);top_l.addWidget(line(action('화면 맞춤',self.viewer.fit),action('100%',self.viewer.actual_size)))
         bottom_pane=QWidget();bot_l=QVBoxLayout(bottom_pane);bot_l.setContentsMargins(0,4,0,0)
         self.meta_summary=ElidedLabel('',role='muted')
-        self.meta_copy_button=ghost(action('요약 복사',lambda:self.owner.copy_text(self.meta_summary.text())))
+        self.meta_copy_button=ghost(action('요약 복사',lambda:self.owner.copy_text(self.meta_summary.full)))
         self.meta_copy_button.setEnabled(False)
         self.meta_summary_row=bar((self.meta_summary,1),self.meta_copy_button)
         self.meta_summary_row.hide()
@@ -233,17 +233,56 @@ class DiskBrowser(QWidget):
         cur=self.view.currentIndex()
         cur_row=self.proxy.data(cur,Qt.ItemDataRole.UserRole) if cur.isValid() else None
         cur_path=cur_row[0] if cur_row else None
-        return (scroll,cur_path)
+        sel_paths=[row[0] for row in self.selected_rows() if row]
+        return (scroll,cur_path,sel_paths)
     def _restore_history_view(self,saved,token):
         if not saved or token!=self.generation or not self.active:return
-        scroll,cur_path=saved
-        if cur_path and cur_path in self.model.positions:
-            src_idx=self.model.index(self.model.positions[cur_path],0)
-            proxy_idx=self.proxy.mapFromSource(src_idx)
-            if proxy_idx.isValid():
-                self.view.selectionModel().setCurrentIndex(proxy_idx,QItemSelectionModel.SelectionFlag.ClearAndSelect)
-        self.view.doItemsLayout()
-        self.view.verticalScrollBar().setValue(scroll)
+        if len(saved)==3:scroll,cur_path,sel_paths=saved
+        else:scroll,cur_path=saved;sel_paths=[cur_path] if cur_path else []
+        # Batched 모드에서는 첫 배치(100개) 이후 스크롤 범위가 아직 계산되지 않으므로 복원 시에만 SinglePass로 레이아웃합니다.
+        prev_mode=self.view.layoutMode()
+        if prev_mode!=QListView.LayoutMode.SinglePass:
+            self.view.setLayoutMode(QListView.LayoutMode.SinglePass)
+        try:
+            sel_model=self.view.selectionModel()
+            sel_model.clearSelection()
+            restored_any=False
+            for p in sel_paths:
+                pos=self.model.positions.get(p)
+                if pos is None:continue
+                pidx=self.proxy.mapFromSource(self.model.index(pos,0))
+                if pidx.isValid():
+                    sel_model.select(pidx,QItemSelectionModel.SelectionFlag.Select)
+                    restored_any=True
+            cur_proxy=None
+            if cur_path and cur_path in self.model.positions:
+                pidx=self.proxy.mapFromSource(self.model.index(self.model.positions[cur_path],0))
+                if pidx.isValid():
+                    cur_proxy=pidx
+                    flag=QItemSelectionModel.SelectionFlag.NoUpdate if restored_any else QItemSelectionModel.SelectionFlag.ClearAndSelect
+                    sel_model.setCurrentIndex(pidx,flag)
+            self.view.doItemsLayout()
+            vbar=self.view.verticalScrollBar()
+            vbar.setValue(min(scroll,vbar.maximum()))
+            if cur_proxy is not None and scroll<=0:
+                self.view.scrollTo(cur_proxy)
+        finally:
+            if prev_mode!=QListView.LayoutMode.SinglePass:
+                self.view.setLayoutMode(prev_mode)
+        self.selection_count()
+    def _restore_history_scroll(self,scroll,token):
+        if token!=self.generation or not self.active or scroll<=0:return
+        vbar=self.view.verticalScrollBar()
+        if vbar.value()==scroll and vbar.maximum()>=scroll:return
+        prev_mode=self.view.layoutMode()
+        if prev_mode!=QListView.LayoutMode.SinglePass:
+            self.view.setLayoutMode(QListView.LayoutMode.SinglePass)
+        try:
+            self.view.doItemsLayout()
+            vbar.setValue(min(scroll,vbar.maximum()))
+        finally:
+            if prev_mode!=QListView.LayoutMode.SinglePass:
+                self.view.setLayoutMode(prev_mode)
     def set_active(self,on):
         self.active=on
         if on:
@@ -283,7 +322,7 @@ class DiskBrowser(QWidget):
                 saved=self.history_views.get(history_at)
                 if saved:
                     self._restore_history_view(saved,token)
-                    QTimer.singleShot(0,lambda s=saved,t=token:self._restore_history_view(s,t))
+                    QTimer.singleShot(0,lambda sc=saved[0],t=token:self._restore_history_scroll(sc,t))
             elif not refresh and (self.history_at<0 or self.history[self.history_at]!=folder):
                 self.history=self.history[:self.history_at+1]+[folder];self.history_at=len(self.history)-1
                 self.history_views={k:v for k,v in self.history_views.items() if k<self.history_at}
@@ -408,13 +447,16 @@ class DiskBrowser(QWidget):
         if row[2]:return self.open_folder(row[0])
         return self.open_in_workspace(row[0])
     def open_in_workspace(self,path):
-        """이미지 더블클릭 시 라이브러리에 등록(미등록인 경우)하고 작업·미리보기 화면으로 엽니다."""
+        """이미지 더블클릭 시 이미지를 먼저 연 뒤 성공한 경우에만 라이브러리 등록(미등록 시)과 작업 화면 전환을 수행합니다."""
         if not path or not self.paths_exist([path]):return False
-        if self.is_in_library(path):
-            loaded=self.owner.safe(lambda:self.owner.load(path))
-            if loaded is False:return False
-        else:
-            self.owner.add_paths([path],open_first=True)
+        resolved=str(Path(path).resolve())
+        was_hidden=resolved in getattr(self.owner,'removed_paths',set())
+        loaded=self.owner.safe(lambda:self.owner.load(path))
+        if loaded is not True:return False
+        if not self.is_in_library(path):
+            self.owner.add_paths([path],open_first=False)
+            if was_hidden:
+                self.owner.statusBar().showMessage('이전에 목록에서 제거했던 이미지를 라이브러리에 다시 표시하고 열었습니다.',5000)
         self.owner.workspace_mode.setCurrentIndex(1)
         return True
     def selection_changed(self,index,*args):
@@ -438,7 +480,7 @@ class DiskBrowser(QWidget):
             if error:self.label.setText(path+'\n읽기 실패: '+error);return
             self.viewer.display(image);self.metadata.setPlainText(json_text(info));self.positive.setPlainText(info.get('positive',''));self.negative.setPlainText(info.get('negative',''));self.label.setText(f'{Path(path).name} · {image.width} × {image.height}\n{path}')
             summary=format_key_params_summary(info)
-            self.meta_summary.setText(summary);self.meta_copy_button.setEnabled(bool(summary));self.meta_summary_row.setVisible(bool(summary))
+            self.meta_summary.setText(summary);self.meta_summary.setToolTip(summary);self.meta_copy_button.setEnabled(bool(summary));self.meta_summary_row.setVisible(bool(summary))
         job=self.owner.run_discovery('폴더 이미지 미리보기',read,ready);self.preview_job=job
         job.finished.connect(lambda:setattr(self,'preview_job',None) if self.preview_job is job else None)
     def icon(self,row):

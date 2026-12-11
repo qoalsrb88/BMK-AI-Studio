@@ -78,6 +78,38 @@ class Wave2LibAndExplorerTests(unittest.TestCase):
         self.assertIn('smile', diff)
         self.assertIn('blurry', diff)
 
+        # 양쪽 모두 기록된 프롬프트가 없으면 '같음'으로 단정하지 않고 기록 없음을 안내
+        empty_diff = compute_prompt_diff_text({'positive': '', 'negative': ''}, {'positive': '', 'negative': ''})
+        self.assertIn('기록된 프롬프트/네거티브가 없습니다', empty_diff)
+
+        # 한쪽만 비어 있으면 기록 없음 명시
+        one_side = compute_prompt_diff_text({'positive': '1girl', 'negative': ''}, {'positive': '', 'negative': ''})
+        self.assertIn('기록 없음', one_side)
+
+        # NovelAI V4/V5 캐릭터 프롬프트·네거티브 차이 감지
+        nai_a = {
+            'positive': '2girls, outdoor',
+            'negative': 'lowres',
+            'characters': [
+                {'field': 'v4_prompt', 'characters': [{'char_caption': '1girl, blue eyes'}]},
+                {'field': 'v4_negative_prompt', 'characters': [{'char_caption': 'hat'}]},
+            ],
+        }
+        nai_b = {
+            'positive': '2girls, outdoor',
+            'negative': 'lowres',
+            'characters': [
+                {'field': 'v4_prompt', 'characters': [{'char_caption': '1girl, green eyes'}]},
+                {'field': 'v4_negative_prompt', 'characters': [{'char_caption': 'hat, glasses'}]},
+            ],
+        }
+        nai_diff = compute_prompt_diff_text(nai_a, nai_b, 'nai_a.png', 'nai_b.png')
+        self.assertIn('캐릭터 1 프롬프트', nai_diff)
+        self.assertIn('blue eyes', nai_diff)
+        self.assertIn('green eyes', nai_diff)
+        self.assertIn('캐릭터 1 네거티브', nai_diff)
+        self.assertIn('glasses', nai_diff)
+
     def test_library_sort_extensions_instant_ab_compare_pin_and_inspector_organize(self):
         app = _app()
         with tempfile.TemporaryDirectory(prefix='bmk-w22-lib-') as tmp:
@@ -107,8 +139,32 @@ class Wave2LibAndExplorerTests(unittest.TestCase):
 
             studio = self._make_studio(root)
             try:
+                # 이미지가 열려 있지 않을 때 A 고정 클릭 시 체크 상태 원복 확인
+                studio.pin_button.click()
+                self.assertFalse(studio.pin_button.isChecked())
+                self.assertIsNone(getattr(studio, 'compare_path', None))
+
                 studio.add_paths([p_small, p_mid, p_big], open_first=True)
                 _wait(lambda: not studio.jobs and len(studio.library.sort_meta) == 3)
+
+                # 대량 update_sort_meta 연속 호출 시 매 건마다 proxy.invalidate()하지 않고 디바운스
+                studio.sort_order.setCurrentIndex(studio.sort_order.findData('mtime_desc'))
+                orig_small_meta = studio.library.sort_meta[str(p_small.resolve())]
+                inv_count = [0]
+                orig_inv = studio.library.proxy.invalidate
+
+                def counted_inv(*a, **kw):
+                    inv_count[0] += 1
+                    return orig_inv(*a, **kw)
+
+                with patch.object(studio.library.proxy, 'invalidate', side_effect=counted_inv):
+                    for i in range(25):
+                        studio.library.update_sort_meta(str(p_small.resolve()), f'{1000 + i}:10', '')
+                    self.assertEqual(inv_count[0], 0)
+                    _wait(lambda: inv_count[0] == 1, timeout=2.0)
+                self.assertEqual(inv_count[0], 1)
+                studio.library.sort_meta[str(p_small.resolve())] = orig_small_meta
+                studio.library.proxy.invalidate()
 
                 def order():
                     return [
@@ -128,8 +184,9 @@ class Wave2LibAndExplorerTests(unittest.TestCase):
                 studio.sort_order.setCurrentIndex(studio.sort_order.findData('mtime_asc'))
                 self.assertEqual(order(), ['a_mid.png', 'b_big.png', 'c_small.png'])
 
-                # 생성일 최신/오래된 순 (생성일 없는 c_small.png는 항상 맨 뒤)
+                # 생성일 최신/오래된 순 (지연 워커 적재 후 생성일 없는 c_small.png는 항상 맨 뒤)
                 studio.sort_order.setCurrentIndex(studio.sort_order.findData('created_desc'))
+                _wait(lambda: not studio.jobs and studio.library._sort_meta_full)
                 self.assertEqual(order(), ['b_big.png', 'a_mid.png', 'c_small.png'])
                 studio.sort_order.setCurrentIndex(studio.sort_order.findData('created_asc'))
                 self.assertEqual(order(), ['a_mid.png', 'b_big.png', 'c_small.png'])
@@ -156,11 +213,10 @@ class Wave2LibAndExplorerTests(unittest.TestCase):
                 studio.inspector_fav_btn.click()  # 즐겨찾기 해제
                 self.assertNotIn(str(p_mid.resolve()), studio.library.favorite_ratings)
 
-                # 소속 컬렉션 칩 표시 및 1클릭 해제
+                # 컬렉션 드래그 드롭 직후 인스펙터 칩 즉시 갱신 및 1클릭 해제
                 with studio.store.db:
                     studio.store.db.execute('INSERT OR IGNORE INTO collections VALUES(?)', ('FavSet',))
-                    studio.store.db.execute('INSERT OR IGNORE INTO collection_items VALUES(?,?)', ('FavSet', str(p_mid.resolve())))
-                studio.refresh_inspector_organize()
+                studio.drop_collection('FavSet', [str(p_mid.resolve())])
                 self.assertEqual(len(studio.inspector_collections.chips), 1)
                 studio.remove_current_collection('FavSet')
                 self.assertEqual(len(studio.inspector_collections.chips), 0)
@@ -198,14 +254,21 @@ class Wave2LibAndExplorerTests(unittest.TestCase):
                 self.assertEqual(captured['tabs'], 2)
                 self.assertIn('eyes', captured['diff'])
 
+                studio.sort_order.setCurrentIndex(studio.sort_order.findData('created_desc'))
                 studio.save_browser_state()
             finally:
                 self._close_studio(studio)
 
-            # 재기동 시 정렬 기준 복원 확인
+            # 재기동 시 생성일 정렬 기준 복원 및 백그라운드 워커 적재 확인
             studio2 = self._make_studio(root)
             try:
-                self.assertEqual(studio2.sort_order.currentData(), 'rating_desc')
+                self.assertEqual(studio2.sort_order.currentData(), 'created_desc')
+                _wait(lambda: not studio2.jobs and studio2.library._sort_meta_full)
+                order2 = [
+                    Path(studio2.library.proxy.data(studio2.library.proxy.index(i, 0), Qt.ItemDataRole.UserRole)).name
+                    for i in range(studio2.library.proxy.rowCount())
+                ]
+                self.assertEqual(order2, ['b_big.png', 'a_mid.png', 'c_small.png'])
             finally:
                 self._close_studio(studio2)
 
@@ -242,20 +305,35 @@ class Wave2LibAndExplorerTests(unittest.TestCase):
                 self.assertIn('3개 항목', d.status.text())
                 self.assertNotIn('필터 결과', d.status.text())
 
-                # 메타 요약 표시 확인
-                alpha_idx = next(
-                    d.proxy.index(i, 0)
-                    for i in range(d.proxy.rowCount())
-                    if d.proxy.data(d.proxy.index(i, 0), Qt.ItemDataRole.UserRole)[1] == 'alpha.png'
-                )
-                d.view.setCurrentIndex(alpha_idx)
-                _wait(lambda: 'Steps: 25' in d.meta_summary.text())
-                self.assertFalse(d.meta_summary_row.isHidden())
+                # 메타 요약 표시 및 좁은 폭에서도 원문 전체 복사 확인
+                def find_row(name):
+                    return next(
+                        d.proxy.index(i, 0)
+                        for i in range(d.proxy.rowCount())
+                        if d.proxy.data(d.proxy.index(i, 0), Qt.ItemDataRole.UserRole)[1] == name
+                    )
 
-                # 정렬 변경 저장 및 뒤로가기 선택 복원 확인
+                alpha_idx = find_row('alpha.png')
+                d.view.setCurrentIndex(alpha_idx)
+                _wait(lambda: 'Steps: 25' in d.meta_summary.full)
+                self.assertFalse(d.meta_summary_row.isHidden())
+                # 우측 패널을 극도로 좁혀 엘라이드를 유도한 뒤 요약 복사 클릭 시 원문 전체가 복사되는지 확인
+                d.meta_summary.setFixedWidth(60)
+                app.processEvents()
+                self.assertIn('…', d.meta_summary.text())
+                d.meta_copy_button.click()
+                self.assertEqual(app.clipboard().text(), d.meta_summary.full)
+                self.assertIn('Seed: 77', app.clipboard().text())
+
+                # 정렬 변경 저장 및 뒤로가기 다중 선택 복원 확인 (정렬 후 인덱스 재조회)
                 d.sort.setCurrentIndex(3)  # 수정일 ↓
                 self.assertEqual(d.state['sort'], 3)
-                d.view.setCurrentIndex(alpha_idx)
+                alpha_idx = find_row('alpha.png')
+                beta_idx = find_row('beta.png')
+                d.view.selectionModel().clearSelection()
+                d.view.selectionModel().select(alpha_idx, QItemSelectionModel.SelectionFlag.Select)
+                d.view.selectionModel().select(beta_idx, QItemSelectionModel.SelectionFlag.Select)
+                d.view.selectionModel().setCurrentIndex(alpha_idx, QItemSelectionModel.SelectionFlag.NoUpdate)
                 d.navigate(str(child))
                 _wait(lambda: d.folder == str(child) and not d.scan_job)
                 d.travel(-1)
@@ -264,9 +342,18 @@ class Wave2LibAndExplorerTests(unittest.TestCase):
                 cur_row = d.proxy.data(d.view.currentIndex(), Qt.ItemDataRole.UserRole)
                 self.assertIsNotNone(cur_row)
                 self.assertEqual(cur_row[1], 'alpha.png')
+                selected_names = {r[1] for r in d.selected_rows()}
+                self.assertEqual(selected_names, {'alpha.png', 'beta.png'})
+
+                # 더블클릭 열기 취소 시 미등록 및 파일 탐색 모드 유지 확인
+                alpha_idx = find_row('alpha.png')
+                self.assertFalse(d.is_in_library(str(img1)))
+                with patch.object(studio, 'confirm_image_change', return_value=False):
+                    self.assertFalse(d.double_click_item(alpha_idx))
+                self.assertFalse(d.is_in_library(str(img1)))
+                self.assertEqual(studio.workspace_mode.currentIndex(), 2)
 
                 # 라이브러리 등록 배지 & 이미지 더블클릭 작업 화면 진입 확인
-                self.assertFalse(d.is_in_library(str(img1)))
                 self.assertTrue(d.double_click_item(alpha_idx))
                 _wait(lambda: not studio.jobs)
                 self.assertTrue(d.is_in_library(str(img1)))
@@ -287,6 +374,66 @@ class Wave2LibAndExplorerTests(unittest.TestCase):
                 self.assertEqual(studio2.disk_browser.sort.currentIndex(), 3)
             finally:
                 self._close_studio(studio2)
+
+    def test_disk_browser_large_folder_history_scroll_and_multi_selection_restore(self):
+        """100개 초과(Batched) 폴더에서 하단 스크롤+다중 선택 후 뒤로가기 시 스크롤과 선택이 모두 복원되는지 확인."""
+        app = _app()
+        with tempfile.TemporaryDirectory(prefix='bmk-w22-large-') as tmp:
+            root = Path(tmp)
+            folder = root / 'many'
+            child = folder / 'sub'
+            child.mkdir(parents=True)
+            base = Image.new('RGB', (16, 16), '#334455')
+            for i in range(120):
+                base.save(folder / f'img_{i:03d}.png')
+            base.save(child / 'inside.png')
+
+            studio = self._make_studio(root)
+            try:
+                studio.workspace_mode.setCurrentIndex(2)
+                d = studio.disk_browser
+                d.navigate(str(folder))
+                _wait(lambda: d.folder == str(folder) and not d.scan_job)
+                # Batched 레이아웃 완료를 유도해 하단 항목까지 스크롤
+                d.view.setLayoutMode(d.view.LayoutMode.SinglePass)
+                d.view.doItemsLayout()
+                d.view.setLayoutMode(d.view.LayoutMode.Batched)
+                app.processEvents()
+                vbar = d.view.verticalScrollBar()
+                self.assertGreater(vbar.maximum(), 100)
+                target_scroll = max(100, int(vbar.maximum() * 0.8))
+                vbar.setValue(target_scroll)
+                app.processEvents()
+                saved_scroll = vbar.value()
+                self.assertGreater(saved_scroll, 50)
+
+                targets = []
+                for name in ('img_105.png', 'img_106.png', 'img_107.png'):
+                    idx = next(
+                        d.proxy.index(i, 0)
+                        for i in range(d.proxy.rowCount())
+                        if d.proxy.data(d.proxy.index(i, 0), Qt.ItemDataRole.UserRole)[1] == name
+                    )
+                    targets.append(idx)
+                d.view.selectionModel().clearSelection()
+                for idx in targets:
+                    d.view.selectionModel().select(idx, QItemSelectionModel.SelectionFlag.Select)
+                d.view.selectionModel().setCurrentIndex(targets[0], QItemSelectionModel.SelectionFlag.NoUpdate)
+
+                d.navigate(str(child))
+                _wait(lambda: d.folder == str(child) and not d.scan_job)
+                d.travel(-1)
+                _wait(lambda: d.folder == str(folder) and not d.scan_job)
+                app.processEvents()
+                time.sleep(0.05)
+                app.processEvents()
+
+                self.assertEqual({r[1] for r in d.selected_rows()}, {'img_105.png', 'img_106.png', 'img_107.png'})
+                self.assertEqual(d.proxy.data(d.view.currentIndex(), Qt.ItemDataRole.UserRole)[1], 'img_105.png')
+                self.assertGreaterEqual(d.view.verticalScrollBar().value(), saved_scroll - 20)
+                self.assertEqual(d.view.layoutMode(), d.view.LayoutMode.Batched)
+            finally:
+                self._close_studio(studio)
 
 
 if __name__ == '__main__':
