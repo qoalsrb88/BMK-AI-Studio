@@ -244,16 +244,21 @@ def backup_folder(folder, destination):
         i += 1
     count = 0
     folder_resolved = folder.resolve()
+
+    def in_root(candidate):
+        try:
+            candidate.resolve().relative_to(folder_resolved)
+            return True
+        except (OSError, ValueError):
+            return False
+
     with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as archive:
         for current, dirs, names in os.walk(folder):
-            dirs[:] = sorted(d for d in dirs if not (Path(current) / d).is_symlink())
+            dirs[:] = sorted(d for d in dirs if not (Path(current) / d).is_symlink() and in_root(Path(current) / d))
             for name in sorted(names):
                 if Path(name).suffix.lower() in ('.json', '.txt'):
                     path = Path(current) / name
-                    try:
-                        if path.is_symlink():
-                            path.resolve().relative_to(folder_resolved)
-                    except (OSError, ValueError):
+                    if not in_root(path):
                         continue
                     archive.write(path, path.relative_to(folder).as_posix())
                     count += 1
@@ -460,10 +465,12 @@ class NoteFolderSync:
                     continue
                 try:
                     if entry.is_dir(follow_symlinks=False):
+                        if not within_root(entry.path):
+                            continue
                         dirs.append(entry)
                         continue
                     if not is_top and name.lower().endswith('.json') and entry.is_file(follow_symlinks=True):
-                        if entry.is_symlink() and not within_root(entry.path):
+                        if not within_root(entry.path):
                             rel_link = f'{rel_prefix}/{name}'
                             if blocked_links is not None:
                                 blocked_links[path_key(rel_link)] = rel_link
@@ -1097,8 +1104,13 @@ class NoteFolderSync:
         return moved
 
     def to_trash(self, path, check=None):
-        trash = self.root / '.trash'
+        trash = self.abs('.trash')
         trash.mkdir(exist_ok=True)
+        # .trash 자체가 외부 정션·링크로 대체된 경우 이동을 차단합니다.
+        try:
+            trash.resolve().relative_to(self.root.resolve())
+        except (OSError, ValueError):
+            raise NoteSyncError('동기화 폴더 밖의 .trash 경로로는 파일을 옮기지 않습니다.')
         base = time.strftime('%Y%m%d_%H%M%S') + '_' + path.name
 
         def move():
