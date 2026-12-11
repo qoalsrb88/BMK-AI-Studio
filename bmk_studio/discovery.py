@@ -38,6 +38,8 @@ def timeline(database,kind,cancelled=lambda:False):
     with closing(connect_db(database,wal=False)) as db:
         db.set_progress_handler(lambda:int(cancelled()),1000)
         try:
+            # 단일 읽기 트랜잭션으로 동기화·미동기화 조회가 같은 DB 스냅샷을 보도록 고정합니다.
+            db.execute('BEGIN')
             if has_image_index_meta(db):
                 if kind=='generated':
                     for month,cnt in db.execute(
@@ -84,6 +86,8 @@ def timeline(database,kind,cancelled=lambda:False):
                     else:missing+=1
         except sqlite3.OperationalError:
             if not cancelled():raise
+        finally:
+            if db.in_transaction:db.rollback()
     return sorted(counts.items(),reverse=True),missing
 
 def _collect_completion_words(counts,text,needle):
@@ -99,31 +103,43 @@ def completions(database,prefix,scope='all',cancelled=lambda:False):
     with closing(connect_db(database,wal=False)) as db:
         db.set_progress_handler(lambda:int(cancelled()),1000)
         try:
+            # 단일 읽기 트랜잭션으로 백필 도중 누락/중복 없이 같은 DB 스냅샷을 조회합니다.
+            db.execute('BEGIN')
             if has_image_index_meta(db):
                 use_fts=has_image_fts(db) and len(needle)>=3 and '\x00' not in needle
                 if scope in ('filename','positive','negative'):
                     col=scope
                     if use_fts:
                         fts_q=fts_match_query([needle],col)
-                        rows=db.execute(
-                            f'SELECT m.{col} FROM image_fts f '
-                            'JOIN image_index_meta m ON m.id=f.rowid '
-                            'JOIN image_index i ON i.path=m.path AND i.stamp IS m.stamp '
-                            'WHERE image_fts MATCH ? '
-                            'AND i.path NOT IN (SELECT path FROM library_hidden)',
-                            (fts_q,),
+                        queries=(
+                            (
+                                f'SELECT m.{col} FROM image_fts f '
+                                'JOIN image_index_meta m ON m.id=f.rowid '
+                                'JOIN image_index i ON i.path=m.path AND i.stamp IS m.stamp '
+                                'WHERE image_fts MATCH ? AND m.fts_dirty=0 '
+                                'AND i.path NOT IN (SELECT path FROM library_hidden)',
+                                (fts_q,),
+                            ),
+                            (
+                                f'SELECT m.{col} FROM image_index i '
+                                'JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                                f'WHERE m.fts_dirty<>0 AND instr(m.{col},?)>0 '
+                                'AND i.path NOT IN (SELECT path FROM library_hidden)',
+                                (needle,),
+                            ),
                         )
                     else:
-                        rows=db.execute(
+                        queries=((
                             f'SELECT m.{col} FROM image_index i '
                             'JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
                             f'WHERE instr(m.{col},?)>0 '
                             'AND i.path NOT IN (SELECT path FROM library_hidden)',
                             (needle,),
-                        )
-                    for (text,) in rows:
-                        if cancelled():return []
-                        _collect_completion_words(counts,text or '',needle)
+                        ),)
+                    for sql,params in queries:
+                        for (text,) in db.execute(sql,params):
+                            if cancelled():return []
+                            _collect_completion_words(counts,text or '',needle)
                 elif scope=='work':
                     if use_fts:
                         fts_q=fts_match_query([needle],'work')
@@ -258,6 +274,8 @@ def completions(database,prefix,scope='all',cancelled=lambda:False):
         except sqlite3.OperationalError:
             if cancelled():return []
             raise
+        finally:
+            if db.in_transaction:db.rollback()
     return [head+word for word,count in sorted(counts.items(),key=lambda item:(-item[1],item[0]))[:20]]
 
 def visual_signature(image):

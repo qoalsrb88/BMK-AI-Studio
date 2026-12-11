@@ -78,7 +78,10 @@ class SearchJob(QThread):
             db.create_function('stamp_ge_ns',2,_stamp_ge_ns)
             db.execute('CREATE TEMP TABLE refs(path TEXT PRIMARY KEY,title TEXT)')
             db.executemany('INSERT OR IGNORE INTO refs VALUES(?,?)',self.references)
+            db.commit()
 
+            # 명시적 읽기 트랜잭션으로 백그라운드 백필 도중에도 모든 조회가 동일 스냅샷을 보도록 고정합니다.
+            db.execute('BEGIN')
             has_meta=has_image_index_meta(db)
             has_any_meta=has_meta and db.execute('SELECT 1 FROM image_index_meta LIMIT 1').fetchone() is not None
             all_synced=False
@@ -136,11 +139,10 @@ class SearchJob(QThread):
                             'LEFT JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
                             'WHERE m.path IS NULL'
                         )
-                    if words and scope in ('all','work','tags'):
-                        db.execute(
-                            'INSERT OR IGNORE INTO fts_candidates(path) '
-                            'SELECT path FROM image_index_meta WHERE fts_dirty<>0'
-                        )
+                    db.execute(
+                        'INSERT OR IGNORE INTO fts_candidates(path) '
+                        'SELECT path FROM image_index_meta WHERE fts_dirty<>0'
+                    )
                     if words and scope=='all':
                         db.execute(
                             'INSERT OR IGNORE INTO fts_candidates(path) '
@@ -256,7 +258,9 @@ class SearchJob(QThread):
             if not self.isInterruptionRequested():self.result.emit((self.generation,matches))
         except sqlite3.OperationalError as exc:
             if not self.isInterruptionRequested():self.failed.emit(str(exc))
-        finally:db.close()
+        finally:
+            if db.in_transaction:db.rollback()
+            db.close()
 
 class SearchExtras(OrderedDict):
     """Compatibility cache for the active work/tag callbacks, bounded to 128 paths."""

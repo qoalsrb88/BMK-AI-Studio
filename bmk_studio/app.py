@@ -246,22 +246,21 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.restoring_documents=False;self.save_documents();self.enforce_note_tab_limit()
         self.recovery_timer=QTimer(self);self.recovery_timer.setInterval(10000);self.recovery_timer.timeout.connect(self.auto_checkpoint);self.recovery_timer.start()
         self.initialize_workspace();self.restore_main_workspace();self.init_note_sync()
-        if self.store.needs_tag_search():
+        need_tags=self.store.needs_tag_search()
+        need_meta=self.store.needs_image_index_meta_backfill()
+        if need_tags or need_meta:
             root=self.store.root
-            def migrate_search():
+            def migrate_search_indexes(job):
                 store=Store(root)
-                try:return store.backfill_tag_search()
+                try:
+                    tag_count=store.backfill_tag_search() if need_tags else 0
+                    meta_count=store.backfill_image_index_meta(batch_size=256,cancelled=job.isInterruptionRequested) if need_meta else 0
+                    return (tag_count,meta_count)
                 finally:store.db.close()
-            def search_ready(count):
-                self.search_extra.clear();self.library.refresh_query()
-            self.task(migrate_search,search_ready)
-        if self.store.needs_image_index_meta_backfill():
-            root=self.store.root
-            def migrate_index_meta(job):
-                store=Store(root)
-                try:return store.backfill_image_index_meta(batch_size=256,cancelled=job.isInterruptionRequested)
-                finally:store.db.close()
-            self.run_discovery('검색 색인 최적화',migrate_index_meta,lambda count:None)
+            def search_indexes_ready(counts):
+                if counts[0]:
+                    self.search_extra.clear();self.library.refresh_query()
+            self.run_discovery('검색 색인 최적화',migrate_search_indexes,search_indexes_ready)
         self.statusBar().showMessage('이미지·폴더를 드롭하거나 Ctrl+O로 시작하세요. 원본 파일은 수정하지 않습니다.')
 
     def prompt_header(self,label,editor):

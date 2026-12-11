@@ -569,6 +569,84 @@ class Wave3SearchIndexTests(unittest.TestCase):
         t_info = inspect_image(trailing_apng)
         self.assertEqual(t_info['positive'], 'apng_trailing_prompt')
 
+    def test_fts_disabled_to_enabled_transition_never_drops_rows(self):
+        """FTS 미지원 환경에서 저장한 메타(fts_dirty=1)를 FTS 지원 환경에서 열어도 백필 전·후 모두 검색되는지 검증."""
+        store = Store(self.root)
+        db_path = store.root / 'library.sqlite3'
+        try:
+            # FTS 없는 환경 시뮬레이션: image_fts와 삭제 트리거 제거 후 색인 저장
+            with store.db:
+                store.db.execute('DROP TRIGGER IF EXISTS trg_image_index_meta_ad')
+                store.db.execute('DROP TABLE IF EXISTS image_fts')
+            p1, st1 = self._index_sample(store, 'nofts.png', {'positive': 'mountain forest snow', 'size': [128, 128]})
+            # FTS 없이 저장된 행은 fts_dirty=1 유지, save_asset도 크래시 없이 성공
+            self.assertEqual(store.db.execute('SELECT fts_dirty FROM image_index_meta WHERE path=?', (p1,)).fetchone()[0], 1)
+            store.save_asset(p1, {}, 'mountain draft', '', '')
+        finally:
+            store.db.close()
+
+        # FTS 지원 환경에서 다시 열면 빈 image_fts가 생성되지만 fts_dirty=1 덕분에 백필 전에도 검색 누락 0건
+        reopened = Store(self.root)
+        try:
+            refs = [(p1, 'nofts.png')]
+            self.assertTrue(reopened.needs_image_index_meta_backfill())
+            self.assertEqual(_run_search(db_path, refs, 'forest', {'scope': 'positive'}), {p1})
+            self.assertIn('forest', discovery.completions(db_path, 'for', 'positive'))
+
+            # 백필 후 fts_dirty=0, image_fts에 정상 색인됨
+            self.assertEqual(reopened.backfill_image_index_meta(), 1)
+            self.assertFalse(reopened.needs_image_index_meta_backfill())
+            self.assertEqual(reopened.db.execute('SELECT fts_dirty FROM image_index_meta WHERE path=?', (p1,)).fetchone()[0], 0)
+            self.assertEqual(_run_search(db_path, refs, 'forest', {'scope': 'positive'}), {p1})
+        finally:
+            reopened.db.close()
+
+    def test_timeline_and_completions_snapshot_consistent_during_backfill(self):
+        """백필이 1차·2차 쿼리 사이에 커밋돼도 timeline/completions가 단일 스냅샷으로 260건 전체를 집계하는지 검증."""
+        db_path = self.root / 'library.sqlite3'
+        legacy = sqlite3.connect(db_path)
+        legacy.executescript(schema.ORGANIZE_SCHEMA + schema.DISCOVERY_SCHEMA + schema.CORE_SCHEMA + schema.INDEX_SCHEMA)
+        legacy.execute('PRAGMA user_version = 3')
+        now_ns = int(time.time() * 1e9)
+        rows = [
+            (
+                str(self.root / f'snap_{i:03d}.png'),
+                f'{now_ns}:100',
+                (f'snap_{i:03d}.png\n' + json.dumps({'positive': f'snaptoken_{i:03d}', 'size': [64, 64], 'raw': {'Creation Time': '2026-05-10'}})).casefold(),
+                b'',
+            )
+            for i in range(260)
+        ]
+        with legacy:
+            legacy.executemany('INSERT INTO image_index VALUES(?,?,?,?)', rows)
+        legacy.close()
+
+        store = Store(self.root)
+        try:
+            self.assertEqual(store.db.execute('SELECT COUNT(*) FROM image_index_meta').fetchone()[0], 200)
+            # timeline 첫 쿼리 후, 미동기화 폴백 쿼리 직전에 별도 연결이 나머지 60건을 백필 커밋하는 레이스 강제 주입
+            triggered = {'done': False}
+            real_connect = discovery.connect_db
+
+            class RaceConn:
+                def __init__(self, inner):
+                    self._inner = inner
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+                def execute(self, sql, *args, **kwargs):
+                    if 'WHERE m.path IS NULL' in sql and not triggered['done']:
+                        triggered['done'] = True
+                        store.backfill_image_index_meta()
+                    return self._inner.execute(sql, *args, **kwargs)
+
+            with patch('bmk_studio.discovery.connect_db', side_effect=lambda *a, **kw: RaceConn(real_connect(*a, **kw))):
+                months, missing = discovery.timeline(db_path, 'generated')
+            self.assertTrue(triggered['done'])
+            # 스냅샷 고정이 없으면 200건만 나와야 하지만, BEGIN 스냅샷으로 260건 전체 일치
+            self.assertEqual((months, missing), ([('2026-05', 260)], 0))
+        finally:
+            store.db.close()
+
 
 if __name__ == '__main__':
     unittest.main()

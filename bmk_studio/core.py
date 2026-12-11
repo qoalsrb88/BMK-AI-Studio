@@ -149,7 +149,11 @@ class Store:
         try:
             self.db.executescript(FTS_SCHEMA)
         except sqlite3.OperationalError:
-            pass
+            # FTS5 미지원 환경에서 기존 DB의 FTS 삭제 트리거가 일반 쓰기를 막지 않도록 정리합니다.
+            try:
+                self.db.execute('DROP TRIGGER IF EXISTS trg_image_index_meta_ad')
+            except sqlite3.OperationalError:
+                pass
         version = self.db.execute('PRAGMA user_version').fetchone()[0]
         if version < SCHEMA_VERSION:
             # 소규모 DB는 기동 시 즉시 완료하고, 대규모 DB는 창 표시를 막지 않도록 백그라운드에서 이어서 백필합니다.
@@ -427,7 +431,7 @@ class Store:
             'WHERE m.path IS NULL LIMIT 1'
         ).fetchone() is not None:
             return True
-        if self.db.execute(
+        if has_image_fts(self.db) and self.db.execute(
             'SELECT 1 FROM image_index_meta WHERE fts_dirty <> 0 LIMIT 1'
         ).fetchone() is not None:
             return True
@@ -436,56 +440,72 @@ class Store:
         ).fetchone() is not None
 
     def backfill_image_index_meta(self, *, batch_size=256, max_rows=None, cancelled=None):
-        """기존 image_index 행을 rowid 배치 단위로 스트리밍 백필·정합화합니다(중단·재개 가능)."""
+        """기존 image_index 행을 BEGIN IMMEDIATE 배치 단위로 스트리밍 백필·정합화합니다(중단·재개 가능)."""
         if not has_image_index_meta(self.db):
             return 0
         batch_size = max(1, int(batch_size))
         if cancelled and cancelled():
             return 0
+        fts_ready = has_image_fts(self.db)
         if self.db.execute(
             'SELECT 1 FROM image_index_meta WHERE path NOT IN (SELECT path FROM image_index) LIMIT 1'
         ).fetchone() is not None:
             with self.db:
                 self.db.execute('DELETE FROM image_index_meta WHERE path NOT IN (SELECT path FROM image_index)')
+        if fts_ready:
+            # FTS 미지원 환경에서 삭제된 행의 잔존 FTS 엔트리를 정리합니다.
+            if self.db.execute(
+                'SELECT 1 FROM image_fts WHERE rowid NOT IN (SELECT id FROM image_index_meta) LIMIT 1'
+            ).fetchone() is not None:
+                with self.db:
+                    self.db.execute('DELETE FROM image_fts WHERE rowid NOT IN (SELECT id FROM image_index_meta)')
         processed = 0
         last_rowid = 0
+        where_extra = '(m.path IS NULL OR m.fts_dirty <> 0)' if fts_ready else 'm.path IS NULL'
         while True:
             if cancelled and cancelled():
                 break
             limit = batch_size if max_rows is None else min(batch_size, max_rows - processed)
             if limit <= 0:
                 break
-            rows = self.db.execute(
-                'SELECT i.rowid, i.path, i.stamp, i.searchable '
-                'FROM image_index i '
-                'LEFT JOIN image_index_meta m ON m.path = i.path AND m.stamp IS i.stamp '
-                'WHERE i.rowid > ? AND (m.path IS NULL OR m.fts_dirty <> 0) '
-                'ORDER BY i.rowid LIMIT ?',
-                (last_rowid, limit),
-            ).fetchall()
-            if not rows:
-                break
-            last_rowid = rows[-1][0]
-            paths = [r[1] for r in rows]
-            placeholders = ','.join('?' for _ in paths)
-            assets_map = {}
-            for p, draft, neg, memo in self.db.execute(
-                f'SELECT path, draft, negative, memo FROM assets WHERE path IN ({placeholders})',
-                paths,
-            ):
-                assets_map[p] = '\n'.join(v or '' for v in (draft, neg, memo)).casefold()
-            tags_map = {}
-            for p, st, txt in self.db.execute(
-                f'SELECT path, stamp, text FROM tag_search WHERE path IN ({placeholders})',
-                paths,
-            ):
-                tags_map[p] = (st, (txt or '').casefold())
-            with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            try:
+                rows = self.db.execute(
+                    'SELECT i.rowid, i.path, i.stamp, i.searchable '
+                    'FROM image_index i '
+                    'LEFT JOIN image_index_meta m ON m.path = i.path AND m.stamp IS i.stamp '
+                    f'WHERE i.rowid > ? AND {where_extra} '
+                    'ORDER BY i.rowid LIMIT ?',
+                    (last_rowid, limit),
+                ).fetchall()
+                if not rows:
+                    self.db.rollback()
+                    break
+                last_rowid = rows[-1][0]
+                paths = [r[1] for r in rows]
+                placeholders = ','.join('?' for _ in paths)
+                assets_map = {}
+                for p, draft, neg, memo in self.db.execute(
+                    f'SELECT path, draft, negative, memo FROM assets WHERE path IN ({placeholders})',
+                    paths,
+                ):
+                    assets_map[p] = '\n'.join(v or '' for v in (draft, neg, memo)).casefold()
+                tags_map = {}
+                for p, st, txt in self.db.execute(
+                    f'SELECT path, stamp, text FROM tag_search WHERE path IN ({placeholders})',
+                    paths,
+                ):
+                    tags_map[p] = (st, (txt or '').casefold())
                 for _rowid, p, stamp, searchable in rows:
                     work = assets_map.get(p, '')
                     t_entry = tags_map.get(p)
                     tags = t_entry[1] if (t_entry is not None and t_entry[0] == stamp) else ''
-                    sync_image_index_meta(self.db, p, stamp, searchable, work=work, tags=tags)
+                    sync_image_index_meta(self.db, p, stamp, searchable, work=work, tags=tags, fts_available=fts_ready)
+                self.db.commit()
+            except BaseException:
+                if self.db.in_transaction:
+                    self.db.rollback()
+                raise
             processed += len(rows)
             if len(rows) < limit:
                 break
@@ -568,9 +588,16 @@ def has_image_index_meta(db):
 
 
 def has_image_fts(db):
-    return db.execute(
+    """현재 SQLite 연결에서 image_fts(FTS5/trigram)를 실제로 읽고 쓸 수 있는지 확인합니다."""
+    if db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='image_fts'"
-    ).fetchone() is not None
+    ).fetchone() is None:
+        return False
+    try:
+        db.execute('SELECT rowid FROM image_fts LIMIT 0')
+        return True
+    except sqlite3.OperationalError:
+        return False
 
 
 def fts_match_query(words, column=None):
@@ -643,36 +670,39 @@ def _load_fts_extras(db, path, stamp):
     return work, tags
 
 
-def sync_image_index_meta(db, path, stamp, searchable, *, work=None, tags=None):
+def sync_image_index_meta(db, path, stamp, searchable, *, work=None, tags=None, fts_available=None):
     """image_index 행의 파생 메타(image_index_meta)와 FTS5(image_fts)를 동기화합니다."""
     if not has_image_index_meta(db):
         return
     path_str = str(path)
     meta = extract_index_meta(path_str, stamp, searchable)
+    fts_ready = has_image_fts(db) if fts_available is None else bool(fts_available)
+    # FTS를 쓸 수 없는 환경에서 저장한 메타는 fts_dirty=1로 남겨, FTS 지원 환경 전환 시 자동 백필·폴백되도록 합니다.
+    dirty_flag = 0 if fts_ready else 1
+    db.execute(
+        'INSERT INTO image_index_meta('
+        'path, stamp, filename, positive, negative, source, models, '
+        'pixels, aspect, generated_date, mtime_ns, has_full_fts, fts_dirty'
+        ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) '
+        'ON CONFLICT(path) DO UPDATE SET '
+        'stamp=excluded.stamp, filename=excluded.filename, positive=excluded.positive, '
+        'negative=excluded.negative, source=excluded.source, models=excluded.models, '
+        'pixels=excluded.pixels, aspect=excluded.aspect, generated_date=excluded.generated_date, '
+        'mtime_ns=excluded.mtime_ns, has_full_fts=excluded.has_full_fts, fts_dirty=excluded.fts_dirty',
+        (
+            path_str, stamp, meta['filename'], meta['positive'], meta['negative'],
+            meta['source'], meta['models'], meta['pixels'], meta['aspect'],
+            meta['generated_date'], meta['mtime_ns'], meta['has_full_fts'], dirty_flag,
+        ),
+    )
+    if not fts_ready:
+        return
     if work is None or tags is None:
         loaded_work, loaded_tags = _load_fts_extras(db, path_str, stamp)
         if work is None:
             work = loaded_work
         if tags is None:
             tags = loaded_tags
-    db.execute(
-        'INSERT INTO image_index_meta('
-        'path, stamp, filename, positive, negative, source, models, '
-        'pixels, aspect, generated_date, mtime_ns, has_full_fts, fts_dirty'
-        ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0) '
-        'ON CONFLICT(path) DO UPDATE SET '
-        'stamp=excluded.stamp, filename=excluded.filename, positive=excluded.positive, '
-        'negative=excluded.negative, source=excluded.source, models=excluded.models, '
-        'pixels=excluded.pixels, aspect=excluded.aspect, generated_date=excluded.generated_date, '
-        'mtime_ns=excluded.mtime_ns, has_full_fts=excluded.has_full_fts, fts_dirty=0',
-        (
-            path_str, stamp, meta['filename'], meta['positive'], meta['negative'],
-            meta['source'], meta['models'], meta['pixels'], meta['aspect'],
-            meta['generated_date'], meta['mtime_ns'], meta['has_full_fts'],
-        ),
-    )
-    if not has_image_fts(db):
-        return
     row = db.execute('SELECT id FROM image_index_meta WHERE path=?', (path_str,)).fetchone()
     if row is None:
         return
@@ -702,6 +732,8 @@ def sync_image_fts_extras(db, path):
     if row is None or row[1] != row[2]:
         return False
     row_id, stamp = row[0], row[1]
+    if db.execute('SELECT 1 FROM image_fts WHERE rowid=?', (row_id,)).fetchone() is None:
+        return False
     work, tags = _load_fts_extras(db, path_str, stamp)
     db.execute('UPDATE image_fts SET work=?, tags=? WHERE rowid=?', (work, tags, row_id))
     db.execute('UPDATE image_index_meta SET fts_dirty=0 WHERE id=?', (row_id,))
