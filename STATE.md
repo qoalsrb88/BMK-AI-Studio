@@ -1,19 +1,21 @@
 # 현재 작업 상태 (Working Memory — 덮어쓰기 전용, ≤ 100줄)
 
-- **갱신:** 2026-12-11 · **브랜치/기준:** `main` (Wave 0 반영 완료, 공개 배포판 `v0.9.18` + 미배포 안정화 4건 누적)
-- **현재 단계:** Wave 0 완료 → Wave 1 (즉효 성능·고DPI·치명 UX·단축키·패키징 슬림화) 착수 준비
+- **갱신:** 2026-12-11 · **브랜치/기준:** `main` (Wave 0 + Wave 1-1 반영 완료, 공개 배포판 `v0.9.18` + 미배포 개선 누적)
+- **현재 단계:** Wave 1 진행 중 (1-1 완료 → 다음: 1-2 고DPI·치명 UX 버그 수정)
 
-## 방금 끝난 일 (Wave 0 전체 완료)
-- **0-1. 3-Tier 구축:** `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `STATE.md`, `docs/decisions.md`, `docs/archive/README.md` 구성, `.gitignore`/`scripts/check_repository.py`/`.claude/orchestra.json` 동기화, `docs/HANDOFF.md`·`USAGE.md`·`DEVELOPMENT.md` 중복·드리프트 정리.
-- **0-2. 로컬 잔재 정리:** 미추적 구버전 문서 8개와 루트 `third_party_licenses/` 폴더를 `H:\_삭제대기`로 안전 이동.
-- **0-3. 레거시 21개 제거:** 비공개 로그인·서명·자동설치 14개 + 레거시 테스트·`release_gate.py` 5개 + 미사용 vendor 2개 제거, `updates.py` EXE 누출 분기 차단, `check_repository.py` 미스테이지 삭제 크래시 수정.
-- **0-4. 시각 검증·샘플 도구:** `scripts/capture_ui.py`(라이트/다크·최소창·고DPI 100/125/150%, 60장 베이스라인 확인) 및 `scripts/seed_dev_profile.py`(실사용 차단 가드·멱등성 검증) 추가.
-- **0-5. 구조 기반 리팩토링 (3계열 교차 리뷰 완료):** `bmk_studio/schema.py`·`ui_helpers.py`·`viewer.py` 분리로 순환 import 해소, `library.sqlite3` `PRAGMA user_version=1` 도입, `QSettings` 프로필 격리 복구(실사용 최초 1회 SQLite 이관 + `local-settings.json` 비-객체 방어).
+## 방금 끝난 일 (Wave 1-1 완료 · 3계열 교차 리뷰 2차 "발견 없음")
+- **기동 속도 49.6% 단축(585.4ms→295.2ms, offscreen 중앙값):** `configure_app` offscreen 전용 폰트 등록, `apply_theme` 동일 테마 중복 적용 스킵 + `build()` 선행 테마 적용, 중복 `refresh_notes()` 제거 및 `note_headers()`/`note_categories()` 경량 조회, PyInstaller 정적 분석 호환 지연 로더(`_LAZY_LOADERS`)·`core`/`color`/`tagger`/`library`/`viewer`/`discovery`/`large_thumbnails` 지연 import(기동 시 `numpy`·`PIL`·`urllib` 등 미로드).
+- **SQLite PRAGMA + 보조 인덱스 5종(`SCHEMA_VERSION=2`):** `connect_db` 공통 PRAGMA(`busy_timeout=5000`, `temp_store=MEMORY`, `cache_size=-16000`, 실제 WAL 확인 시 `synchronous=NORMAL`) 및 보조 인덱스 5종(`idx_history_note_id`, `idx_notes_title`, `idx_note_meta_archived_category`, `idx_large_thumbnails_used`, `idx_collection_items_path`) 도입·v1 자동 마이그레이션.
+- **UI 상시 부하·디스크 탐색·일괄 삽입:** `ThumbnailPages` 캐시 히트 DB 재연결 제거(`_path_page` 역인덱스, 640히트 1511ms→1.1ms), `disk_browser` 바이트 추적 기반 256 MiB 엄격 정리(`os.scandir`)·LIFO 큐·온디맨드 타이머·`DiskModel` Python Timsort+`DiskProxy` 캐시(5k 정렬/필터 121.8ms→19.9ms), `workspace` 500ms 상시 타이머 유휴 정지·`TrackedJobs`·`favorite_ratings` 메모리 조회, `add_paths` 단일 `beginInsertRows`/`reveal_paths` 일괄 처리.
+- **검증:** `tests/test_wave1_perf.py` 6종 회귀 테스트 추가, 전체 단위·Qt 스모크 26종·저장소 정책 통과, 라이트/다크 오프스크린 UI 캡처 6장 시각 확인.
+
+## 직전 완료 요약 (Wave 0)
+- 3-Tier 구축(`AGENTS.md`·`STATE.md`·`docs/decisions.md`), 로컬 잔재 `_삭제대기` 이동, 레거시 21개 제거, `scripts/capture_ui.py`·`seed_dev_profile.py` 추가, `schema.py`·`ui_helpers.py`·`viewer.py` 분리 및 `QSettings` 격리 복구.
 
 ## 마스터 로드맵 & 바로 할 다음 작업 (우선순위 순)
-- **Wave 1 (다음 — 소스·개발 프로필 검증 누적):**
-  1. 즉효 성능 개선: 기동 속도 40~60% 단축(offscreen 전용 폰트·중복 테마/노트 리빌드 제거·지연 import), SQLite PRAGMA+보조 인덱스 5종, `ThumbnailPages` 캐시 히트 DB 재연결 제거, `disk_browser` 캐시 `glob`/LIFO/`DiskProxy` 캐시, `workspace` 500ms 타이머, `add_paths` 일괄 삽입. *(※ `core.py`·디스크 탐색 교차 리뷰)*
-  2. 고DPI(125%/150%)·치명 UX 버그 수정: 최소 창 760px 완화, 대형 다이얼로그 9개 클램핑, `hints.py`/`QProgressBar`/`open_saved_note`/`ChipRow`/`pixmap()` DPR/필름스트립 동적 높이 수정 + 오프스크린 전/후 시각 비교.
+- **Wave 1 (진행 중 — 소스·개발 프로필 검증 누적):**
+  1. ~~즉효 성능 개선~~ *(완료)*
+  2. **다음 — 고DPI(125%/150%)·치명 UX 버그 수정:** 최소 창 760px 완화, 대형 다이얼로그 9개 클램핑, `hints.py`/`QProgressBar`/`open_saved_note`/`ChipRow`/`pixmap()` DPR/필름스트립 동적 높이 수정 + 오프스크린 전/후 시각 비교.
   3. 핵심 단축키 일관화(`Ctrl+F`·`Ctrl+1/2/3`·`0~5`/`F`·`Ctrl+Z`·뷰어 줌) + `use_original` Undo 보존 + 검색 깜빡임·`StitchDialog` 줌 리셋 제거 + `ResizeDialog` 비율 잠금 + 내보내기 폴더 기억.
   4. 패키징 안전 슬림화(~30–42 MiB 절감 → 2 GiB 여유 ~50–60 MiB) + 로컬 `validation-0.9.18/` 릴리스 스크립트 8개 `scripts/` 통합.
 - **Wave 2 (대형 마일스톤 묶음 — EXE 배포 검토 시점):** 5개 영역 핵심 워크플로 고도화(동기화 충돌 Diff, 노트 본문 찾기/바꾸기·정렬·드래그·LoRA 편집·폴링 해시 캐시, 라이브러리 정렬/즉시 A-B Diff, 파일 탐색 개선, `MaskCanvas` 팬/커서/레이어 분리, `ToneDialog` 캐싱, Undo/Redo).
