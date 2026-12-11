@@ -1049,8 +1049,69 @@ def unique_path(folder, stem, suffix='.png'):
         i += 1
     return path
 
-def save_derived(image, destination, record):
+_EXPORT_FORMATS = {
+    'PNG': ('PNG', '.png'),
+    'WEBP': ('WEBP', '.webp'),
+    'JPEG': ('JPEG', '.jpg'),
+    'JPG': ('JPEG', '.jpg'),
+}
+
+
+def normalize_export_format(fmt=None, path=None):
+    """내보내기 포맷과 표준 확장자를 정규화합니다(PNG/WEBP/JPEG)."""
+    if fmt:
+        key = str(fmt).strip().upper()
+        if key in _EXPORT_FORMATS:
+            return _EXPORT_FORMATS[key]
+        raise ValueError(f'지원하지 않는 내보내기 포맷입니다: {fmt}')
+    if path is not None:
+        ext = Path(path).suffix.lower()
+        if ext == '.webp':
+            return ('WEBP', '.webp')
+        if ext in ('.jpg', '.jpeg'):
+            return ('JPEG', '.jpg')
+    return ('PNG', '.png')
+
+
+def save_derived(image, destination, record, *, image_format=None, quality=92, lossless=False):
+    fmt, default_ext = normalize_export_format(image_format, destination if image_format is None else None)
+    quality = max(1, min(100, int(quality)))
     destination = Path(destination)
+    if fmt == 'PNG' and destination.suffix.lower() != '.png':
+        destination = destination.with_suffix('.png')
+    elif fmt == 'WEBP' and destination.suffix.lower() != '.webp':
+        destination = destination.with_suffix('.webp')
+    elif fmt == 'JPEG' and destination.suffix.lower() not in ('.jpg', '.jpeg'):
+        destination = destination.with_suffix(default_ext)
+    to_save = image
+    save_kwargs = {'format': fmt}
+    icc = image.info.get('icc_profile') if isinstance(getattr(image, 'info', None), dict) else None
+    if icc:
+        save_kwargs['icc_profile'] = icc
+    if fmt == 'WEBP':
+        save_kwargs['quality'] = quality
+        if lossless:
+            save_kwargs['lossless'] = True
+        else:
+            save_kwargs['method'] = 4
+    elif fmt == 'JPEG':
+        from PIL import Image
+        if to_save.mode in ('RGBA', 'LA', 'PA') or ('transparency' in getattr(to_save, 'info', {})):
+            rgba = to_save.convert('RGBA')
+            bg = Image.new('RGBA', rgba.size, (255, 255, 255, 255))
+            bg.alpha_composite(rgba)
+            to_save = bg.convert('RGB')
+        elif to_save.mode != 'RGB':
+            to_save = to_save.convert('RGB')
+        save_kwargs['quality'] = quality
+        save_kwargs['subsampling'] = 0 if quality >= 90 else 2
+        save_kwargs['optimize'] = True
+    out_record = dict(record) if isinstance(record, dict) else record
+    if isinstance(out_record, dict) and fmt != 'PNG':
+        out_record.setdefault('export_format', fmt)
+        out_record.setdefault('export_quality', quality)
+        if fmt == 'WEBP':
+            out_record.setdefault('export_lossless', bool(lossless))
     base=destination;counter=1
     while True:
         sidecar=Path(str(destination)+'.bmk.json')
@@ -1064,7 +1125,7 @@ def save_derived(image, destination, record):
                 output.close();destination.unlink();continue
             try:
                 with output,metadata:
-                    image.save(output,format='PNG');metadata.write(json_text(record))
+                    to_save.save(output,**save_kwargs);metadata.write(json_text(out_record))
             except Exception:
                 destination.unlink(missing_ok=True);sidecar.unlink(missing_ok=True);raise
         except Exception:

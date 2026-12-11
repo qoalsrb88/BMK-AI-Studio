@@ -2,9 +2,9 @@
 import os,io,hashlib,time
 from pathlib import Path
 from collections import OrderedDict
-from PySide6.QtCore import Qt,QAbstractListModel,QModelIndex,QSize,QSortFilterProxyModel,QTimer,QItemSelection,QItemSelectionModel
+from PySide6.QtCore import Qt,QAbstractListModel,QModelIndex,QSize,QSortFilterProxyModel,QTimer,QItemSelection,QItemSelectionModel,QStringListModel,Signal
 from PySide6.QtGui import QPixmap,QIcon,QColor,QAction,QKeySequence
-from PySide6.QtWidgets import (QWidget,QVBoxLayout,QLineEdit,QComboBox,QLabel,QListView,QAbstractItemView,QSplitter,QPlainTextEdit,QFileDialog,QSlider,QTabWidget,QStyle,QMenu)
+from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLineEdit,QComboBox,QLabel,QListView,QAbstractItemView,QSplitter,QPlainTextEdit,QFileDialog,QSlider,QTabWidget,QStyle,QMenu,QCompleter,QPushButton)
 from .core import EXTENSIONS,load_image,inspect_image,json_text,file_stamp
 from .metadata import format_key_params_summary
 from .workspace import line,action,bar
@@ -13,6 +13,115 @@ from .prompt_highlight import PromptEdit
 from .cards import caption_height
 from .explorer_navigation import ExplorerView,NavigationPane
 from . import shell_actions
+
+
+def breadcrumb_segments(folder):
+    """폴더 경로를 클릭 가능한 (표시 이름, 전체 경로) 세그먼트 목록으로 분해합니다."""
+    if not folder:
+        return []
+    p=Path(folder)
+    parts=p.parts
+    if not parts:
+        return []
+    segments=[]
+    acc=Path(parts[0])
+    segments.append((parts[0],str(acc)))
+    for part in parts[1:]:
+        acc=acc/part
+        segments.append((part,str(acc)))
+    return segments
+
+
+def folder_completions(prefix,limit=100,scan_cap=300):
+    """주소창 입력 접두사에 일치하는 하위 폴더 경로 목록을 빠르게 반환합니다(UNC 네트워크 경로 제외)."""
+    text=(prefix or '').strip().strip('"')
+    if not text or text.startswith(('\\\\','//')):
+        return []
+    expanded=os.path.expandvars(os.path.expanduser(text))
+    if len(expanded)==2 and expanded[1]==':':
+        parent=expanded+'\\'
+        needle=''
+    elif expanded.endswith(('\\','/')):
+        parent=expanded
+        needle=''
+    else:
+        parent=os.path.dirname(expanded)
+        needle=os.path.basename(expanded).casefold()
+    if not parent or parent.startswith(('\\\\','//')):
+        return []
+    matches=[]
+    checked=0
+    try:
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                checked+=1
+                if checked>scan_cap:
+                    break
+                try:
+                    if not entry.is_dir():
+                        continue
+                except OSError:
+                    continue
+                if not needle or entry.name.casefold().startswith(needle):
+                    matches.append(entry.path)
+    except OSError:
+        return []
+    matches.sort(key=lambda p:p.casefold())
+    return matches[:limit]
+
+
+class BreadcrumbBar(QWidget):
+    """현재 폴더의 각 상위 경로를 클릭해 즉시 이동할 수 있는 클릭형 브레드크럼 바."""
+    navigateRequested=Signal(str)
+
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        self._layout=QHBoxLayout(self)
+        self._layout.setContentsMargins(2,0,2,0)
+        self._layout.setSpacing(2)
+        self._buttons=[]
+        self._path=''
+        self.hide()
+
+    def set_path(self,folder):
+        self._path=folder or ''
+        while self._layout.count():
+            item=self._layout.takeAt(0)
+            w=item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._buttons.clear()
+        segments=breadcrumb_segments(self._path)
+        if not segments:
+            self.hide()
+            return
+        # 경로가 깊으면 앞(드라이브/루트) + … + 최근 4단만 표시해 최소 창·150% DPI 잘림을 방지합니다.
+        display=segments if len(segments)<=6 else [segments[0],('…',None),*segments[-4:]]
+        for idx,(label,full_path) in enumerate(display):
+            if idx>0:
+                sep=QLabel('/')
+                sep.setProperty('role','muted')
+                self._layout.addWidget(sep)
+            if full_path is None:
+                dots=QLabel('…')
+                dots.setProperty('role','muted')
+                dots.setToolTip(self._path)
+                self._layout.addWidget(dots)
+                continue
+            shown=label if len(label)<=24 else label[:21]+'…'
+            btn=QPushButton(shown)
+            ghost(btn)
+            btn.setFlat(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(full_path)
+            btn.setProperty('full_path',full_path)
+            if idx==len(display)-1:
+                font=btn.font();font.setBold(True);btn.setFont(font)
+            btn.clicked.connect(lambda _checked=False,target=full_path:self.navigateRequested.emit(target))
+            self._layout.addWidget(btn)
+            self._buttons.append(btn)
+        self._layout.addStretch(1)
+        self.show()
 
 
 def scan_folder(folder,cancelled=lambda:False):
@@ -164,6 +273,18 @@ class DiskBrowser(QWidget):
             decorate(item,name);ghost(item);item.setFixedSize(32,32);item.setToolTip(tip);item.setAccessibleName(tip.split(' · ')[0])
         # Enter in the address field navigates, so the row needs no separate go button.
         layout.addWidget(bar(self.back,self.forward,self.up,self.refresh,(self.address,1),action('폴더 선택',self.choose)))
+        self.breadcrumbs=BreadcrumbBar(self)
+        self.breadcrumbs.navigateRequested.connect(self.navigate)
+        layout.addWidget(self.breadcrumbs)
+        self.address_model=QStringListModel(self)
+        self.address_completer=QCompleter(self.address_model,self)
+        self.address_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.address_completer.setCompletionMode(QCompleter.CompletionMode.UnfilteredPopupCompletion)
+        self.address.setCompleter(self.address_completer)
+        self.address_complete_timer=QTimer(self);self.address_complete_timer.setSingleShot(True);self.address_complete_timer.setInterval(120)
+        self.address_complete_timer.timeout.connect(self.update_address_completions)
+        self.address.textEdited.connect(lambda _text:self.address_complete_timer.start())
+        self.address_completer.activated.connect(self.navigate)
         self.favorites=QComboBox();self.favorites.setMinimumContentsLength(12);self.favorites.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon);self.favorites.setMaximumWidth(240);self.refresh_favorites();self.favorites.activated.connect(lambda i:self.navigate(self.favorites.itemData(i)) if i else None)
         self.search=QLineEdit();self.search.setPlaceholderText('현재 폴더의 이름 검색 · 하위 폴더 제외');self.sort=QComboBox();self.sort.addItems(['이름 ↑','이름 ↓','수정일 ↑','수정일 ↓','크기 ↑','크기 ↓'])
         try:saved_sort=int(self.state.get('sort',0))
@@ -297,6 +418,14 @@ class DiskBrowser(QWidget):
         finally:
             if prev_mode!=QListView.LayoutMode.SinglePass:
                 self.view.setLayoutMode(prev_mode)
+    def update_address_completions(self):
+        if not self.active:return
+        text=self.address.text()
+        paths=folder_completions(text)
+        self.address_model.setStringList(paths)
+        if paths and self.address.hasFocus():
+            self.address_completer.complete()
+
     def set_active(self,on):
         self.active=on
         if on:
@@ -306,7 +435,7 @@ class DiskBrowser(QWidget):
             elif self.preview_path and self.viewer.pixmap_item is None:self.preview_timer.start()
             if self.pending and not self.thumb_job and not self.timer.isActive():self.timer.start()
         else:
-            self.timer.stop();self.preview_timer.stop();self.pending.clear();self.generation+=1;self.preview_generation+=1
+            self.timer.stop();self.preview_timer.stop();self.address_complete_timer.stop();self.pending.clear();self.generation+=1;self.preview_generation+=1
             for job in (self.scan_job,self.thumb_job,self.preview_job):
                 if job:job.requestInterruption()
     def save(self):
@@ -330,7 +459,7 @@ class DiskBrowser(QWidget):
             value,error=result
             if error:self.status.setText('폴더를 열 수 없습니다: '+error);self.address.setText(self.folder);return
             if value is None:self.status.setText('폴더 읽기가 취소되었습니다. 새로고침으로 다시 읽을 수 있습니다.');return
-            rows,skipped=value;self._last_skipped=skipped;self.folder=folder;self._library_match_cache.clear();self.address.setText(folder);self.icons.clear();self.model.replace(rows,self.sort.currentIndex());self.search.clear();self.filter_changed();self.viewer.display(None);self.metadata.clear();self.positive.clear();self.negative.clear();self.meta_summary.setText('');self.meta_copy_button.setEnabled(False);self.meta_summary_row.hide();self.preview_path=None;self.label.setText('원본 미리보기')
+            rows,skipped=value;self._last_skipped=skipped;self.folder=folder;self._library_match_cache.clear();self.address.setText(folder);self.breadcrumbs.set_path(folder);self.icons.clear();self.model.replace(rows,self.sort.currentIndex());self.search.clear();self.filter_changed();self.viewer.display(None);self.metadata.clear();self.positive.clear();self.negative.clear();self.meta_summary.setText('');self.meta_copy_button.setEnabled(False);self.meta_summary_row.hide();self.preview_path=None;self.label.setText('원본 미리보기')
             if history_at is not None:
                 self.history_at=history_at
                 saved=self.history_views.get(history_at)
