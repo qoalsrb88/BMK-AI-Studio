@@ -1,7 +1,6 @@
 """독립 이미지 캔버스 뷰어 위젯(확대·이동·보간·오버스크롤·크롭 오버레이)."""
 from __future__ import annotations
 
-from PIL.ImageQt import ImageQt
 from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QActionGroup, QColor, QFont, QPainter, QPixmap
 from PySide6.QtWidgets import QGraphicsScene, QGraphicsView, QMenu
@@ -71,6 +70,7 @@ class Viewer(CropInteraction, QGraphicsView):
             self.show_placeholder()
             self.announce_zoom()
             return
+        from PIL.ImageQt import ImageQt
         pix = QPixmap.fromImage(ImageQt(image.convert('RGBA')))
         self.pixmap_item = self.scene().addPixmap(pix)
         self.set_interpolation(self.interpolation)

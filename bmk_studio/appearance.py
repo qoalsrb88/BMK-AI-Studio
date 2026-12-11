@@ -259,7 +259,15 @@ def stylesheet(t):
 
 def apply_theme(app, mode='light'):
     global _mode
-    _mode = mode if mode in THEMES else 'light'; t = tokens()
+    target = mode if mode in THEMES else 'light'
+    if app is None:
+        changed = _mode != target
+        _mode = target
+        return changed
+    # 이미 같은 테마의 팔레트·스타일시트가 적용된 경우 전체 위젯 스타일 재계산을 건너뜁니다.
+    if _mode == target and app.property('_bmk_theme_mode') == target and bool(app.styleSheet()):
+        return False
+    _mode = target; t = tokens()
     palette = QPalette()
     roles = {'Window': t['bg'], 'WindowText': t['fg'], 'Base': t['surface'], 'AlternateBase': t['surface2'], 'Text': t['fg'], 'Button': t['surface'], 'ButtonText': t['fg'],
              'Highlight': t['accent'], 'HighlightedText': t['on_accent'], 'ToolTipBase': t['surface'], 'ToolTipText': t['fg'], 'PlaceholderText': t['muted'], 'Link': t['accent']}
@@ -267,5 +275,7 @@ def apply_theme(app, mode='light'):
     for role in (QPalette.ColorRole.Text, QPalette.ColorRole.ButtonText, QPalette.ColorRole.WindowText): palette.setColor(QPalette.ColorGroup.Disabled, role, QColor(t['disabled']))
     app.setPalette(palette)
     app.setStyleSheet(stylesheet(t))
+    app.setProperty('_bmk_theme_mode', target)
     for widget in app.allWidgets():
         if isinstance(widget, QPushButton) and widget.property('iconName'): decorate(widget, widget.property('iconName'))
+    return True

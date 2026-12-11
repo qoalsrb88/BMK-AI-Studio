@@ -1,8 +1,9 @@
 """Local multilingual text embeddings. No image/prompt upload or remote code."""
-import json,hashlib,re,sqlite3
+import json,hashlib,re
 from pathlib import Path
 from contextlib import closing
 import numpy as np
+from .core import connect_db
 from .model_download import download_file,verify_file,DownloadCancelled
 from .organize import field
 
@@ -59,7 +60,7 @@ class Encoder:
 def search(database,paths,query,folder,source='positive',limit=100,cancelled=lambda:False,progress=lambda value:None,encoder_factory=Encoder):
     if source not in ('positive','work','tags'):raise ValueError('검색할 텍스트 출처를 선택하세요.')
     encoder=encoder_factory(folder);query_vector=encoder.encode([query])[0];results=[];skipped=0;batch=[]
-    with closing(sqlite3.connect(database)) as db:
+    with closing(connect_db(database,wal=False)) as db:
         def consume():
             nonlocal batch
             if not batch:return

@@ -4,8 +4,6 @@ Preprocessing follows WD timm model configuration (white padding, BGR).
 Only SmilingWolf WD v3 models are currently supported.
 """
 from pathlib import Path
-import csv
-import numpy as np
 from .core import load_image
 
 def model_signature(model_dir):
@@ -27,6 +25,7 @@ class Tagger:
         self.precision=precision
 
     def _load_model(self, model_dir):
+        import csv
         import torch
         import timm
         from safetensors.torch import load_file
@@ -52,6 +51,7 @@ class Tagger:
         return signature
 
     def _prepare(self, path):
+        import numpy as np
         import torch
         import torch.nn.functional as F
         pil = load_image(path)

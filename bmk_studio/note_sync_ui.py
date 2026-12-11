@@ -198,6 +198,8 @@ class NoteSyncMixin:
                 self.jobs.remove(job)
             if self.note_sync_job is job:
                 self.note_sync_job = None
+            if hasattr(self, 'schedule_workspace_status'):
+                self.schedule_workspace_status()
             if self.note_sync_again and (self.note_sync_final or not self.closing_requested):
                 self.note_sync_again = False
                 self.run_note_sync(final=self.note_sync_final)
@@ -205,6 +207,8 @@ class NoteSyncMixin:
         job.failed.connect(failed)
         job.finished.connect(finished)
         job.start()
+        if hasattr(self, 'schedule_workspace_status'):
+            self.schedule_workspace_status()
         return job
 
     def note_sync_soon(self, nid=CURRENT):

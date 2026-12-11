@@ -1,8 +1,8 @@
 """Copy a verified source's local associations to a new path; retain old records."""
-import json,sqlite3,uuid,shutil
+import json,uuid,shutil
 from pathlib import Path
 from contextlib import closing
-from .core import Store,fingerprint,file_stamp,json_text
+from .core import Store,connect_db,fingerprint,file_stamp,json_text
 from .sessions import Sessions
 
 def relink_source(root,old,new):
@@ -14,7 +14,7 @@ def relink_source(root,old,new):
     stores=[Sessions(root),Sessions(Path(root)/'recovery')]
     created=[];committed=False
     try:
-        with closing(sqlite3.connect(Path(root)/'library.sqlite3')) as db:
+        with closing(connect_db(Path(root)/'library.sqlite3',wal=False)) as db:
             for name,repo in zip(('manual','recovery'),stores):db.execute(f'ATTACH DATABASE ? AS {name}',(str(repo.db_path),))
             db.execute('BEGIN IMMEDIATE')
             expected=set()

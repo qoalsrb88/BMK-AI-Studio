@@ -3,9 +3,7 @@ from pathlib import Path
 import io
 import time
 from PySide6.QtCore import QThread, Signal
-from PIL import Image, ImageOps
 from .core import EXTENSIONS, Store, inspect_image, json_text, file_stamp, load_image
-from .color import high_precision
 
 def folder_snapshot(folder):
     result={}
@@ -40,6 +38,8 @@ class IndexJob(QThread):
     def __init__(self, paths, root):
         super().__init__();self.paths=list(paths);self.root=root
     def run(self):
+        from PIL import Image, ImageOps
+        from .color import high_precision
         store=Store(self.root)
         try:
             for source in self.paths:

@@ -63,6 +63,11 @@ class LibraryModel(QAbstractListModel):
     def append(self,item):
         index=len(self.rows);self.beginInsertRows(QModelIndex(),index,index)
         item.position=index;self.rows.append(item);self.endInsertRows()
+    def append_many(self,items):
+        if not items:return
+        start=len(self.rows);self.beginInsertRows(QModelIndex(),start,start+len(items)-1)
+        for offset,item in enumerate(items):item.position=start+offset
+        self.rows.extend(items);self.endInsertRows()
     def remove_paths(self,paths):
         self.beginResetModel();self.rows=[item for item in self.rows if item.path not in paths]
         for i,item in enumerate(self.rows):item.position=i
@@ -162,6 +167,9 @@ class LibraryView(QListView):
         if path:self.removeRequested.emit(path)
     def add_path(self,path,title):
         item=LibraryItem(self,title,path);self.records.append(item);return item
+    def add_paths(self,entries):
+        items=[LibraryItem(self,title,path) for path,title in entries]
+        self.records.append_many(items);return items
     def add_references(self,references):
         self.records.beginResetModel()
         from pathlib import Path

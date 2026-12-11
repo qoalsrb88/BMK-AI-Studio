@@ -1,11 +1,10 @@
 """Read-only discovery helpers: dates, completion and visual candidate groups."""
-import json,re,sqlite3,hashlib,math
+import json,re,hashlib,math
 from datetime import datetime
 from collections import Counter
 from contextlib import closing
-import numpy as np
 from .organize import metadata_record,field
-from .core import file_stamp,load_image
+from .core import connect_db,file_stamp,load_image
 from .schema import DISCOVERY_SCHEMA as SCHEMA
 
 def generated_date(searchable):
@@ -33,7 +32,7 @@ def date_value(searchable,stamp,kind):
 
 def timeline(database,kind,cancelled=lambda:False):
     counts=Counter();missing=0
-    with closing(sqlite3.connect(database)) as db:
+    with closing(connect_db(database,wal=False)) as db:
         for searchable,stamp in db.execute('SELECT searchable,stamp FROM image_index WHERE path NOT IN (SELECT path FROM library_hidden)'):
             if cancelled():break
             value=date_value(searchable,stamp,kind)
@@ -45,7 +44,7 @@ def completions(database,prefix,scope='all',cancelled=lambda:False):
     tokens=prefix.rsplit(' ',1);head=tokens[0]+' ' if len(tokens)==2 else '';needle=tokens[-1].casefold()
     if not needle:return []
     counts=Counter()
-    with closing(sqlite3.connect(database)) as db:
+    with closing(connect_db(database,wal=False)) as db:
         rows=db.execute("SELECT i.path,i.searchable,a.draft,a.negative,t.text FROM image_index i LEFT JOIN assets a ON a.path=i.path LEFT JOIN tag_search t ON t.path=i.path AND t.stamp=i.stamp WHERE i.path NOT IN (SELECT path FROM library_hidden)")
         for path,metadata,draft,negative,tags in rows:
             if cancelled():return []
@@ -58,6 +57,7 @@ def completions(database,prefix,scope='all',cancelled=lambda:False):
     return [head+word for word,count in sorted(counts.items(),key=lambda item:(-item[1],item[0]))[:20]]
 
 def visual_signature(image):
+    import numpy as np
     from PIL import Image
     gray=np.asarray(image.convert('L').resize((32,32),Image.Resampling.LANCZOS),dtype=np.float32)
     matrix=np.cos(np.pi/32*(np.arange(32)+.5)[None,:]*np.arange(8)[:,None])
@@ -84,8 +84,9 @@ class HashTree:
             stack.extend(child for edge,child in node[2].items() if distance-radius<=edge<=distance+radius)
 
 def similar_groups(database,paths,radius=8,cancelled=lambda:False,progress=lambda value:None):
+    import numpy as np
     tree=HashTree();anchors=[];groups=[];failed=[]
-    with closing(sqlite3.connect(database)) as db:
+    with closing(connect_db(database,wal=False)) as db:
         for n,path in enumerate(paths):
             if cancelled():break
             try:

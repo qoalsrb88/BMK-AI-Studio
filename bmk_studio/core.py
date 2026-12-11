@@ -10,13 +10,20 @@ import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
-import numpy as np
-from PIL import Image, ImageOps, ExifTags
-from .vendor.bmk_prompt_from_image import _read_metadata, extract_prompts, _decode_user_comment
-from .metadata import details
-from .schema import CORE_SCHEMA, DISCOVERY_SCHEMA, ORGANIZE_SCHEMA, SCHEMA_VERSION
+from .schema import ALL_SCHEMA, SCHEMA_VERSION
 
 EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff', '.exr'}
+
+def connect_db(path, *, wal=False):
+    """공통 SQLite 성능 PRAGMA(busy_timeout·temp_store·cache_size·synchronous)를 적용해 연결을 엽니다."""
+    db = sqlite3.connect(path)
+    db.execute('PRAGMA busy_timeout = 5000')
+    db.execute('PRAGMA temp_store = MEMORY')
+    db.execute('PRAGMA cache_size = -16000')
+    if wal:
+        db.execute('PRAGMA journal_mode = WAL')
+    db.execute('PRAGMA synchronous = NORMAL')
+    return db
 
 def data_dir():
     from .data_location import check_directory,resolve_directory
@@ -37,12 +44,16 @@ def fingerprint(path):
     return h.hexdigest()
 
 def load_image(path):
+    from PIL import Image, ImageOps
     from .color import high_precision,display_high_precision
     if high_precision(path):return display_high_precision(path)
     with Image.open(path) as im:
         return ImageOps.exif_transpose(im).convert('RGBA')
 
 def inspect_image(path):
+    from PIL import Image, ImageOps, ExifTags
+    from .metadata import details
+    from .vendor.bmk_prompt_from_image import _read_metadata, extract_prompts, _decode_user_comment
     path = Path(path).resolve()
     if path.suffix.lower()=='.exr':
         import OpenEXR
@@ -115,11 +126,8 @@ class Store:
     def __init__(self, root=None):
         self.root = Path(root) if root else data_dir()
         self.root.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.root / 'library.sqlite3')
-        self.db.execute('PRAGMA journal_mode=WAL')
-        self.db.executescript(ORGANIZE_SCHEMA)
-        self.db.executescript(DISCOVERY_SCHEMA)
-        self.db.executescript(CORE_SCHEMA)
+        self.db = connect_db(self.root / 'library.sqlite3', wal=True)
+        self.db.executescript(ALL_SCHEMA)
         version = self.db.execute('PRAGMA user_version').fetchone()[0]
         if version < SCHEMA_VERSION:
             self.db.execute(f'PRAGMA user_version = {int(SCHEMA_VERSION)}')
@@ -160,10 +168,34 @@ class Store:
         return [(r[0],r[1],r[2]) for r in self.note_entries(query)]
 
     def note_entries(self,query='',archived=False):
+        if not query:
+            return self.db.execute('SELECT n.id,n.title,n.body,COALESCE(m.category,\'\'),COALESCE(m.archived,0) '
+                'FROM notes n LEFT JOIN note_meta m ON m.note_id=n.id '
+                'WHERE COALESCE(m.archived,0)=? '
+                'ORDER BY n.updated DESC,n.rowid DESC',(int(archived),)).fetchall()
         return self.db.execute('SELECT n.id,n.title,n.body,COALESCE(m.category,\'\'),COALESCE(m.archived,0) '
             'FROM notes n LEFT JOIN note_meta m ON m.note_id=n.id '
-            'WHERE COALESCE(m.archived,0)=? AND (n.title LIKE ? OR n.body LIKE ? OR m.category LIKE ?) '
+            'WHERE COALESCE(m.archived,0)=? AND (n.title LIKE ? OR n.body LIKE ? OR COALESCE(m.category,\'\') LIKE ?) '
             'ORDER BY n.updated DESC,n.rowid DESC',(int(archived),*(['%'+query+'%']*3))).fetchall()
+
+    def note_headers(self,query='',archived=False):
+        """노트 트리 표시용 경량 헤더(id, title, category, archived)만 조회합니다."""
+        if not query:
+            return self.db.execute('SELECT n.id,n.title,COALESCE(m.category,\'\'),COALESCE(m.archived,0) '
+                'FROM notes n LEFT JOIN note_meta m ON m.note_id=n.id '
+                'WHERE COALESCE(m.archived,0)=? '
+                'ORDER BY n.updated DESC,n.rowid DESC',(int(archived),)).fetchall()
+        return self.db.execute('SELECT n.id,n.title,COALESCE(m.category,\'\'),COALESCE(m.archived,0) '
+            'FROM notes n LEFT JOIN note_meta m ON m.note_id=n.id '
+            'WHERE COALESCE(m.archived,0)=? AND (n.title LIKE ? OR n.body LIKE ? OR COALESCE(m.category,\'\') LIKE ?) '
+            'ORDER BY n.updated DESC,n.rowid DESC',(int(archived),*(['%'+query+'%']*3))).fetchall()
+
+    def note_categories(self):
+        """보관되지 않은 노트에 사용 중인 분류 목록만 중복 없이 조회합니다."""
+        return [r[0] for r in self.db.execute(
+            "SELECT DISTINCT m.category FROM notes n JOIN note_meta m ON m.note_id=n.id "
+            "WHERE m.archived=0 AND m.category<>'' ORDER BY m.category"
+        )]
 
     def note(self,note_id):
         return self.db.execute('SELECT n.id,n.title,n.body,COALESCE(m.category,\'\'),COALESCE(m.archived,0) '
@@ -559,6 +591,8 @@ def crop_image(image, box, rotation=0):
     return rotated.crop((x, y, x+w, y+h))
 
 def stitch_image(original, edited, box, rotation=0, feather=24, mask=None, offset=(0,0), angle=0, scale=1):
+    import numpy as np
+    from PIL import Image
     if not all(math.isfinite(float(v)) for v in (*offset,angle,scale)) or not .1<=scale<=4:
         raise ValueError('위치/각도는 유한한 값, 배율은 0.1~4여야 합니다.')
     base = original.convert('RGBA').rotate(-rotation, expand=True)
@@ -595,6 +629,7 @@ def stitch_image(original, edited, box, rotation=0, feather=24, mask=None, offse
     return base.rotate(rotation, expand=True)
 
 def low_frequency(a, levels):
+    import numpy as np
     a = a.copy()
     for i in range(levels):
         r = 2**i
@@ -611,6 +646,8 @@ def low_frequency(a, levels):
     return a
 
 def tone_delta(content, reference, levels=5, luminance=False):
+    import numpy as np
+    from PIL import Image
     a = np.asarray(content.convert('RGB'), dtype=np.float32)/255
     b = np.asarray(reference.convert('RGB').resize(content.size, Image.Resampling.BICUBIC), dtype=np.float32)/255
     if luminance:
@@ -621,6 +658,8 @@ def tone_delta(content, reference, levels=5, luminance=False):
     return delta
 
 def apply_tone_delta(content,delta,strength):
+    import numpy as np
+    from PIL import Image
     a=np.asarray(content.convert('RGB'),dtype=np.float32)/255
     result = Image.fromarray(np.uint8(np.rint(np.clip(a+strength*delta,0,1)*255))).convert('RGBA')
     result.putalpha(content.convert('RGBA').getchannel('A'))
@@ -631,6 +670,7 @@ def tone_restore(content,reference,strength=.8,levels=5,luminance=False):
     return apply_tone_delta(content,tone_delta(content,reference,levels,luminance),strength)
 
 def resize_image(image,width,height,mode='contain',background='white'):
+    from PIL import Image, ImageOps
     width,height=int(width),int(height)
     if min(width,height)<1 or width*height>64_000_000:raise ValueError('출력은 양수 크기, 최대 6,400만 픽셀까지 지원합니다.')
     image=image.convert('RGBA')

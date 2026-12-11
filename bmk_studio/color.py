@@ -1,8 +1,6 @@
 """Explicit source-to-sRGB normalization; original files are always read-only."""
 import io,hashlib
 from pathlib import Path
-import numpy as np
-from PIL import Image,ImageCms,ImageOps
 
 MAX_PIXELS=64_000_000
 
@@ -21,6 +19,8 @@ def high_precision(path):
     return False
 
 def native_pixels(path):
+    import numpy as np
+    from PIL import Image,ImageOps
     path=Path(path);suffix=path.suffix.lower();metadata={}
     if suffix=='.exr':
         import OpenEXR
@@ -61,9 +61,13 @@ def native_pixels(path):
     check_size(pixels.shape[1],pixels.shape[0])
     return pixels,metadata
 
-def srgb_profile():return ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
+def srgb_profile():
+    from PIL import ImageCms
+    return ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
 
 def normalize_pixels(pixels,encoding='linear',exposure=0.0,tone_map='reinhard',premultiplied=False):
+    import numpy as np
+    from PIL import Image
     if encoding not in ('linear','srgb') or tone_map not in ('reinhard','clip'):raise ValueError('지원하지 않는 색상 처리입니다.')
     if not np.isfinite(exposure) or not -16<=exposure<=16:raise ValueError('노출은 -16~16 EV 범위입니다.')
     a=pixels.astype(np.float32)
@@ -86,6 +90,7 @@ def normalize_pixels(pixels,encoding='linear',exposure=0.0,tone_map='reinhard',p
 def normalize_source(path,mode='icc',encoding='linear',exposure=0.0,tone_map='reinhard',premultiplied=False):
     if mode not in ('icc','hdr'):raise ValueError('지원하지 않는 정규화 모드입니다.')
     if mode=='icc':
+        from PIL import Image,ImageCms,ImageOps
         with Image.open(path) as source:
             check_size(*source.size);profile=source.info.get('icc_profile')
             if not profile:raise ValueError('원본에 ICC 프로파일이 없습니다. 입력 색상 해석을 직접 선택하세요.')

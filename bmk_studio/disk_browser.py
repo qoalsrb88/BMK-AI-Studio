@@ -27,16 +27,70 @@ def scan_folder(folder,cancelled=lambda:False):
     return rows,skipped
 
 
-def thumbnail(path,stamp,cache):
+CACHE_BUDGET=256*1024**2
+CACHE_TARGET=240*1024**2
+CACHE_PRUNE_WRITES=32
+CACHE_PRUNE_INTERVAL=30.0
+
+
+def _thumbnail_entry(path,stamp,cache):
     key=hashlib.sha256((path+str(stamp)).encode()).hexdigest();target=cache/(key+'.png')
-    if target.exists():return target.read_bytes()
+    if target.exists():return target.read_bytes(),False
     image=load_image(path);image.thumbnail((320,320));buf=io.BytesIO();image.save(buf,format='PNG')
-    if file_stamp(path)!=stamp:return None
-    blob=buf.getvalue();cache.mkdir(parents=True,exist_ok=True);target.write_bytes(blob);return blob
+    if file_stamp(path)!=stamp:return None,False
+    blob=buf.getvalue();cache.mkdir(parents=True,exist_ok=True);target.write_bytes(blob);return blob,True
+
+
+def thumbnail(path,stamp,cache):
+    return _thumbnail_entry(path,stamp,cache)[0]
+
+
+def prune_thumbnail_cache(cache,budget=CACHE_BUDGET,target=CACHE_TARGET):
+    """파생 썸네일 캐시만 256 MiB 이내로 정리합니다. 원본 파일은 절대 제거하지 않습니다."""
+    if not cache.exists():return 0
+    entries=[];total=0
+    try:
+        with os.scandir(cache) as scan:
+            for entry in scan:
+                if not entry.name.endswith('.png'):continue
+                try:
+                    st=entry.stat()
+                    entries.append((st.st_mtime_ns,st.st_size,entry.path))
+                    total+=st.st_size
+                except OSError:continue
+    except OSError:return 0
+    if total<=budget:return 0
+    entries.sort(key=lambda item:item[0])
+    removed=0
+    for _,size,path in entries:
+        if total<=target:break
+        try:os.unlink(path);total-=size;removed+=1
+        except OSError:continue
+    return removed
+
+
+def _sorted_disk_rows(rows,kind):
+    folders=[];files=[]
+    for row in rows:
+        (folders if row[2] else files).append((row,row[1].casefold()))
+    if kind==0:
+        folders.sort(key=lambda item:item[1]);files.sort(key=lambda item:item[1])
+    elif kind==1:
+        folders.sort(key=lambda item:item[1],reverse=True);files.sort(key=lambda item:item[1],reverse=True)
+    elif kind==2:
+        folders.sort(key=lambda item:(item[0][4],item[1]));files.sort(key=lambda item:(item[0][4],item[1]))
+    elif kind==3:
+        folders.sort(key=lambda item:(-item[0][4],item[1]));files.sort(key=lambda item:(-item[0][4],item[1]))
+    elif kind==4:
+        folders.sort(key=lambda item:(item[0][3],item[1]));files.sort(key=lambda item:(item[0][3],item[1]))
+    else:
+        folders.sort(key=lambda item:(-item[0][3],item[1]));files.sort(key=lambda item:(-item[0][3],item[1]))
+    combined=folders+files
+    return [item[0] for item in combined],[item[1] for item in combined]
 
 
 class DiskModel(QAbstractListModel):
-    def __init__(self,panel):super().__init__(panel);self.panel=panel;self.rows=[];self.positions={}
+    def __init__(self,panel):super().__init__(panel);self.panel=panel;self.rows=[];self.folded=[];self.positions={};self.sort_kind=None
     def rowCount(self,parent=QModelIndex()):return 0 if parent.isValid() else len(self.rows)
     def data(self,index,role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():return None
@@ -46,18 +100,52 @@ class DiskModel(QAbstractListModel):
         if role==Qt.ItemDataRole.ToolTipRole:return row[0]
         if role==Qt.ItemDataRole.UserRole:return row
         if role==Qt.ItemDataRole.DecorationRole:return None if row[2] else self.panel.icon(row)
-    def replace(self,rows):self.beginResetModel();self.rows=rows;self.positions={row[0]:i for i,row in enumerate(rows)};self.endResetModel()
+    def replace(self,rows,sort_kind=None):
+        self.beginResetModel()
+        if sort_kind is None:
+            self.rows=list(rows);self.folded=[row[1].casefold() for row in self.rows];self.sort_kind=None
+        else:
+            self.rows,self.folded=_sorted_disk_rows(rows,sort_kind);self.sort_kind=sort_kind
+        self.positions={row[0]:i for i,row in enumerate(self.rows)};self.endResetModel()
+    def sort_rows(self,kind):
+        if not self.rows:self.sort_kind=kind;return
+        if self.sort_kind==kind:return
+        self.layoutAboutToBeChanged.emit()
+        persistent=self.persistentIndexList()
+        old_paths=[self.rows[idx.row()][0] for idx in persistent] if persistent else []
+        self.rows,self.folded=_sorted_disk_rows(self.rows,kind);self.sort_kind=kind
+        self.positions={row[0]:i for i,row in enumerate(self.rows)}
+        if persistent:
+            new_indices=[self.index(self.positions[p],idx.column()) if p in self.positions else QModelIndex() for p,idx in zip(old_paths,persistent)]
+            self.changePersistentIndexList(persistent,new_indices)
+        self.layoutChanged.emit()
 
 
 class DiskProxy(QSortFilterProxyModel):
-    def __init__(self,panel):super().__init__(panel);self.panel=panel
-    def filterAcceptsRow(self,n,parent):return all(w in self.sourceModel().rows[n][1].casefold() for w in self.panel.search.text().casefold().split())
+    def __init__(self,panel):super().__init__(panel);self.panel=panel;self.words=[];self.sort_kind=0
+    def sync(self):
+        self.words=self.panel.search.text().casefold().split()
+        self.sort_kind=self.panel.sort.currentIndex()
+    def filterAcceptsRow(self,n,parent):
+        if not self.words:return True
+        model=self.sourceModel()
+        name=model.folded[n] if n<len(model.folded) else model.rows[n][1].casefold()
+        return all(w in name for w in self.words)
     def lessThan(self,a,b):
-        x=self.sourceModel().rows[a.row()];y=self.sourceModel().rows[b.row()]
+        model=self.sourceModel();ia=a.row();ib=b.row()
+        x=model.rows[ia];y=model.rows[ib]
         if x[2]!=y[2]:return x[2] # Folders always first, including descending file order.
-        kind=self.panel.sort.currentIndex();key=1 if kind<2 else 4 if kind<4 else 3
-        vx=x[key].casefold() if key==1 else x[key];vy=y[key].casefold() if key==1 else y[key]
-        if vx==vy:return x[1].casefold()<y[1].casefold()
+        kind=self.sort_kind
+        if kind<2:
+            vx=model.folded[ia] if ia<len(model.folded) else x[1].casefold()
+            vy=model.folded[ib] if ib<len(model.folded) else y[1].casefold()
+        else:
+            key=4 if kind<4 else 3
+            vx=x[key];vy=y[key]
+        if vx==vy:
+            fx=model.folded[ia] if ia<len(model.folded) else x[1].casefold()
+            fy=model.folded[ib] if ib<len(model.folded) else y[1].casefold()
+            return fx<fy
         return vx>vy if kind%2 else vx<vy
 
 
@@ -65,6 +153,7 @@ class DiskBrowser(QWidget):
     def __init__(self,owner,viewer_class):
         super().__init__();self.owner=owner;self.folder='';self.history=[];self.history_at=-1;self.generation=0;self.preview_generation=0;self.active=False
         self.scan_job=None;self.thumb_job=None;self.preview_job=None;self.pending=OrderedDict();self.icons=OrderedDict();self.preview_path=None
+        self._cache_writes=0;self._last_cache_prune=0.0
         self.cache=owner.store.root/'folder-thumbnails';self.state=owner.store.state('disk_browser') or {}
         layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0)
         self.address=QLineEdit();self.address.setPlaceholderText('폴더 주소 입력 후 Enter · 예: H:\\Images');self.address.setAccessibleName('폴더 탐색 주소')
@@ -94,23 +183,24 @@ class DiskBrowser(QWidget):
         self.split.setSizes(sizes)
         self.size=QSlider(Qt.Orientation.Horizontal);self.size.setRange(64,320);self.size.setValue(self.state.get('size',160));self.size.setAccessibleName('폴더 썸네일 크기')
         self.status=caption('주소를 입력하거나 폴더를 선택하세요. 원본과 라이브러리는 자동 변경되지 않습니다.');self.status.setWordWrap(True);self.size.setFixedWidth(140);self.size.setToolTip('썸네일 크기 · Ctrl+휠');layout.addWidget(bar((self.status,1),caption('썸네일'),self.size))
-        self.address.returnPressed.connect(lambda:self.navigate(self.address.text()));self.search.textChanged.connect(self.filter_changed);self.sort.currentIndexChanged.connect(self.filter_changed);self.size.valueChanged.connect(self.resize_icons);self.resize_icons()
+        self.address.returnPressed.connect(lambda:self.navigate(self.address.text()));self.search.textChanged.connect(self.search_changed);self.sort.currentIndexChanged.connect(self.sort_changed);self.size.valueChanged.connect(self.resize_icons);self.resize_icons()
         self.view.doubleClicked.connect(self.activate);self.view.selectionModel().currentChanged.connect(self.selection_changed);self.view.selectionModel().selectionChanged.connect(self.selection_count)
-        self.timer=QTimer(self);self.timer.setInterval(70);self.timer.timeout.connect(self.start_thumbnails)
+        self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.setInterval(40);self.timer.timeout.connect(self.start_thumbnails)
         self.preview_timer=QTimer(self);self.preview_timer.setSingleShot(True);self.preview_timer.setInterval(120);self.preview_timer.timeout.connect(self.start_preview)
         self.refresh_action=QAction('새로고침',self);self.select_all_action=QAction('모두 선택',self);self.copy_paths_action=QAction('경로 복사',self)
         # Ctrl+A belongs to the thumbnails only, so read-only preview text keeps its own select-all.
         for item,sequence,callback,scope in [(self.refresh_action,'F5',lambda:self.open_folder(self.folder,refresh=True),self),(self.select_all_action,'Ctrl+A',self.view.selectAll,self.view),(self.copy_paths_action,'Ctrl+Shift+C',self.copy_selection,self)]:
             item.setShortcut(QKeySequence(sequence));item.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut);item.triggered.connect(callback);scope.addAction(item)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu);self.view.customContextMenuRequested.connect(self.show_context_menu)
-        self.update_navigation();self.selection_count()
+        self.proxy.sync();self.update_navigation();self.selection_count()
     def set_active(self,on):
         self.active=on
         if on:
-            self.timer.start();self.viewer.set_interpolation(self.owner.viewer.interpolation);self.viewer.overscroll=self.owner.viewer.overscroll;self.viewer.setBackgroundBrush(QColor(CANVAS))
+            self.viewer.set_interpolation(self.owner.viewer.interpolation);self.viewer.overscroll=self.owner.viewer.overscroll;self.viewer.setBackgroundBrush(QColor(CANVAS))
             if not self.folder and self.state.get('folder'):self.navigate(self.state['folder'])
             elif self.folder and not self.model.rows:self.navigate(self.folder,refresh=True)
             elif self.preview_path and self.viewer.pixmap_item is None:self.preview_timer.start()
+            if self.pending and not self.thumb_job and not self.timer.isActive():self.timer.start()
         else:
             self.timer.stop();self.preview_timer.stop();self.pending.clear();self.generation+=1;self.preview_generation+=1
             for job in (self.scan_job,self.thumb_job,self.preview_job):
@@ -134,7 +224,7 @@ class DiskBrowser(QWidget):
             value,error=result
             if error:self.status.setText('폴더를 열 수 없습니다: '+error);self.address.setText(self.folder);return
             if value is None:self.status.setText('폴더 읽기가 취소되었습니다. 새로고침으로 다시 읽을 수 있습니다.');return
-            rows,skipped=value;self.folder=folder;self.address.setText(folder);self.icons.clear();self.model.replace(rows);self.search.clear();self.filter_changed();self.viewer.display(None);self.metadata.clear();self.positive.clear();self.negative.clear();self.preview_path=None;self.label.setText('원본 미리보기')
+            rows,skipped=value;self.folder=folder;self.address.setText(folder);self.icons.clear();self.model.replace(rows,self.sort.currentIndex());self.search.clear();self.filter_changed();self.viewer.display(None);self.metadata.clear();self.positive.clear();self.negative.clear();self.preview_path=None;self.label.setText('원본 미리보기')
             if history_at is not None:self.history_at=history_at
             elif not refresh and (self.history_at<0 or self.history[self.history_at]!=folder):self.history=self.history[:self.history_at+1]+[folder];self.history_at=len(self.history)-1
             self.update_navigation();self.navigation.sync();self.save();self.status.setText(f'{len(rows)}개 항목 · 접근 불가 {skipped}개 · 현재 폴더만 표시');self.selection_count()
@@ -226,7 +316,15 @@ class DiskBrowser(QWidget):
         menu=self.build_context_menu(self.view.indexAt(pos))
         try:menu.exec(self.view.viewport().mapToGlobal(pos))
         finally:menu.deleteLater()
-    def filter_changed(self,*args):self.proxy.invalidate();self.proxy.sort(0);self.selection_count()
+    def search_changed(self,*args):
+        self.proxy.words=self.search.text().casefold().split()
+        self.proxy.beginFilterChange();self.proxy.endFilterChange();self.selection_count()
+    def sort_changed(self,*args):
+        kind=self.sort.currentIndex();self.proxy.sort_kind=kind
+        self.model.sort_rows(kind);self.selection_count()
+    def filter_changed(self,*args):
+        self.proxy.sync();self.model.sort_rows(self.proxy.sort_kind)
+        self.proxy.beginFilterChange();self.proxy.endFilterChange();self.selection_count()
     def resize_icons(self,*args):
         anchor=self.view.currentIndex()
         if not anchor.isValid():anchor=self.view.indexAt(self.view.viewport().rect().topLeft())
@@ -269,26 +367,34 @@ class DiskBrowser(QWidget):
     def icon(self,row):
         path=row[0]
         if path in self.icons:self.icons.move_to_end(path);return self.icons[path]
-        if self.active and len(self.pending)<128:self.pending[path]=None
+        if self.active:
+            if path in self.pending:self.pending.move_to_end(path)
+            else:
+                self.pending[path]=None
+                while len(self.pending)>128:self.pending.popitem(last=False)
+            if not self.thumb_job and not self.timer.isActive():self.timer.start()
         return QIcon()
     def start_thumbnails(self):
         if not self.active or self.owner.closing_requested or self.thumb_job or not self.pending:return
-        paths=[self.pending.popitem(last=False)[0] for _ in range(min(8,len(self.pending)))];token=self.generation;cache=self.cache
+        # 최근 뷰포트가 요청한 항목(LIFO)부터 처리해 빠른 스크롤 시 현재 화면 반응성을 높입니다.
+        paths=[self.pending.popitem(last=True)[0] for _ in range(min(8,len(self.pending)))];token=self.generation;cache=self.cache
+        pending_writes=self._cache_writes;last_prune=self._last_cache_prune
         def read(job):
-            results=[]
+            results=[];wrote=0
             for path in paths:
                 if job.isInterruptionRequested():break
-                try:blob=thumbnail(path,file_stamp(path),cache)
-                except Exception:blob=None
+                try:blob,created=_thumbnail_entry(path,file_stamp(path),cache)
+                except Exception:blob,created=None,False
+                if created:wrote+=1
                 results.append((path,blob))
-            # Derived cache only, bounded to 256 MiB. Source files are never removed.
-            if cache.exists():
-                files=sorted(cache.glob('*.png'),key=lambda p:p.stat().st_mtime);total=sum(p.stat().st_size for p in files)
-                for p in files:
-                    if total<=256*1024**2:break
-                    total-=p.stat().st_size;p.unlink()
-            return results
-        def ready(results):
+            pruned=False
+            if wrote and (last_prune==0.0 or pending_writes+wrote>=CACHE_PRUNE_WRITES or time.monotonic()-last_prune>=CACHE_PRUNE_INTERVAL):
+                prune_thumbnail_cache(cache);pruned=True
+            return results,wrote,pruned
+        def ready(payload):
+            results,wrote,pruned=payload
+            if pruned:self._cache_writes=0;self._last_cache_prune=time.monotonic()
+            elif wrote:self._cache_writes+=wrote
             if token!=self.generation or not self.active:return
             for path,blob in results:
                 pix=QPixmap()
@@ -300,4 +406,7 @@ class DiskBrowser(QWidget):
             while len(self.icons)>128:self.icons.popitem(last=False)
             self.view.viewport().update()
         job=self.owner.run_discovery('폴더 썸네일',read,ready);self.thumb_job=job
-        job.finished.connect(lambda:setattr(self,'thumb_job',None) if self.thumb_job is job else None)
+        def finish():
+            if self.thumb_job is job:self.thumb_job=None
+            if self.active and self.pending and not self.owner.closing_requested and not self.timer.isActive():self.timer.start()
+        job.finished.connect(finish)

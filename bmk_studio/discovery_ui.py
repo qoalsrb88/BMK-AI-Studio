@@ -17,7 +17,10 @@ class DiscoveryMixin:
         job.failed.connect(lambda error:self.statusBar().showMessage(error,8000) if job.outcome=='취소됨' else self.error(error))
         def finish():
             self.jobs.remove(job);self.completed_jobs=(getattr(self,'completed_jobs',[])+[(title,job.outcome)])[-30:];job.deleteLater()
-        job.finished.connect(finish);job.start();return job
+            if hasattr(self,'schedule_workspace_status'):self.schedule_workspace_status()
+        job.finished.connect(finish);job.start()
+        if hasattr(self,'schedule_workspace_status'):self.schedule_workspace_status()
+        return job
 
     def build_discovery_controls(self,layout):
         self.date_filters={};self.discovery_generation=0;self.completion_job=None

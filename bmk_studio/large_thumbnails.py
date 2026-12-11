@@ -1,17 +1,17 @@
 """Demand-generated 512px thumbnails; bounded memory and disk, original read-only."""
-import sqlite3,io,time
+import io,time
 from collections import OrderedDict
 from contextlib import closing
 from PySide6.QtCore import QObject,QThread,Signal,QTimer
-from PIL import Image,ImageOps
-from .core import file_stamp,load_image
-from .color import high_precision
+from .core import connect_db,file_stamp,load_image
 
 class ThumbnailJob(QThread):
     ready=Signal(str,object);failed=Signal(str)
     def __init__(self,database,paths,parent=None):super().__init__(parent);self.database=database;self.paths=paths
     def run(self):
-        with closing(sqlite3.connect(self.database)) as db:
+        from PIL import Image,ImageOps
+        from .color import high_precision
+        with closing(connect_db(self.database,wal=False)) as db:
             for path in self.paths:
                 if self.isInterruptionRequested():break
                 try:

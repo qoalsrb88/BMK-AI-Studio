@@ -3,22 +3,38 @@ import sqlite3
 from contextlib import closing
 from collections import OrderedDict
 from PySide6.QtCore import QThread,Signal
+from .core import connect_db
 
 class ThumbnailPages:
     def __init__(self,database,page_size=64,max_pages=8):
         self.database=database;self.page_size=page_size;self.max_pages=max_pages;self.pages=OrderedDict();self.reads=0
-    def clear(self):self.pages.clear()
+        self._path_page={}
+    def clear(self):
+        self.pages.clear();self._path_page.clear()
     def get(self,path):
+        # 캐시 히트 시 SQLite 재연결 없이 메모리 페이지에서 즉시 반환합니다.
+        page=self._path_page.get(path)
+        if page is not None:
+            entries=self.pages.get(page)
+            if entries is not None and path in entries:
+                self.pages.move_to_end(page)
+                return entries[path]
+            self._path_page.pop(path,None)
         # Lightweight path lookups remain indexed; only the containing blob page is read.
-        with closing(sqlite3.connect(self.database)) as db:
+        with closing(connect_db(self.database,wal=False)) as db:
             row=db.execute('SELECT rowid FROM image_index WHERE path=?',(path,)).fetchone()
             if row is None:return b''
             page=row[0]//self.page_size
             if page not in self.pages:
                 start=page*self.page_size
-                self.pages[page]={p:blob for p,blob in db.execute('SELECT path,thumbnail FROM image_index WHERE rowid>=? AND rowid<?',(start,start+self.page_size))}
+                entries={p:blob for p,blob in db.execute('SELECT path,thumbnail FROM image_index WHERE rowid>=? AND rowid<?',(start,start+self.page_size))}
+                self.pages[page]=entries
+                for p in entries:self._path_page[p]=page
                 self.reads+=1
-                while len(self.pages)>self.max_pages:self.pages.popitem(last=False)
+                while len(self.pages)>self.max_pages:
+                    evicted_page,evicted=self.pages.popitem(last=False)
+                    for p in evicted:
+                        if self._path_page.get(p)==evicted_page:self._path_page.pop(p,None)
             self.pages.move_to_end(page)
             return self.pages[page].get(path,b'')
 
@@ -28,7 +44,7 @@ class SearchJob(QThread):
         super().__init__(parent);self.database=database;self.references=references;self.query=query;self.generation=generation
         self.filters=dict(filters or {})
     def run(self):
-        db=sqlite3.connect(self.database)
+        db=connect_db(self.database,wal=False)
         try:
             db.set_progress_handler(lambda:int(self.isInterruptionRequested()),1000)
             db.create_function('casefold',1,lambda value:(value or '').casefold())

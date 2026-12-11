@@ -4,10 +4,10 @@ import os
 import sys
 import copy
 import base64
+import importlib
+import stat
 from datetime import datetime
 from pathlib import Path
-from PIL import Image
-from PIL.ImageQt import ImageQt
 from PySide6.QtCore import Qt, QThread, Signal, QMimeData, QUrl, QRectF, QTimer, QSettings, QSize, QEvent, QSignalBlocker
 from PySide6.QtGui import QPixmap, QColor, QPen, QKeySequence, QAction, QActionGroup, QPainter, QDesktopServices, QFontDatabase, QFont, QTextCursor, QIcon, QTextOption
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -30,33 +30,55 @@ from .chips import flow
 from .adaptive_tabs import AdaptiveTabWidget
 from .crop_ui import CropInteraction,bounded_box,anchored_box,snap_value
 from . import data_location, __version__
-from .data_dialog import DataDirectoryDialog
 from .core import (Store, data_dir, inspect_image, load_image, json_text, fingerprint,
     unique_path, save_derived, crop_image, stitch_image, tone_restore, EXTENSIONS, file_stamp, resize_image, normalize_category, validate_note, searchable_tags,
     NOTE_IMPORT_CONFIRM, note_json_files, note_import_question, note_import_summary)
 from .vendor.prompt_converter import BMKPromptSyntaxConverter
 from .tagger import Tagger, model_signature, inference_signature
-from .batch import BatchTagJob
 from .library import IndexJob, FolderWatch, folder_snapshot
 from .library_view import LibraryView
 from .library_disk import SearchExtras
 from .sessions import Sessions
-from .relink import relink_source
-from .prompt_tools import export_stem
-from .wildcard_dialog import WildcardDialog
-from .note_fields import NoteFieldsDialog, compile_loras
-from .model_dialog import ModelDownloadDialog
-from .queue_dialog import QueueDialog
-from .gpu_tone import tone_restore_cuda
-from .color import normalize_source,high_precision
-from .stitch_dialog import StitchDialog
-from .dialogs import ResizeDialog, CompareDialog, MaskDialog, ToneDialog, RevisionDialog
+
+# 기동 시 불필요한 다이얼로그·네트워크·이미지 가공 모듈은 실제 사용 시점에 지연 로드합니다.
+_LAZY_EXPORTS = {
+    'DataDirectoryDialog': ('.data_dialog', 'DataDirectoryDialog'),
+    'BatchTagJob': ('.batch', 'BatchTagJob'),
+    'relink_source': ('.relink', 'relink_source'),
+    'export_stem': ('.prompt_tools', 'export_stem'),
+    'WildcardDialog': ('.wildcard_dialog', 'WildcardDialog'),
+    'NoteFieldsDialog': ('.note_fields', 'NoteFieldsDialog'),
+    'compile_loras': ('.note_fields', 'compile_loras'),
+    'ModelDownloadDialog': ('.model_dialog', 'ModelDownloadDialog'),
+    'QueueDialog': ('.queue_dialog', 'QueueDialog'),
+    'tone_restore_cuda': ('.gpu_tone', 'tone_restore_cuda'),
+    'normalize_source': ('.color', 'normalize_source'),
+    'high_precision': ('.color', 'high_precision'),
+    'StitchDialog': ('.stitch_dialog', 'StitchDialog'),
+    'ResizeDialog': ('.dialogs', 'ResizeDialog'),
+    'CompareDialog': ('.dialogs', 'CompareDialog'),
+    'MaskDialog': ('.dialogs', 'MaskDialog'),
+    'ToneDialog': ('.dialogs', 'ToneDialog'),
+    'RevisionDialog': ('.dialogs', 'RevisionDialog'),
+}
+
+def __getattr__(name):
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+    value = getattr(importlib.import_module(spec[0], __package__), spec[1])
+    globals()[name] = value
+    return value
+
+def _lazy(name):
+    return globals()[name] if name in globals() else __getattr__(name)
 
 def configure_app(app):
-    # Also provides real glyphs on Qt's offscreen platform used for visual QA.
-    fonts=Path(os.environ.get('WINDIR','C:/Windows'))/'Fonts'
-    for name in ('malgun.ttf','malgunbd.ttf','segoeui.ttf'):
-        if (fonts/name).is_file():QFontDatabase.addApplicationFont(str(fonts/name))
+    # offscreen 플랫폼(시각 QA)에서만 Windows 시스템 폰트를 직접 등록하고, 일반 Windows GUI는 시스템 폰트를 그대로 씁니다.
+    if app.platformName().lower() == 'offscreen':
+        fonts=Path(os.environ.get('WINDIR','C:/Windows'))/'Fonts'
+        for name in ('malgun.ttf','malgunbd.ttf','segoeui.ttf'):
+            if (fonts/name).is_file():QFontDatabase.addApplicationFont(str(fonts/name))
     app.setFont(QFont('Malgun Gothic',10))
     app.setStyle('Fusion');apply_theme(app)
 
@@ -134,9 +156,11 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         self.folder=None
         self.load_stamp=None
         self.closing_requested=False;self.closed=False
+        appearance=self.store.state('appearance') or {}
+        apply_theme(QApplication.instance(),appearance.get('theme','light'))
         self.build()
-        self.appearance=self.store.state('appearance') or {}
-        self.apply_appearance()
+        self.appearance=appearance
+        self.apply_appearance(refresh_notes=False)
         self.refresh_notes()
         self.restore_library()
         self.restore_window_state()
@@ -162,11 +186,12 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         editor.textChanged.connect(lambda:copy.setEnabled(bool(editor.toPlainText())))
         return row(caption(label,'field'),copy)
 
-    def apply_appearance(self):
-        apply_theme(QApplication.instance(),self.appearance.get('theme','light'))
-        self.viewer.setBackgroundBrush(QColor(CANVAS));refresh_highlighting()
+    def apply_appearance(self,refresh_notes=True):
+        changed=apply_theme(QApplication.instance(),self.appearance.get('theme','light'))
+        self.viewer.setBackgroundBrush(QColor(CANVAS))
+        if changed:refresh_highlighting()
         for key,section in getattr(self,'sections',{}).items():section.set_expanded((self.appearance.get('sections') or {}).get(key,section.default))
-        if hasattr(self,'notes'):self.refresh_notes()
+        if refresh_notes and changed and hasattr(self,'notes'):self.refresh_notes()
         if hasattr(self,'note_tabs') and self.preview_index():self.set_tab_preview(self.preview_index(),True)  # recolor the icon for the theme
         self.viewer.set_interpolation(self.appearance.get('interpolation','smooth'))
         try:self.viewer.overscroll=max(0,min(50,int(self.appearance.get('overscroll',25))))
@@ -181,7 +206,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
 
     def resize_thumbnails(self,size):
         self.library.set_thumbnail_size(96 if getattr(self,'active_workspace',None)=='work' else size);self.thumbnail_label.setText(f'{size}px')
-        if hasattr(self,'appearance'):
+        if hasattr(self,'appearance') and self.appearance.get('thumbnail_size')!=size:
             self.appearance['thumbnail_size']=size;self.store.state('appearance',self.appearance)
 
     def save_interpolation(self,mode):
@@ -212,7 +237,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         naming=QLineEdit(self.appearance.get('export_pattern','{source}_edited'));layout.addRow('내보내기 이름 규칙',naming)
         name_preview=QLabel();name_preview.setWordWrap(True);layout.addRow('이름 미리보기',name_preview)
         def preview_name():
-            try:name_preview.setText(export_stem(naming.text(),self.path or 'image.png',self.current.size if self.current else (1024,1024),self.note_title.text())+'.png')
+            try:name_preview.setText(_lazy('export_stem')(naming.text(),self.path or 'image.png',self.current.size if self.current else (1024,1024),self.note_title.text())+'.png')
             except ValueError as exc:name_preview.setText(str(exc))
         naming.textChanged.connect(preview_name);preview_name()
         layout.addRow(note('{source} {date} {time} {width} {height} {note} · 금지 문자는 자동 정리'))
@@ -230,7 +255,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         controls=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel)
         controls.button(QDialogButtonBox.StandardButton.Save).setText('저장');controls.button(QDialogButtonBox.StandardButton.Cancel).setText('취소')
         def accept_settings():
-            try:export_stem(naming.text(),'image.png',(1024,1024))
+            try:_lazy('export_stem')(naming.text(),'image.png',(1024,1024))
             except ValueError as exc:self.error(str(exc));return
             if sync_problem():self.error(sync_problem());return
             dialog.accept()
@@ -249,7 +274,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         if self.jobs:
             self.error('폴더 감시·태깅·다운로드 등 진행 중인 작업을 마친 뒤 데이터 폴더를 변경하세요.');return False
         self.stop_note_sync()  # no note folder sync may start while the data folder is chosen and copied
-        dialog=DataDirectoryDialog(self.store.root,self)
+        dialog=_lazy('DataDirectoryDialog')(self.store.root,self)
         if dialog.exec()!=QDialog.DialogCode.Accepted:self.resume_note_sync();return False
         if self.jobs:
             self.resume_note_sync();self.error('폴더 선택 중 시작된 백그라운드 작업이 있습니다. 완료 또는 취소 후 다시 변경하세요.');return False
@@ -524,9 +549,13 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         on_grid(host)
         self.setCentralWidget(host)
         self.autosave=QTimer(self);self.autosave.setSingleShot(True);self.autosave.setInterval(600);self.autosave.timeout.connect(self.save_draft)
-        for editor in (self.draft,self.draft_negative,self.memo): editor.textChanged.connect(lambda:self.autosave.start() if not self.loading else None)
-        self.note_title.textChanged.connect(lambda:self.autosave.start() if not self.loading else None)
-        self.note_category.currentTextChanged.connect(lambda:self.autosave.start() if not self.loading else None)
+        def _mark_draft_dirty(*args):
+            if not self.loading:
+                self.autosave.start()
+                self.schedule_workspace_status()
+        for editor in (self.draft,self.draft_negative,self.memo): editor.textChanged.connect(_mark_draft_dirty)
+        self.note_title.textChanged.connect(_mark_draft_dirty)
+        self.note_category.currentTextChanged.connect(_mark_draft_dirty)
         for shortcut,fn in [('Ctrl+O',self.open_file),('Ctrl+Shift+V',self.paste),('Ctrl+S',lambda:self.save_note() if self.note_mode else self.save_draft())]:
             action=QAction(self);action.setShortcut(QKeySequence(shortcut));action.triggered.connect(fn);self.addAction(action)
         self.note_shortcuts={}
@@ -545,8 +574,12 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         job=Job(fn);self.jobs.append(job)
         job.result.connect(lambda result:self.safe(lambda:callback(result)))
         job.failed.connect(self.error)
-        job.finished.connect(lambda:self.jobs.remove(job))
+        def finish():
+            self.jobs.remove(job)
+            self.schedule_workspace_status()
+        job.finished.connect(finish)
         job.start()
+        self.schedule_workspace_status()
         return job
     def require_image(self):
         if self.current is None:
@@ -559,7 +592,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
             stamp=file_stamp(path);info=inspect_image(path);im=load_image(path);source_hash=fingerprint(path)
             if file_stamp(path)!=stamp:raise ValueError('읽는 중 이미지가 변경되었습니다. 다시 열어주세요.')
             return stamp,info,im,source_hash
-        if high_precision(path):
+        if _lazy('high_precision')(path):
             result=self.session_operation(read_source,'고정밀 원본과 SDR 미리보기를 읽고 있습니다…')
             if result is None:return False
             stamp,info,im,source_hash=result
@@ -608,6 +641,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         if restore_error:self.source.setText(restore_error+' · 원본 이미지만 열었습니다.')
         self.refresh_saved_tags()
         self.save_window_state()
+        self.schedule_workspace_status()
         return True
     def show_branch(self):
         branch=self.branch_choice.currentData()
@@ -623,24 +657,31 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         self.statusBar().showMessage('선택한 정적 텍스트를 작업 프롬프트로 복사했습니다. 원본 메타데이터는 유지됩니다.')
     def add_paths(self,paths,open_first=True,restore_hidden=True):
         self.index_cancelled=False
-        accepted=[]
-        for p in paths:
-            p=Path(p)
-            if p.suffix.lower() in EXTENSIONS and p.is_file():
-                key=str(p.resolve())
-                if key in self.removed_paths:
-                    if not restore_hidden:continue
-                    self.store.reveal_paths([key]);self.removed_paths.discard(key)
-                accepted.append(key)
-                if key not in self.library_items:
-                    item=self.library.add_path(key,p.name);self.library_items[key]=item
-                    self.searchable[key]=p.name.casefold()
-        for key in accepted:
+        accepted=[];to_reveal=[];new_entries=[];seen_new=set();stamps={}
+        for raw in paths:
+            p=Path(raw)
+            if p.suffix.lower() not in EXTENSIONS:continue
             try:
-                if self.index_stamps.get(key)!=file_stamp(key):self.pending_index.add(key)
-            except OSError:pass
+                resolved=p.resolve();st=resolved.stat()
+            except OSError:continue
+            if not stat.S_ISREG(st.st_mode):continue
+            key=str(resolved)
+            if key in self.removed_paths:
+                if not restore_hidden:continue
+                to_reveal.append(key);self.removed_paths.discard(key)
+            accepted.append(key);stamps[key]=f'{st.st_mtime_ns}:{st.st_size}'
+            if key not in self.library_items and key not in seen_new:
+                seen_new.add(key);new_entries.append((key,p.name))
+        if to_reveal:self.store.reveal_paths(to_reveal)
+        if new_entries:
+            for item in self.library.add_paths(new_entries):
+                self.library_items[item.path]=item;self.searchable[item.path]=item.title.casefold()
+        for key,stamp in stamps.items():
+            if self.index_stamps.get(key)!=stamp:self.pending_index.add(key)
         self.start_index()
-        self.search_changed(self.search.text())
+        if self.search.text() or self.library.filters or self.library.transient_paths is not None:
+            self.search_changed(self.search.text())
+        self.schedule_workspace_status()
         if accepted and open_first:self.safe(lambda:self.load(accepted[0]))
 
     def restore_library(self):
@@ -671,8 +712,9 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
             self.jobs.remove(job);self.index_job=None;self.indexing.clear()
             watching=' · 감시 중' if self.watch_toggle.isChecked() else ''
             self.library_status.setText(f'{self.library.count()}개 이미지 · 색인 대기 {len(self.pending_index)}개{watching}')
+            self.schedule_workspace_status()
             self.start_index()
-        job.finished.connect(finished);job.start()
+        job.finished.connect(finished);job.start();self.schedule_workspace_status()
 
     def index_failed(self,path,error):
         if path in self.removed_paths:return
@@ -749,6 +791,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         for path in paths:
             self.library_items.pop(path,None);self.searchable.pop(path,None);self.index_stamps.pop(path,None)
         self.statusBar().showMessage(f'{len(paths)}개 항목을 목록에서 제거했습니다. 원본·작업 텍스트는 유지되며 이미지/폴더 열기로 다시 추가할 수 있습니다.')
+        self.schedule_workspace_status()
     def undo_library_removal(self):
         if not self.removal_history:return
         paths=self.removal_history.pop();self.restore_removed_button.setEnabled(bool(self.removal_history))
@@ -759,7 +802,12 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         self.statusBar().showMessage(f'목록 제거를 되돌렸습니다. 현재 검색은 유지됩니다.'+(f' 파일이 없는 {missing}개는 다시 표시할 수 없습니다.' if missing else ''))
     def refresh_notes(self,*args):
         scroll=self.notes.verticalScrollBar().value();selected=self.notes.currentItem();selected_id=selected.data(0,Qt.ItemDataRole.UserRole) if selected else self.note_id
-        collapsed=self.collapsed_note_folders();searching=bool(self.note_search.text())
+        tree_state=self.store.state('note_tree')
+        raw_collapsed=tree_state.get('collapsed') if isinstance(tree_state,dict) else None
+        collapsed={key for key in raw_collapsed if isinstance(key,str)} if isinstance(raw_collapsed,list) else set()
+        raw_folders=tree_state.get('folders') if isinstance(tree_state,dict) else None
+        empty_folders=[category for category in dict.fromkeys(normalize_category(value) for value in raw_folders if isinstance(value,str)) if category] if isinstance(raw_folders,list) else []
+        query=self.note_search.text();archived_only=self.show_archived.isChecked();searching=bool(query)
         blocker=QSignalBlocker(self.notes)
         # Re-selecting the current note must not auto-scroll: Qt would re-expand its collapsed folders, also later on show.
         autoscroll=self.notes.hasAutoScroll();self.notes.setAutoScroll(False)
@@ -773,14 +821,14 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
                     folder=QTreeWidgetItem([part,'']);folder.setIcon(0,folder_icon);folder.setData(0,Qt.ItemDataRole.UserRole+1,path);parent.addChild(folder);folders[path]=folder;folder.setExpanded(searching or path not in collapsed)
                 counts[path]=counts.get(path,0)+count;parent=folders[path]
             return parent
-        for record in self.store.note_entries(self.note_search.text(),self.show_archived.isChecked()):
-            nid,title,body,category,archived=record
+        headers=self.store.note_headers(query,archived_only)
+        for nid,title,category,archived in headers:
             parent=folder_for(category,1)
             item=QTreeWidgetItem([title,'']);item.setIcon(0,note_icon);item.setData(0,Qt.ItemDataRole.UserRole,nid);parent.addChild(item)
             if nid==selected_id:self.notes.setCurrentItem(item)
         # Folders made from the menu hold no note yet; a search shows matching notes only.
         if not searching:
-            for category in self.note_folders():folder_for(category,0)
+            for category in empty_folders:folder_for(category,0)
         muted=QColor(tokens()['muted'])
         for path,folder in folders.items():
             folder.setText(1,str(counts.get(path,0)));folder.setForeground(1,muted);folder.setTextAlignment(1,Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter)
@@ -788,7 +836,8 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         self.notes.doItemsLayout();self.notes.verticalScrollBar().setValue(scroll);self.notes.setAutoScroll(autoscroll)
         del blocker
         current=self.note_category.currentText();self.note_category.blockSignals(True);self.note_category.clear()
-        self.note_category.addItems(['']+sorted({r[3] for r in self.store.note_entries() if r[3]}|set(self.note_folders())));self.note_category.setCurrentText(current);self.note_category.blockSignals(False)
+        categories={r[2] for r in headers if r[2]} if (not searching and not archived_only) else set(self.store.note_categories())
+        self.note_category.addItems(['']+sorted(categories|set(empty_folders)));self.note_category.setCurrentText(current);self.note_category.blockSignals(False)
         self.update_note_shortcuts()
     def collapsed_note_folders(self):
         state=self.store.state('note_tree');values=state.get('collapsed') if isinstance(state,dict) else None
@@ -919,6 +968,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
                 self.note_tabs.setTabData(self.document_index,{**(self.note_tabs.tabData(self.document_index) or {}),'id':self.note_id})
                 self.note_tabs.setTabText(self.document_index,title)
         if not self.loading:self.save_documents()
+        self.schedule_workspace_status()
     @property
     def note_extra(self):return self._note_extra
     @note_extra.setter
@@ -927,7 +977,8 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         self._note_extra=value;self.show_note_loras()
     def show_note_loras(self):
         if not hasattr(self,'lora_box'):return
-        text,off=compile_loras(self._note_extra.get('loras'))
+        loras=self._note_extra.get('loras')
+        text,off=_lazy('compile_loras')(loras) if loras else ('',[])
         if self.lora_view.toPlainText()!=text:self.lora_view.setPlainText(text)
         self.lora_off.setText('사용 안 함으로 제외: '+', '.join(off) if off else '');self.lora_off.setVisible(bool(off))
         self.lora_box.setVisible(bool(text or off))
@@ -1125,7 +1176,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
     def note_history(self):
         self.save_draft()
         if not self.note_id:self.statusBar().showMessage('먼저 노트를 저장하거나 목록에서 선택하세요.');return
-        dialog=RevisionDialog(self.store.revisions(self.note_id),self)
+        dialog=_lazy('RevisionDialog')(self.store.revisions(self.note_id),self)
         if dialog.exec()==QDialog.DialogCode.Accepted and dialog.revision_id is not None:self.restore_note_version(dialog.revision_id)
     def restore_note_version(self,revision_id):
         self.save_draft();nid=self.note_id
@@ -1184,7 +1235,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
     def edit_note_fields(self):
         if not self.note_mode:
             self.statusBar().showMessage('추가 필드는 노트를 열거나 새 노트를 만든 뒤 편집하세요.');return
-        dialog=NoteFieldsDialog(self.note_body(),self)
+        dialog=_lazy('NoteFieldsDialog')(self.note_body(),self)
         if dialog.exec()==QDialog.DialogCode.Accepted:
             self.note_extra=dialog.result;self.save_draft();self.statusBar().showMessage('BMK 추가 필드를 저장했습니다. 미지원 키는 유지됩니다.')
     def edit_note_json(self):
@@ -1205,7 +1256,9 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
     def copy_text(self,text):
         QApplication.clipboard().setText(text);self.statusBar().showMessage('텍스트를 복사했습니다.')
     def copy_image(self):
-        if self.require_image():QApplication.clipboard().setImage(ImageQt(self.current).copy());self.statusBar().showMessage('작업 이미지 픽셀을 복사했습니다. 원본 메타데이터는 파일 복사를 사용하세요.')
+        if self.require_image():
+            from PIL.ImageQt import ImageQt
+            QApplication.clipboard().setImage(ImageQt(self.current).copy());self.statusBar().showMessage('작업 이미지 픽셀을 복사했습니다. 원본 메타데이터는 파일 복사를 사용하세요.')
     def copy_file(self):
         if self.path:
             mime=QMimeData();mime.setUrls([QUrl.fromLocalFile(str(self.path))]);QApplication.clipboard().setMimeData(mime);self.statusBar().showMessage('원본 파일을 복사했습니다.')
@@ -1234,7 +1287,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         self.safe(work)
     def expand_work_wildcards(self):
         token=(self.path,self.note_id,self.document_index)
-        dialog=WildcardDialog(self.store.root/'wildcards',self.draft.toPlainText(),self.draft_negative.toPlainText(),self)
+        dialog=_lazy('WildcardDialog')(self.store.root/'wildcards',self.draft.toPlainText(),self.draft_negative.toPlainText(),self)
         if dialog.exec()==QDialog.DialogCode.Accepted and dialog.result is not None and token==(self.path,self.note_id,self.document_index):
             editor=self.draft if dialog.target.currentIndex()==0 else self.draft_negative
             replace_text(editor,dialog.result);self.save_draft()
@@ -1287,7 +1340,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
 
     def download_model(self):
         if self.tag_busy:self.statusBar().showMessage('현재 태깅이 끝난 뒤 모델을 변경하세요.');return
-        dialog=ModelDownloadDialog(self.store.root/'models',self)
+        dialog=_lazy('ModelDownloadDialog')(self.store.root/'models',self)
         if dialog.exec()==QDialog.DialogCode.Accepted and dialog.installed:
             self.model_path.setText(dialog.installed);self._save_model_path(dialog.installed)
     def choose_model(self):
@@ -1310,7 +1363,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
             if path not in known:self.tag_queue.append(path);known.add(path)
         self.save_queue();self.statusBar().showMessage(f'대기열 {len(self.tag_queue)}개 · 대기열 관리에서 실행하세요.')
     def open_queue(self):
-        if self.queue_dialog is None:self.queue_dialog=QueueDialog(self)
+        if self.queue_dialog is None:self.queue_dialog=_lazy('QueueDialog')(self)
         self.queue_dialog.refresh();self.queue_dialog.show();self.queue_dialog.raise_()
     def run_queue(self):
         if self.tag_busy or not self.tag_queue:return
@@ -1334,7 +1387,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         self.model_path.setEnabled(False);self.batch_size.setEnabled(False)
         self.tag_progress.setRange(0,len(paths));self.tag_progress.setValue(0);self.job_log.clear()
         self.tag_status.setText(f'{len(paths)}개 이미지 · 모델 로딩 / 캐시 확인 중…')
-        job=BatchTagJob(paths,model,self.tagger,self.store.root,self.batch_size.value());self.batch_job=job;self.jobs.append(job)
+        job=_lazy('BatchTagJob')(paths,model,self.tagger,self.store.root,self.batch_size.value());self.batch_job=job;self.jobs.append(job)
         processed=set()
         if queued:
             job.item_ready.connect(lambda payload:processed.add(payload['path']))
@@ -1351,7 +1404,8 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
                 if job.stats.get('cancelled') or job.stats.get('fatal'):self.queue_running=False
                 self.save_queue()
                 if self.queue_running:QTimer.singleShot(0,self.process_queue)
-        job.finished.connect(finished);job.start()
+            self.schedule_workspace_status()
+        job.finished.connect(finished);job.start();self.schedule_workspace_status()
     def tags_ready(self,payload):
         self.job_log.appendPlainText(('캐시' if payload['cached'] else '완료')+' · '+Path(payload['path']).name)
         self.search_extra.setdefault(payload['path'],{}).update({'tags':searchable_tags(payload['result']),'stamp':payload['stamp']})
@@ -1416,15 +1470,15 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
             self.viewer.display(self.current)
             if self.box:self.viewer.set_crop_box(self.box)
     def compare_images(self):
-        if self.require_image():CompareDialog(self.original,self.current,self).exec()
+        if self.require_image():_lazy('CompareDialog')(self.original,self.current,self).exec()
     def resize_current(self):
         if not self.require_image():return
-        token=self.current;dialog=ResizeDialog(self.current,self)
+        token=self.current;dialog=_lazy('ResizeDialog')(self.current,self)
         if dialog.exec()!=QDialog.DialogCode.Accepted or self.current is not token:return
         width,height,mode,bg=dialog.settings()
         def done(image):
             if self.current is token and not self.closing_requested:
-                self.push();self.current=image;self.operations.append({'resize':[width,height],'mode':mode,'background':bg});self.viewer.display(image);self.set_box((0,0,*image.size))
+                self.push();self.current=image;self.operations.append({'resize':[width,height],'mode':mode,'background':bg});self.viewer.display(image);self.set_box((0,0,*image.size));self.schedule_workspace_status()
         self.task(lambda:resize_image(token,width,height,mode,bg),done)
     def push(self):
         self.history.append((self.current.copy(),self.rotation,self.box,self.crop_context, list(self.operations)))
@@ -1434,6 +1488,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
             self.current,self.rotation,self.box,self.crop_context,self.operations=self.history.pop();self.viewer.display(self.current)
             if self.box:self.set_box(self.box)
             if not self.image_dirty():self.discard_recovery(self.path)
+            self.schedule_workspace_status()
     def toggle_crop(self,on):
         if on and self.current:
             self.viewer.display(self.current,fit=False)
@@ -1449,7 +1504,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
     def change_crop_snap(self):
         step=self.crop_snap.currentData() or 1;self.viewer.crop_snap=step
         for spin in self.coords:spin.setSingleStep(step)
-        if hasattr(self,'appearance'):
+        if hasattr(self,'appearance') and self.appearance.get('crop_snap')!=step:
             self.appearance['crop_snap']=step;self.store.state('appearance',self.appearance)
     def set_ratio(self,text):
         self.viewer.ratio=0 if text=='자유' else float(text.split(':')[0])/float(text.split(':')[1])
@@ -1474,7 +1529,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         self.set_box((x,y,w,h))
     def rotate(self):
         if self.require_image():
-            self.push();self.current=self.current.rotate(-90,expand=True);self.rotation=(self.rotation+90)%360;self.operations.append({'rotate':90});self.viewer.display(self.current);self.set_box((0,0,*self.current.size))
+            self.push();self.current=self.current.rotate(-90,expand=True);self.rotation=(self.rotation+90)%360;self.operations.append({'rotate':90});self.viewer.display(self.current);self.set_box((0,0,*self.current.size));self.schedule_workspace_status()
     def apply_crop(self):
         if not self.require_image():return
         def work():
@@ -1484,7 +1539,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
             basepath=unique_path(self.store.root/'crop_sources',datetime.now().strftime('%Y%m%d-%H%M%S'))
             self.current.save(basepath)
             self.crop_context={'base':str(basepath),'base_hash':fingerprint(basepath),'box':list(self.box),'rotation':0,'source':str(self.path)}
-            self.current=result;self.operations.append({'crop':self.crop_context});self.rotation=0;self.viewer.display(result);self.set_box((0,0,*result.size));self.crop_toggle.setChecked(False)
+            self.current=result;self.operations.append({'crop':self.crop_context});self.rotation=0;self.viewer.display(result);self.set_box((0,0,*result.size));self.crop_toggle.setChecked(False);self.schedule_workspace_status()
             self.statusBar().showMessage('크롭 적용 완료. 내보내기 후 외부 수정본을 불러와 합성할 수 있습니다.')
         self.safe(work)
     def open_crop_record(self):
@@ -1506,14 +1561,15 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
             region=crop_image(load_image(ctx['base']),ctx['box'],ctx['rotation'])
             mask=None
             if ctx.get('mask'):
+                from PIL import Image
                 if fingerprint(ctx['mask'])!=ctx['mask_hash']:raise ValueError('저장된 마스크 파일이 변경되었습니다.')
                 with Image.open(ctx['mask']) as saved:mask=saved.convert('L')
-            dialog=MaskDialog(region,mask,self)
+            dialog=_lazy('MaskDialog')(region,mask,self)
             if dialog.exec()==QDialog.DialogCode.Accepted and self.crop_context is ctx:
                 path=unique_path(self.store.root/'masks',datetime.now().strftime('%Y%m%d-%H%M%S'))
                 dialog.canvas.result().save(path);self.push()
                 self.crop_context={**ctx,'mask':str(path),'mask_hash':fingerprint(path)}
-                self.operations.append({'mask':str(path)})
+                self.operations.append({'mask':str(path)});self.schedule_workspace_status()
                 self.statusBar().showMessage('스티치 마스크를 저장했습니다. 외부 수정본 합성 시 적용됩니다.')
         self.safe(work)
     def stitch(self):
@@ -1525,12 +1581,13 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
             if fingerprint(ctx['base'])!=ctx['base_hash']:raise ValueError('크롭 원본 파일이 변경되었습니다.')
             mask=None
             if ctx.get('mask'):
+                from PIL import Image
                 if fingerprint(ctx['mask'])!=ctx['mask_hash']:raise ValueError('저장된 마스크 파일이 변경되었습니다.')
                 with Image.open(ctx['mask']) as im:mask=im.convert('L')
             return load_image(ctx['base']),load_image(path),mask
         prepared=self.session_operation(prepare,'스티치 이미지와 마스크를 확인하고 있습니다…')
         if prepared is None:return
-        base,patch,mask=prepared;dialog=StitchDialog(base,patch,mask,ctx,self.feather.value(),self)
+        base,patch,mask=prepared;dialog=_lazy('StitchDialog')(base,patch,mask,ctx,self.feather.value(),self)
         if dialog.exec()!=QDialog.DialogCode.Accepted:return
         dx,dy,angle,scale,feather=dialog.settings()
         def compute():
@@ -1540,7 +1597,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         def done(result):
             if self.current is token and self.crop_context==ctx and not self.closing_requested:
                 self.push();self.current=result;self.operations.append({'stitch':path,'context':ctx,'offset':[dx,dy],'angle':angle,'scale':scale,'feather':feather})
-                self.crop_context=None;self.viewer.display(result);self.set_box((0,0,*result.size))
+                self.crop_context=None;self.viewer.display(result);self.set_box((0,0,*result.size));self.schedule_workspace_status()
         self.task(compute,done)
     def choose_reference(self):
         path,_=QFileDialog.getOpenFileName(self,'톤 기준 이미지','','Images (*.png *.jpg *.jpeg *.webp)')
@@ -1559,7 +1616,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
             enabled=mode.currentData()=='hdr'
             for widget in (encoding,exposure,tone,premult):widget.setEnabled(enabled)
         mode.currentIndexChanged.connect(mode_changed)
-        if high_precision(path):
+        if _lazy('high_precision')(path):
             mode.setCurrentIndex(1)
             if path.suffix.lower()=='.png':encoding.setCurrentIndex(1);tone.setCurrentIndex(1)
         mode_changed()
@@ -1569,13 +1626,13 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         options={'mode':mode.currentData(),'encoding':encoding.currentData(),'exposure':exposure.value(),'tone_map':tone.currentData(),'premultiplied':premult.isChecked()}
         def work():
             if fingerprint(path)!=source_hash:raise ValueError('원본이 변경되어 색상 변환을 중단했습니다.')
-            result=normalize_source(path,**options)
+            result=_lazy('normalize_source')(path,**options)
             if fingerprint(path)!=source_hash:raise ValueError('변환 중 원본이 변경되었습니다.')
             return result
         def done(result):
             if self.current is not token or self.path!=path or self.closing_requested:return
             image,record=result;self.push();self.current=image;self.rotation=0;self.crop_context=None
-            self.operations=[{'color_normalization':record}];self.viewer.display(image);self.set_box((0,0,*image.size))
+            self.operations=[{'color_normalization':record}];self.viewer.display(image);self.set_box((0,0,*image.size));self.schedule_workspace_status()
             self.statusBar().showMessage('sRGB 작업본으로 정규화했습니다. 원본 파일은 유지됩니다.')
         self.task(work,done)
     def preview_tone(self):
@@ -1584,7 +1641,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         if not ref:self.error('기준 이미지를 선택하세요.');return
         token=self.current
         def work():
-            dialog=ToneDialog(token,load_image(ref),self.strength.value(),self.levels.value(),self.luminance.isChecked(),self)
+            dialog=_lazy('ToneDialog')(token,load_image(ref),self.strength.value(),self.levels.value(),self.luminance.isChecked(),self)
             if dialog.exec()==QDialog.DialogCode.Accepted and self.current is token:
                 self.strength.setValue(dialog.strength.value()/100);self.restore_tone()
         self.safe(work)
@@ -1597,12 +1654,12 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         self.statusBar().showMessage('톤 복원 계산 중… 다른 이미지로 이동하면 결과를 적용하지 않습니다.')
         def done(result):
             if self.current is token and not self.closing_requested:
-                self.push();self.current=result;self.operations.append({'tone':ref,'strength':strength,'levels':levels,'luminance':lum,'backend':backend});self.viewer.display(result);self.statusBar().showMessage('톤 복원을 적용했습니다. 원본 보기 / 실행 취소로 비교할 수 있습니다.')
-        restore=tone_restore_cuda if backend=='cuda' else tone_restore
+                self.push();self.current=result;self.operations.append({'tone':ref,'strength':strength,'levels':levels,'luminance':lum,'backend':backend});self.viewer.display(result);self.schedule_workspace_status();self.statusBar().showMessage('톤 복원을 적용했습니다. 원본 보기 / 실행 취소로 비교할 수 있습니다.')
+        restore=_lazy('tone_restore_cuda') if backend=='cuda' else tone_restore
         self.task(lambda:restore(content,load_image(ref),strength,levels,lum),done)
     def export_image(self):
         if not self.require_image():return False
-        stem=self.safe(lambda:export_stem(self.appearance.get('export_pattern','{source}_edited'),self.path or 'image.png',self.current.size,self.note_title.text()))
+        stem=self.safe(lambda:_lazy('export_stem')(self.appearance.get('export_pattern','{source}_edited'),self.path or 'image.png',self.current.size,self.note_title.text()))
         if stem is None:return False
         proposed=unique_path(self.store.root/'exports',stem)
         path,_=QFileDialog.getSaveFileName(self,'PNG 작업본 내보내기',str(proposed),'PNG (*.png)')
@@ -1612,6 +1669,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
                 saved=save_derived(self.current,Path(path).with_suffix('.png'),record)
                 self.exported_state=self.edit_state()
                 self.discard_recovery(self.path)
+                self.schedule_workspace_status()
                 self.statusBar().showMessage(f'저장 완료: {saved} · 기록: .bmk.json')
                 return True
             return bool(self.safe(work))
@@ -1636,10 +1694,10 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         job=Job(lambda:self.recovery.save(content,state));self.recovery_job=job;self.jobs.append(job)
         def saved(result):
             if self.recovery_versions.get(key,0)!=version:self.recovery.remove(key);return
-            self.recovery_saved[key]=signature
+            self.recovery_saved[key]=signature;self.schedule_workspace_status()
             if str(self.path)==key:self.statusBar().showMessage('자동 복구본 저장 완료 · 원본은 유지됩니다.',3000)
-        def finish():self.jobs.remove(job);self.recovery_job=None
-        job.result.connect(saved);job.failed.connect(lambda error:self.statusBar().showMessage('자동 복구 저장 실패: '+error));job.finished.connect(finish);job.start()
+        def finish():self.jobs.remove(job);self.recovery_job=None;self.schedule_workspace_status()
+        job.result.connect(saved);job.failed.connect(lambda error:self.statusBar().showMessage('자동 복구 저장 실패: '+error));job.finished.connect(finish);job.start();self.schedule_workspace_status()
     def session_operation(self,fn,title,quiet=False):
         dialog=CheckpointWait(self);dialog.setWindowTitle('편집 작업');layout=QVBoxLayout(dialog);layout.addWidget(QLabel(title))
         progress=QProgressBar();progress.setRange(0,0);layout.addWidget(progress)
@@ -1657,7 +1715,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         saved=self.session_operation(lambda:self.sessions.save(content,state),'이미지와 크롭 작업을 보관하고 있습니다…')
         if saved:
             self.discard_recovery(self.path)
-            self.checkpoint_state=json_text({'operations':state['operations'],'crop_context':state['crop_context']});self.save_window_state();self.statusBar().showMessage('편집 작업을 보관했습니다. 원본을 다시 열면 작업본이 복원됩니다.');return True
+            self.checkpoint_state=json_text({'operations':state['operations'],'crop_context':state['crop_context']});self.save_window_state();self.schedule_workspace_status();self.statusBar().showMessage('편집 작업을 보관했습니다. 원본을 다시 열면 작업본이 복원됩니다.');return True
         return False
     def open_edit_sessions(self):
         dialog=QDialog(self);dialog.setWindowTitle('보관한 편집 작업');dialog.resize(720,400);layout=QVBoxLayout(dialog)
@@ -1683,9 +1741,9 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         new,_=QFileDialog.getOpenFileName(self,'이동한 동일 원본 선택 — SHA256 검증','','Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff *.exr)')
         if not new:return
         self.save_draft()
-        result=self.session_operation(lambda:relink_source(self.store.root,old,new),'원본과 보관 작업의 해시를 검증하고 연결을 복사합니다…')
+        result=self.session_operation(lambda:_lazy('relink_source')(self.store.root,old,new),'원본과 보관 작업의 해시를 검증하고 연결을 복사합니다…')
         if result:
-            self.removed_paths=self.store.hidden_paths();self.search_extra=SearchExtras(self.store)
+            self.removed_paths=self.store.hidden_paths();self.search_extra=SearchExtras(self.store);self.refresh_favorite_badges()
             self.library.remove_paths([old]);self.library_items.pop(old,None);self.searchable.pop(old,None);self.index_stamps.pop(old,None)
             self.add_paths([result],False);item.setData(Qt.ItemDataRole.UserRole,result);item.setText('재연결 완료 · '+result)
             self.statusBar().showMessage('재연결 완료 · 이전 기록은 유지했습니다. 열기를 눌러 복원하세요.')

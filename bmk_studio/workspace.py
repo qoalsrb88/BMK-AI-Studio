@@ -305,10 +305,19 @@ class WorkspaceMixin:
         self.refresh_favorite_badges()
         self.set_browser_state(state);self.note_search.setText(state.get('note_query',''))
         self.workspace_mode.setCurrentIndex(max(0,self.workspace_mode.findData(state.get('mode','browse'))));self.switch_workspace()
-        self.workspace_timer=QTimer(self);self.workspace_timer.setInterval(500);self.workspace_timer.timeout.connect(self.update_workspace_status);self.workspace_timer.start()
+        self.workspace_timer=QTimer(self);self.workspace_timer.setSingleShot(True);self.workspace_timer.setInterval(50);self.workspace_timer.timeout.connect(self.update_workspace_status)
         self.library.selectionModel().selectionChanged.connect(self.update_workspace_status)
         self.library.searching.connect(self.update_workspace_status)
+        for sig in (self.library.records.rowsInserted,self.library.records.rowsRemoved,self.library.records.modelReset,
+                    self.library.proxy.rowsInserted,self.library.proxy.rowsRemoved,self.library.proxy.modelReset,self.library.proxy.layoutChanged):
+            sig.connect(self.schedule_workspace_status)
+        self.watch_toggle.toggled.connect(self.schedule_workspace_status)
         self.update_workspace_status()
+
+    def schedule_workspace_status(self,*args,delay=50):
+        if self.closed or self.closing_requested or not hasattr(self,'workspace_timer'):return
+        if not self.workspace_timer.isActive() or self.workspace_timer.interval()>delay:
+            self.workspace_timer.start(delay)
 
     def save_browser_state(self):
         if not hasattr(self,'active_workspace'):return
@@ -317,25 +326,40 @@ class WorkspaceMixin:
         self.store.state('browser_workspace',{'query':self.search.text(),'filters':self.browser_filters(),'note_query':self.note_search.text(),'mode':mode,'positions':self.workspace_positions,'sizes':self.workspace_sizes})
 
     def update_workspace_status(self,*args):
-        if self.closing_requested:return
-        paths=self.selection_paths();self.selection_label.setText(f'선택 {len(paths)}개')
-        self.selection_actions.setEnabled(bool(paths))
-        self.browser_count.setText(f'{self.library.proxy.rowCount()} / {self.library.count()}개'+(' · 검색 중' if self.library.search_pending else ''))
-        text='텍스트 저장 대기' if self.autosave.isActive() else '텍스트 저장됨'
+        if self.closed or self.closing_requested:return
+        selected_count=len(self.library.selectionModel().selectedIndexes())
+        sel_text=f'선택 {selected_count}개'
+        if self.selection_label.text()!=sel_text:self.selection_label.setText(sel_text)
+        has_sel=selected_count>0
+        if self.selection_actions.isEnabled()!=has_sel:self.selection_actions.setEnabled(has_sel)
+        count_text=f'{self.library.proxy.rowCount()} / {self.library.count()}개'+(' · 검색 중' if self.library.search_pending else '')
+        if self.browser_count.text()!=count_text:self.browser_count.setText(count_text)
+        autosave_active=self.autosave.isActive()
+        text='텍스트 저장 대기' if autosave_active else '텍스트 저장됨'
         if self.path:
-            state=self.edit_state();text+=' · '+('이미지 미내보내기' if self.operations and state!=self.exported_state else '이미지 변경 없음 / 내보내기 완료')
-            if self.checkpoint_state==state and self.operations:text+=' · 편집 보관됨'
-            if self.recovery_saved.get(str(self.path))==state:text+=' · 현재 편집 복구본 저장됨'
-            fav=self.store.db.execute('SELECT rating FROM favorites WHERE path=?',(str(self.path),)).fetchone()
-            if fav:text+=' · 즐겨찾기'+(' ★'+str(fav[0]) if fav[0] else '')
-        self.save_status.setText(text)
+            path_str=str(self.path)
+            if self.operations or path_str in self.recovery_saved:
+                state=self.edit_state()
+                text+=' · '+('이미지 미내보내기' if self.operations and state!=self.exported_state else '이미지 변경 없음 / 내보내기 완료')
+                if self.checkpoint_state==state and self.operations:text+=' · 편집 보관됨'
+                if self.recovery_saved.get(path_str)==state:text+=' · 현재 편집 복구본 저장됨'
+            else:
+                text+=' · 이미지 변경 없음 / 내보내기 완료'
+            fav=self.library.favorite_ratings.get(path_str)
+            if fav is not None:text+=' · 즐겨찾기'+(' ★'+str(fav) if fav else '')
+        if self.save_status.text()!=text:self.save_status.setText(text)
         jobs=[]
         if self.index_job or self.pending_index:jobs.append(f'색인 대기 {len(self.pending_index)}')
         if self.tag_busy or self.queue_running:jobs.append('태깅 진행 중')
         if self.library.search_pending:jobs.append('검색 중')
         if self.watch_toggle.isChecked():jobs.append('폴더 감시 중')
         if self.jobs:jobs.append(f'백그라운드 작업 {len(self.jobs)}개')
-        self.jobs_status.setText(' · '.join(jobs) or '작업 대기')
+        jobs_text=' · '.join(jobs) or '작업 대기'
+        if self.jobs_status.text()!=jobs_text:self.jobs_status.setText(jobs_text)
+        # 활성 작업·자동 저장 대기가 있을 때만 저빈도 갱신을 이어가고 유휴 시 타이머를 정지합니다.
+        if autosave_active or self.jobs or self.index_job or self.pending_index or self.tag_busy or self.queue_running or self.library.search_pending:
+            if hasattr(self,'workspace_timer') and not self.workspace_timer.isActive():
+                self.workspace_timer.start(500)
 
     def prompt_snippets(self):
         dialog=QDialog(self);dialog.setWindowTitle('프롬프트 조각 · 기존 노트에서 가져오기');dialog.resize(650,600);layout=QVBoxLayout(dialog)
