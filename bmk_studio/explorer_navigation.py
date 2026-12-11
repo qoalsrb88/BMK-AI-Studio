@@ -21,7 +21,9 @@ class CardDelegate(QStyledItemDelegate):
                 glyph=pixmap('folder',side,fill=tokens()['surface2'],dpr=dpr)
                 p.drawPixmap(area.center().x()-side//2,area.center().y()-side//2,glyph)
             else:icon.paint(p,area,Qt.AlignmentFlag.AlignCenter)
-        paint_card(painter,opt,option.rect,content,text)
+        view=self.parent();panel=getattr(view,'panel',None)
+        badge='등록' if (row and not row[2] and panel is not None and panel.is_in_library(row[0])) else None
+        paint_card(painter,opt,option.rect,content,text,badge=badge)
 
 class ExplorerView(QListView):
     def __init__(self,panel):super().__init__();self.panel=panel;self.wheel_remainder=0;self.setItemDelegate(CardDelegate(self))

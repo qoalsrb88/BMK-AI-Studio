@@ -26,7 +26,8 @@ from .appearance import apply_theme, decorate, icon, ghost, caption, tokens, on_
 from .hints import HintListWidget
 from .background import JobCenter
 from .prompt_highlight import PromptEdit, refresh_all as refresh_highlighting
-from .chips import flow
+from .chips import ChipRow, flow
+from .metadata import format_key_params_summary
 from .adaptive_tabs import AdaptiveTabWidget
 from .crop_ui import CropInteraction,bounded_box,anchored_box,snap_value
 from . import data_location, __version__
@@ -439,9 +440,22 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         center_host=QWidget();center_layout=QVBoxLayout(center_host);center_layout.setContentsMargins(4,0,4,0)
         self.selection_label=caption('선택 0개');self.browser_count=QLabel('0개')
         self.selection_actions=button('선택 작업',self.selection_menu)
-        self.sort_order=QComboBox();self.sort_order.addItems(['추가 순서','파일명 ↑','파일명 ↓']);self.sort_order.setToolTip('정렬')
-        self.sort_order.currentIndexChanged.connect(lambda i:self.library.proxy.sort(-1 if i==0 else 0,Qt.SortOrder.DescendingOrder if i==2 else Qt.SortOrder.AscendingOrder))
-        self.pin_button=button('A 고정',self.pin_compare);self.pin_button.setToolTip('현재 이미지를 비교 기준 A로 고정')
+        self.sort_order=QComboBox()
+        for label,key in (
+            ('추가 순서','added'),
+            ('파일명 ↑','name_asc'),
+            ('파일명 ↓','name_desc'),
+            ('수정일 ↓','mtime_desc'),
+            ('수정일 ↑','mtime_asc'),
+            ('생성일 ↓','created_desc'),
+            ('생성일 ↑','created_asc'),
+            ('별점 높은순','rating_desc'),
+            ('해상도 큰순','pixels_desc'),
+        ):
+            self.sort_order.addItem(label,key)
+        self.sort_order.setToolTip('라이브러리 정렬')
+        self.sort_order.currentIndexChanged.connect(self.apply_library_sort)
+        self.pin_button=button('A 고정',self.pin_compare);self.pin_button.setCheckable(True);self.pin_button.setToolTip('현재 이미지를 비교 기준 A로 고정')
         self.compare_button=button('A/B 비교',self.compare_selection)
         self.inspector_toggle=QPushButton();self.inspector_toggle.setCheckable(True);self.inspector_toggle.setChecked(True);ghost(self.inspector_toggle);decorate(self.inspector_toggle,'info');self.inspector_toggle.setFixedSize(CONTROL,CONTROL)
         self.inspector_toggle.setToolTip('정보 패널 표시 / 숨기기');self.inspector_toggle.setAccessibleName('정보 패널')
@@ -473,6 +487,20 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         splitter.setSizes(list(PANES))
         original_page=QWidget(); ol=QVBoxLayout(original_page)
         self.source=caption('원본 메타데이터'); self.source.setWordWrap(True); ol.addWidget(self.source)
+        # 인스펙터 1클릭 즐겨찾기·별점·소속 컬렉션 표시/해제 바
+        self.inspector_organize=QWidget();iol=QVBoxLayout(self.inspector_organize);iol.setContentsMargins(0,0,0,0);iol.setSpacing(4)
+        self.inspector_fav_btn=QPushButton('☆ 즐겨찾기');self.inspector_fav_btn.setCheckable(True);ghost(self.inspector_fav_btn)
+        self.inspector_fav_btn.setToolTip('현재 이미지 즐겨찾기 토글');self.inspector_fav_btn.clicked.connect(self.toggle_current_favorite)
+        self.inspector_star_buttons=[]
+        star_row=QHBoxLayout();star_row.setContentsMargins(0,0,0,0);star_row.setSpacing(2);star_row.addWidget(self.inspector_fav_btn)
+        for n in range(1,6):
+            sb=QPushButton('☆');sb.setCheckable(True);ghost(sb);sb.setFixedSize(28,CONTROL)
+            sb.setToolTip(f'개인 별점 ★{n} (다시 클릭 시 해제)');sb.setAccessibleName(f'별점 {n}점')
+            sb.clicked.connect(lambda checked=False,stars=n:self.rate_current_image(stars))
+            self.inspector_star_buttons.append(sb);star_row.addWidget(sb)
+        star_row.addStretch(1);iol.addLayout(star_row)
+        self.inspector_collections=ChipRow('소속 컬렉션 없음');iol.addWidget(self.inspector_collections)
+        ol.addWidget(self.inspector_organize)
         self.positive=PromptEdit(); self.positive.setReadOnly(True); self.positive.setPlaceholderText('파일에 저장된 프롬프트')
         self.negative=PromptEdit(); self.negative.setReadOnly(True); self.negative.setPlaceholderText('파일에 저장된 네거티브')
         ol.addWidget(self.prompt_header('프롬프트',self.positive));ol.addWidget(self.positive,3)
@@ -627,6 +655,12 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         # Leaving the edit tab ends crop editing so the handles do not linger over other tabs.
         self.tabs.currentChanged.connect(lambda index:self.crop_toggle.setChecked(False) if self.tabs.widget(index) is not scroll and self.crop_toggle.isChecked() else None)
         metadata_panel=QWidget();ml=QVBoxLayout(metadata_panel)
+        self.params_summary=QLineEdit();self.params_summary.setReadOnly(True);self.params_summary.setPlaceholderText('핵심 생성 파라미터 요약')
+        self.copy_params_button=ghost(button('요약 복사',lambda:self.copy_text(self.params_summary.text())))
+        self.copy_params_button.setEnabled(False)
+        self.params_summary.textChanged.connect(lambda t:self.copy_params_button.setEnabled(bool(t.strip())))
+        ml.addWidget(caption('핵심 파라미터 요약','field'))
+        ml.addWidget(bar((self.params_summary,1),self.copy_params_button))
         self.generation_settings=QPlainTextEdit();self.generation_settings.setReadOnly(True);self.generation_settings.setMaximumHeight(190)
         ml.addWidget(caption('파일에 기록된 생성 설정','field'));ml.addWidget(self.generation_settings)
         # Sampler branches exist only for ComfyUI workflow images; load() shows this block when the file has any.
@@ -755,6 +789,8 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.note_category.setCurrentText('')
         self.positive.setPlainText(info['positive']);self.negative.setPlainText(info['negative']);self.source.setText(info['source'])
         self.raw.setPlainText(json_text({'characters':info['characters'],'workflow_candidates':info['candidates'],'metadata':info['raw']}))
+        summary_text=format_key_params_summary(info)
+        self.params_summary.setText(summary_text);self.params_summary.setCursorPosition(0);self.params_summary.setToolTip(summary_text)
         self.generation_settings.setPlainText(json_text({'출처':info['settings_origin'],'설정':info['settings'],'XMP':info['xmp'],'안내':info['warnings']}))
         self.branch_choice.clear();self.branch_choice.addItem('ComfyUI 샘플러 선택 — 실제 출력 분기 자동 확정 안 함',None)
         for branch in info['branches']:
@@ -785,6 +821,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.statusBar().showMessage('메타데이터 읽기 완료 · 작업 프롬프트 자동 저장')
         if restore_error:self.source.setText(restore_error+' · 원본 이미지만 열었습니다.')
         self.refresh_saved_tags()
+        self.refresh_inspector_organize()
         self.save_window_state()
         self.schedule_workspace_status()
         return True
@@ -824,6 +861,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         if new_entries:
             for item in self.library.add_paths(new_entries):
                 self.library_items[item.path]=item;self.searchable[item.path]=item.title.casefold()
+            if hasattr(self,'disk_browser'):self.disk_browser.refresh_library_membership()
         for key,stamp in stamps.items():
             if self.index_stamps.get(key)!=stamp:self.pending_index.add(key)
         self.start_index()
@@ -836,6 +874,8 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         references=self.store.indexed_references()
         for item in self.library.add_references(references):self.library_items[item.path]=item
         self.index_stamps.update(references)
+        self.library.load_sort_meta(self.store.db)
+        if hasattr(self,'disk_browser'):self.disk_browser.refresh_library_membership()
         self.library_status.setText(f'{self.library.count()}개 이미지 · 폴더 감시는 기본 꺼짐')
         if references:
             def changed():
@@ -884,6 +924,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         if item is None:
             item=self.library.add_path(path,Path(path).name);self.library_items[path]=item
         self.index_stamps[path]=stamp
+        self.library.update_sort_meta(path,stamp,searchable)
         self.library.update_item(item,blob=blob);self.update_library_search(path)
         if self.path and path==str(self.path) and stamp!=self.load_stamp:
             self.source.setText('원본 파일이 변경되었습니다. 목록에서 다시 열어 새 내용을 확인하세요.')
@@ -938,6 +979,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.library.remove_paths(paths)
         for path in paths:
             self.library_items.pop(path,None);self.searchable.pop(path,None);self.index_stamps.pop(path,None)
+        if hasattr(self,'disk_browser'):self.disk_browser.refresh_library_membership()
         self.statusBar().showMessage(f'{len(paths)}개 항목을 목록에서 제거했습니다. 원본·작업 텍스트는 유지되며 이미지/폴더 열기로 다시 추가할 수 있습니다.')
         self.schedule_workspace_status()
     def undo_library_removal(self):

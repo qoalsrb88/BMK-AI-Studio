@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt,QAbstractListModel,QModelIndex,QSize,QSortFilterPr
 from PySide6.QtGui import QPixmap,QIcon,QColor,QAction,QKeySequence
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QLineEdit,QComboBox,QLabel,QListView,QAbstractItemView,QSplitter,QPlainTextEdit,QFileDialog,QSlider,QTabWidget,QStyle,QMenu)
 from .core import EXTENSIONS,load_image,inspect_image,json_text,file_stamp
+from .metadata import format_key_params_summary
 from .workspace import line,action,bar
 from .appearance import CANVAS,caption,ElidedLabel,decorate,ghost
 from .prompt_highlight import PromptEdit
@@ -152,9 +153,9 @@ class DiskProxy(QSortFilterProxyModel):
 
 class DiskBrowser(QWidget):
     def __init__(self,owner,viewer_class):
-        super().__init__();self.owner=owner;self.folder='';self.history=[];self.history_at=-1;self.generation=0;self.preview_generation=0;self.active=False
+        super().__init__();self.owner=owner;self.folder='';self.history=[];self.history_at=-1;self.history_views={};self.generation=0;self.preview_generation=0;self.active=False
         self.scan_job=None;self.thumb_job=None;self.preview_job=None;self.pending=OrderedDict();self.icons=OrderedDict();self.preview_path=None
-        self._cache_bytes=None
+        self._cache_bytes=None;self._last_skipped=0;self._library_norm_paths=set()
         self.cache=owner.store.root/'folder-thumbnails';self.state=owner.store.state('disk_browser') or {}
         layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0)
         self.address=QLineEdit();self.address.setPlaceholderText('폴더 주소 입력 후 Enter · 예: H:\\Images');self.address.setAccessibleName('폴더 탐색 주소')
@@ -165,6 +166,9 @@ class DiskBrowser(QWidget):
         layout.addWidget(bar(self.back,self.forward,self.up,self.refresh,(self.address,1),action('폴더 선택',self.choose)))
         self.favorites=QComboBox();self.favorites.setMinimumContentsLength(12);self.favorites.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon);self.favorites.setMaximumWidth(240);self.refresh_favorites();self.favorites.activated.connect(lambda i:self.navigate(self.favorites.itemData(i)) if i else None)
         self.search=QLineEdit();self.search.setPlaceholderText('현재 폴더의 이름 검색 · 하위 폴더 제외');self.sort=QComboBox();self.sort.addItems(['이름 ↑','이름 ↓','수정일 ↑','수정일 ↓','크기 ↑','크기 ↓'])
+        try:saved_sort=int(self.state.get('sort',0))
+        except (TypeError,ValueError):saved_sort=0
+        self.sort.setCurrentIndex(saved_sort if 0<=saved_sort<self.sort.count() else 0)
         self.add=action('선택 이미지를 라이브러리에 추가',self.add_selected);self.add.setProperty('primary',True);self.add.setEnabled(False)
         # A star beside the favourites list; it stays pressed while the open folder is one of them (sync_favorite).
         self.favorite_button=action('',lambda:(self.toggle_favorite(),self.sync_favorite()));decorate(self.favorite_button,'star');ghost(self.favorite_button)
@@ -173,19 +177,34 @@ class DiskBrowser(QWidget):
         self.split=QSplitter();layout.addWidget(self.split,1)
         self.view=ExplorerView(self);self.view.setViewMode(QListView.ViewMode.IconMode);self.view.setMovement(QListView.Movement.Static);self.view.setResizeMode(QListView.ResizeMode.Adjust);self.view.setUniformItemSizes(True);self.view.setLayoutMode(QListView.LayoutMode.Batched);self.view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);self.view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.model=DiskModel(self);self.proxy=DiskProxy(self);self.proxy.setSourceModel(self.model);self.view.setModel(self.proxy);self.navigation=NavigationPane(self);self.split.addWidget(self.navigation);self.split.addWidget(self.view)
-        side=QWidget();right=QVBoxLayout(side);self.side_layout=right;self.label=ElidedLabel('원본 미리보기','field',lines=2);right.addWidget(self.label)  # name and size, then the path shortened in the middle
-        self.viewer=viewer_class();self.viewer.placeholder='이미지를 선택하면 원본을 여기에서 미리 봅니다.';self.viewer.display(None);right.addWidget(self.viewer,3);right.addWidget(line(action('화면 맞춤',self.viewer.fit),action('100%',self.viewer.actual_size)))
-        self.info_tabs=QTabWidget();right.addWidget(self.info_tabs,2)
+        side=QWidget();right=QVBoxLayout(side);right.setContentsMargins(0,0,0,0);self.side_layout=right
+        self.right_split=QSplitter(Qt.Orientation.Vertical)
+        top_pane=QWidget();top_l=QVBoxLayout(top_pane);top_l.setContentsMargins(0,0,0,0)
+        self.label=ElidedLabel('원본 미리보기','field',lines=2);top_l.addWidget(self.label)  # name and size, then the path shortened in the middle
+        self.viewer=viewer_class();self.viewer.placeholder='이미지를 선택하면 원본을 여기에서 미리 봅니다.';self.viewer.display(None);top_l.addWidget(self.viewer,1);top_l.addWidget(line(action('화면 맞춤',self.viewer.fit),action('100%',self.viewer.actual_size)))
+        bottom_pane=QWidget();bot_l=QVBoxLayout(bottom_pane);bot_l.setContentsMargins(0,4,0,0)
+        self.meta_summary=ElidedLabel('',role='muted')
+        self.meta_copy_button=ghost(action('요약 복사',lambda:self.owner.copy_text(self.meta_summary.text())))
+        self.meta_copy_button.setEnabled(False)
+        self.meta_summary_row=bar((self.meta_summary,1),self.meta_copy_button)
+        self.meta_summary_row.hide()
+        bot_l.addWidget(self.meta_summary_row)
+        self.info_tabs=QTabWidget();bot_l.addWidget(self.info_tabs,1)
         self.positive=PromptEdit();self.negative=PromptEdit();self.metadata=QPlainTextEdit()
         for title,editor in [('프롬프트',self.positive),('네거티브',self.negative),('전체 정보',self.metadata)]:
             editor.setReadOnly(True);editor.setPlaceholderText('원본에 기록된 '+title+'가 없습니다.');page=QWidget();form=QVBoxLayout(page);form.setContentsMargins(0,8,0,0);form.addWidget(owner.prompt_header(title,editor));form.addWidget(editor);self.info_tabs.addTab(page,title)
+        self.right_split.addWidget(top_pane);self.right_split.addWidget(bottom_pane)
+        rsizes=self.state.get('right_split',[420,280])
+        if not isinstance(rsizes,list) or len(rsizes)!=2:rsizes=[420,280]
+        self.right_split.setSizes(rsizes)
+        right.addWidget(self.right_split,1)
         self.split.addWidget(side);sizes=self.state.get('split',[220,660,400])
         if not isinstance(sizes,list) or len(sizes)!=3:sizes=[220,660,400]
         self.split.setSizes(sizes)
         self.size=QSlider(Qt.Orientation.Horizontal);self.size.setRange(64,320);self.size.setValue(self.state.get('size',160));self.size.setAccessibleName('폴더 썸네일 크기')
         self.status=caption('주소를 입력하거나 폴더를 선택하세요. 원본과 라이브러리는 자동 변경되지 않습니다.');self.status.setWordWrap(True);self.size.setFixedWidth(140);self.size.setToolTip('썸네일 크기 · Ctrl+휠');layout.addWidget(bar((self.status,1),caption('썸네일'),self.size))
         self.address.returnPressed.connect(lambda:self.navigate(self.address.text()));self.search.textChanged.connect(self.search_changed);self.sort.currentIndexChanged.connect(self.sort_changed);self.size.valueChanged.connect(self.resize_icons);self.resize_icons()
-        self.view.doubleClicked.connect(self.activate);self.view.selectionModel().currentChanged.connect(self.selection_changed);self.view.selectionModel().selectionChanged.connect(self.selection_count)
+        self.view.doubleClicked.connect(self.double_click_item);self.view.selectionModel().currentChanged.connect(self.selection_changed);self.view.selectionModel().selectionChanged.connect(self.selection_count)
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.setInterval(40);self.timer.timeout.connect(self.start_thumbnails)
         self.preview_timer=QTimer(self);self.preview_timer.setSingleShot(True);self.preview_timer.setInterval(120);self.preview_timer.timeout.connect(self.start_preview)
         self.refresh_action=QAction('새로고침',self);self.select_all_action=QAction('모두 선택',self);self.copy_paths_action=QAction('경로 복사',self)
@@ -193,7 +212,38 @@ class DiskBrowser(QWidget):
         for item,sequence,callback,scope in [(self.refresh_action,'F5',lambda:self.open_folder(self.folder,refresh=True),self),(self.select_all_action,'Ctrl+A',self.view.selectAll,self.view),(self.copy_paths_action,'Ctrl+Shift+C',self.copy_selection,self)]:
             item.setShortcut(QKeySequence(sequence));item.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut);item.triggered.connect(callback);scope.addAction(item)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu);self.view.customContextMenuRequested.connect(self.show_context_menu)
+        self.refresh_library_membership()
         self.proxy.sync();self.update_navigation();self.selection_count()
+    def refresh_library_membership(self):
+        items=getattr(self.owner,'library_items',None) or {}
+        self._library_norm_paths={os.path.normcase(os.path.normpath(p)) for p in items}
+        if hasattr(self,'view'):self.view.viewport().update()
+    def is_in_library(self,path):
+        if not path or not self._library_norm_paths:return False
+        return os.path.normcase(os.path.normpath(path)) in self._library_norm_paths
+    def _update_status_text(self):
+        if not self.folder:return
+        total=len(self.model.rows);shown=self.proxy.rowCount()
+        if self.search.text().strip():
+            self.status.setText(f'필터 결과 {shown} / {total}개 항목 · 접근 불가 {self._last_skipped}개 · 현재 폴더만 표시')
+        else:
+            self.status.setText(f'{total}개 항목 · 접근 불가 {self._last_skipped}개 · 현재 폴더만 표시')
+    def _capture_current_view(self):
+        scroll=self.view.verticalScrollBar().value()
+        cur=self.view.currentIndex()
+        cur_row=self.proxy.data(cur,Qt.ItemDataRole.UserRole) if cur.isValid() else None
+        cur_path=cur_row[0] if cur_row else None
+        return (scroll,cur_path)
+    def _restore_history_view(self,saved,token):
+        if not saved or token!=self.generation or not self.active:return
+        scroll,cur_path=saved
+        if cur_path and cur_path in self.model.positions:
+            src_idx=self.model.index(self.model.positions[cur_path],0)
+            proxy_idx=self.proxy.mapFromSource(src_idx)
+            if proxy_idx.isValid():
+                self.view.selectionModel().setCurrentIndex(proxy_idx,QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        self.view.doItemsLayout()
+        self.view.verticalScrollBar().setValue(scroll)
     def set_active(self,on):
         self.active=on
         if on:
@@ -207,12 +257,14 @@ class DiskBrowser(QWidget):
             for job in (self.scan_job,self.thumb_job,self.preview_job):
                 if job:job.requestInterruption()
     def save(self):
-        self.state.update(folder=self.folder or self.state.get('folder',''),size=self.size.value(),split=self.split.sizes());self.owner.store.state('disk_browser',self.state)
+        self.state.update(folder=self.folder or self.state.get('folder',''),size=self.size.value(),sort=self.sort.currentIndex(),split=self.split.sizes(),right_split=self.right_split.sizes());self.owner.store.state('disk_browser',self.state)
     def choose(self):
         folder=QFileDialog.getExistingDirectory(self,'폴더 탐색',self.folder)
         if folder:self.navigate(folder)
     def navigate(self,value,refresh=False,history_at=None):
         if not value or not self.active:return
+        if self.history_at>=0 and self.folder:
+            self.history_views[self.history_at]=self._capture_current_view()
         folder=os.path.abspath(os.path.expandvars(os.path.expanduser(value.strip().strip('"'))))
         self.generation+=1;token=self.generation;self.preview_generation+=1;self.pending.clear();self.preview_timer.stop()
         if self.scan_job:self.scan_job.requestInterruption()
@@ -225,10 +277,17 @@ class DiskBrowser(QWidget):
             value,error=result
             if error:self.status.setText('폴더를 열 수 없습니다: '+error);self.address.setText(self.folder);return
             if value is None:self.status.setText('폴더 읽기가 취소되었습니다. 새로고침으로 다시 읽을 수 있습니다.');return
-            rows,skipped=value;self.folder=folder;self.address.setText(folder);self.icons.clear();self.model.replace(rows,self.sort.currentIndex());self.search.clear();self.filter_changed();self.viewer.display(None);self.metadata.clear();self.positive.clear();self.negative.clear();self.preview_path=None;self.label.setText('원본 미리보기')
-            if history_at is not None:self.history_at=history_at
-            elif not refresh and (self.history_at<0 or self.history[self.history_at]!=folder):self.history=self.history[:self.history_at+1]+[folder];self.history_at=len(self.history)-1
-            self.update_navigation();self.navigation.sync();self.save();self.status.setText(f'{len(rows)}개 항목 · 접근 불가 {skipped}개 · 현재 폴더만 표시');self.selection_count()
+            rows,skipped=value;self._last_skipped=skipped;self.folder=folder;self.address.setText(folder);self.icons.clear();self.model.replace(rows,self.sort.currentIndex());self.search.clear();self.filter_changed();self.viewer.display(None);self.metadata.clear();self.positive.clear();self.negative.clear();self.meta_summary.setText('');self.meta_copy_button.setEnabled(False);self.meta_summary_row.hide();self.preview_path=None;self.label.setText('원본 미리보기')
+            if history_at is not None:
+                self.history_at=history_at
+                saved=self.history_views.get(history_at)
+                if saved:
+                    self._restore_history_view(saved,token)
+                    QTimer.singleShot(0,lambda s=saved,t=token:self._restore_history_view(s,t))
+            elif not refresh and (self.history_at<0 or self.history[self.history_at]!=folder):
+                self.history=self.history[:self.history_at+1]+[folder];self.history_at=len(self.history)-1
+                self.history_views={k:v for k,v in self.history_views.items() if k<self.history_at}
+            self.update_navigation();self.navigation.sync();self.save();self._update_status_text();self.selection_count()
         job=self.owner.run_discovery('폴더 탐색',read,ready);self.scan_job=job
         job.finished.connect(lambda:setattr(self,'scan_job',None) if self.scan_job is job else None)
     def travel(self,step):
@@ -319,13 +378,13 @@ class DiskBrowser(QWidget):
         finally:menu.deleteLater()
     def search_changed(self,*args):
         self.proxy.words=self.search.text().casefold().split()
-        self.proxy.beginFilterChange();self.proxy.endFilterChange();self.selection_count()
+        self.proxy.beginFilterChange();self.proxy.endFilterChange();self._update_status_text();self.selection_count()
     def sort_changed(self,*args):
         kind=self.sort.currentIndex();self.proxy.sort_kind=kind
-        self.model.sort_rows(kind);self.selection_count()
+        self.model.sort_rows(kind);self.save();self.selection_count()
     def filter_changed(self,*args):
         self.proxy.sync();self.model.sort_rows(self.proxy.sort_kind)
-        self.proxy.beginFilterChange();self.proxy.endFilterChange();self.selection_count()
+        self.proxy.beginFilterChange();self.proxy.endFilterChange();self._update_status_text();self.selection_count()
     def resize_icons(self,*args):
         anchor=self.view.currentIndex()
         if not anchor.isValid():anchor=self.view.indexAt(self.view.viewport().rect().topLeft())
@@ -343,8 +402,23 @@ class DiskBrowser(QWidget):
         row=self.proxy.data(index,Qt.ItemDataRole.UserRole)
         if row and row[2]:return self.open_folder(row[0])
         return False
+    def double_click_item(self,index):
+        row=self.proxy.data(index,Qt.ItemDataRole.UserRole)
+        if not row:return False
+        if row[2]:return self.open_folder(row[0])
+        return self.open_in_workspace(row[0])
+    def open_in_workspace(self,path):
+        """이미지 더블클릭 시 라이브러리에 등록(미등록인 경우)하고 작업·미리보기 화면으로 엽니다."""
+        if not path or not self.paths_exist([path]):return False
+        if self.is_in_library(path):
+            loaded=self.owner.safe(lambda:self.owner.load(path))
+            if loaded is False:return False
+        else:
+            self.owner.add_paths([path],open_first=True)
+        self.owner.workspace_mode.setCurrentIndex(1)
+        return True
     def selection_changed(self,index,*args):
-        self.preview_generation+=1;self.preview_timer.stop();self.preview_path=None;self.viewer.display(None);self.metadata.clear();self.positive.clear();self.negative.clear()
+        self.preview_generation+=1;self.preview_timer.stop();self.preview_path=None;self.viewer.display(None);self.metadata.clear();self.positive.clear();self.negative.clear();self.meta_summary.setText('');self.meta_copy_button.setEnabled(False);self.meta_summary_row.hide()
         if not index.isValid():return
         row=self.proxy.data(index,Qt.ItemDataRole.UserRole);self.label.setText(row[0])
         if not row[2]:self.preview_path=row[0];self.preview_timer.start()
@@ -363,6 +437,8 @@ class DiskBrowser(QWidget):
             image,info,error=result
             if error:self.label.setText(path+'\n읽기 실패: '+error);return
             self.viewer.display(image);self.metadata.setPlainText(json_text(info));self.positive.setPlainText(info.get('positive',''));self.negative.setPlainText(info.get('negative',''));self.label.setText(f'{Path(path).name} · {image.width} × {image.height}\n{path}')
+            summary=format_key_params_summary(info)
+            self.meta_summary.setText(summary);self.meta_copy_button.setEnabled(bool(summary));self.meta_summary_row.setVisible(bool(summary))
         job=self.owner.run_discovery('폴더 이미지 미리보기',read,ready);self.preview_job=job
         job.finished.connect(lambda:setattr(self,'preview_job',None) if self.preview_job is job else None)
     def icon(self,row):

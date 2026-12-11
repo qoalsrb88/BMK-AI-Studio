@@ -121,3 +121,45 @@ def details(raw):
     branches = comfy_branches(raw)
     if len(branches) > 1: warnings.append('샘플러가 여러 개입니다. 실제 저장 이미지에 사용된 분기를 자동 확정하지 않습니다.')
     return {'settings': settings, 'settings_origin': origin, 'xmp': xmp, 'branches': branches, 'warnings': warnings}
+
+
+def format_key_params_summary(info):
+    """기록된 메타데이터에서 핵심 생성 파라미터만 추측 없이 한 줄 요약으로 정리합니다."""
+    if not isinstance(info, dict):
+        return ''
+    parts = []
+    size = info.get('size')
+    if isinstance(size, (list, tuple)) and len(size) == 2 and size[0] and size[1]:
+        parts.append(f'{size[0]}×{size[1]}')
+    settings = info.get('settings') if isinstance(info.get('settings'), dict) else {}
+    branches = info.get('branches') if isinstance(info.get('branches'), list) else []
+    # ComfyUI는 분기가 정확히 1개일 때만 그 분기의 기록된 설정을 요약하고, 2개 이상이면 분기 수만 안내합니다.
+    if not settings and len(branches) == 1 and isinstance(branches[0], dict):
+        bset = branches[0].get('settings')
+        if isinstance(bset, dict):
+            settings = bset
+
+    def pick(*keys):
+        lowered = {str(k).casefold(): v for k, v in settings.items()}
+        for k in keys:
+            val = lowered.get(k.casefold())
+            if val is not None and str(val).strip() != '':
+                return str(val).strip()
+        return None
+
+    for label, keys in (
+        ('Model', ('Model', 'ckpt_name', 'model', 'workspace.model')),
+        ('Sampler', ('Sampler', 'sampler_name', 'sampler', 'sampler.sampler_name')),
+        ('Scheduler', ('Schedule type', 'scheduler', 'noise_schedule', 'sigmas.scheduler')),
+        ('Steps', ('Steps', 'steps', 'sigmas.steps')),
+        ('CFG', ('CFG scale', 'cfg', 'scale', 'guider.cfg')),
+        ('Seed', ('Seed', 'seed', 'noise_seed', 'noise.noise_seed')),
+    ):
+        val = pick(*keys)
+        if val is not None:
+            parts.append(f'{label}: {val}')
+    if len(branches) > 1:
+        parts.append(f'ComfyUI 분기 {len(branches)}개')
+    if not parts and info.get('source'):
+        parts.append(str(info['source']))
+    return ' · '.join(parts)

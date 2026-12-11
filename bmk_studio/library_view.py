@@ -18,7 +18,8 @@ class LibraryCardDelegate(QStyledItemDelegate):
         view=self.parent();path=index.data(ROLE.UserRole);rating=index.data(RATING_ROLE)
         badge=None if rating is None else '★'+(str(rating) if rating else '')
         current=bool(view.owner is not None and getattr(view.owner,'path',None) and str(view.owner.path)==path)
-        paint_card(painter,opt,option.rect,lambda p,area:icon.paint(p,area,Qt.AlignmentFlag.AlignCenter),title,badge,current)
+        pinned=bool(view.owner is not None and getattr(view.owner,'compare_path',None)==path)
+        paint_card(painter,opt,option.rect,lambda p,area:icon.paint(p,area,Qt.AlignmentFlag.AlignCenter),title,badge,current,'A' if pinned else None)
 
 class LibraryItem:
     def __init__(self,view,title,path):
@@ -74,9 +75,65 @@ class LibraryModel(QAbstractListModel):
         for path in paths:self.icons.pop(path,None)
         self.endResetModel()
 
+def _parse_sort_meta(stamp, searchable):
+    """image_index의 stamp·searchable에서 정렬용 (mtime_ns, generated_date, pixels)를 추출합니다."""
+    mtime_ns = 0
+    if isinstance(stamp, str) and ':' in stamp:
+        try:
+            mtime_ns = int(stamp.split(':', 1)[0])
+        except ValueError:
+            mtime_ns = 0
+    from .discovery import date_value
+    from .organize import field
+    generated = date_value(searchable, stamp, 'generated') or ''
+    pixels = int(field(searchable, 'pixels') or 0)
+    return (mtime_ns, generated, pixels)
+
+
 class SearchProxy(QSortFilterProxyModel):
-    def __init__(self,parent):super().__init__(parent);self.words=[];self.accepted=None
-    def lessThan(self,left,right):return self.sourceModel().rows[left.row()].title.casefold()<self.sourceModel().rows[right.row()].title.casefold()
+    def __init__(self,parent):
+        super().__init__(parent);self.words=[];self.accepted=None;self.sort_key='added'
+    def set_sort_key(self,key):
+        self.sort_key=key or 'added'
+        if self.sort_key=='added':
+            self.sort(-1)
+            return
+        self.sort(0,Qt.SortOrder.AscendingOrder)
+        self.invalidate()
+    def lessThan(self,left,right):
+        rows=self.sourceModel().rows
+        a=rows[left.row()];b=rows[right.row()]
+        key=self.sort_key
+        ta=a.title.casefold();tb=b.title.casefold()
+        if key=='name_asc':
+            return ta<tb
+        if key=='name_desc':
+            return ta>tb
+        view=self.parent()
+        if key=='rating_desc':
+            ra=view.favorite_ratings.get(a.path);rb=view.favorite_ratings.get(b.path)
+            ka=(0 if ra is not None else 1,-(ra or 0),ta)
+            kb=(0 if rb is not None else 1,-(rb or 0),tb)
+            return ka<kb
+        ma=view.sort_meta.get(a.path,(0,'',0));mb=view.sort_meta.get(b.path,(0,'',0))
+        if key=='mtime_desc':
+            ka=(0 if ma[0]>0 else 1,-ma[0],ta);kb=(0 if mb[0]>0 else 1,-mb[0],tb)
+            return ka<kb
+        if key=='mtime_asc':
+            ka=(0 if ma[0]>0 else 1,ma[0],ta);kb=(0 if mb[0]>0 else 1,mb[0],tb)
+            return ka<kb
+        if key=='created_desc':
+            if bool(ma[1])!=bool(mb[1]):return bool(ma[1])
+            if ma[1]!=mb[1]:return ma[1]>mb[1]
+            return ta<tb
+        if key=='created_asc':
+            if bool(ma[1])!=bool(mb[1]):return bool(ma[1])
+            if ma[1]!=mb[1]:return ma[1]<mb[1]
+            return ta<tb
+        if key=='pixels_desc':
+            ka=(0 if ma[2]>0 else 1,-ma[2],ta);kb=(0 if mb[2]>0 else 1,-mb[2],tb)
+            return ka<kb
+        return ta<tb
     def filterAcceptsRow(self,row,parent):
         if self.parent().transient_paths is not None and self.sourceModel().rows[row].path not in self.parent().transient_paths:return False
         if not self.words:return True
@@ -98,7 +155,7 @@ class LibraryView(QListView):
         from .large_thumbnails import LargeThumbnails
         self.large=LargeThumbnails(self) if database else None
         self.setDragEnabled(True)
-        self.favorite_ratings={};self.wheel_remainder=0
+        self.favorite_ratings={};self.sort_meta={};self.wheel_remainder=0
         self.search_timer=QTimer(self);self.search_timer.setSingleShot(True);self.search_timer.setInterval(100);self.search_timer.timeout.connect(self.start_search)
         self.proxy.setSourceModel(self.records);self.proxy.setFilterRole(ROLE.UserRole+1);self.setModel(self.proxy)
         self.setUniformItemSizes(True);self.setLayoutMode(QListView.LayoutMode.Batched);self.setBatchSize(200);self.setItemDelegate(LibraryCardDelegate(self))
@@ -250,4 +307,19 @@ class LibraryView(QListView):
     def resume_search(self):
         self.stopped=False;self.set_query(self.query)
         if self.large:self.large.resume()
-    def remove_paths(self,paths):self.records.remove_paths(set(paths))
+    def remove_paths(self,paths):
+        drop=set(paths)
+        for p in drop:self.sort_meta.pop(p,None)
+        self.records.remove_paths(drop)
+    def load_sort_meta(self,db):
+        """image_index 테이블에서 정렬 메타(수정일·생성일·해상도)를 일괄 적재합니다."""
+        meta={}
+        for path,stamp,searchable in db.execute('SELECT path,stamp,searchable FROM image_index'):
+            meta[path]=_parse_sort_meta(stamp,searchable)
+        self.sort_meta=meta
+        if self.proxy.sort_key not in ('added','name_asc','name_desc'):
+            self.proxy.invalidate()
+    def update_sort_meta(self,path,stamp,searchable):
+        self.sort_meta[str(path)]=_parse_sort_meta(stamp,searchable)
+        if self.proxy.sort_key in ('mtime_desc','mtime_asc','created_desc','created_asc','pixels_desc'):
+            self.proxy.invalidate()

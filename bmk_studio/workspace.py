@@ -71,14 +71,29 @@ class WorkspaceMixin:
 
     def pin_compare(self):
         if not self.path:return
-        self.compare_path=str(self.path);self.compare_button.setText('A/B 비교');self.compare_button.setToolTip('A: '+str(self.path))
+        target=str(self.path)
+        if getattr(self,'compare_path',None)==target:
+            self.compare_path=None
+            self.pin_button.setText('A 고정');self.pin_button.setChecked(False);self.pin_button.setToolTip('현재 이미지를 비교 기준 A로 고정')
+            self.compare_button.setToolTip('A 고정 이미지와 비교하거나 2장 선택 시 즉시 비교')
+            self.library.viewport().update()
+            self.statusBar().showMessage('A 고정을 해제했습니다.',4000);return
+        self.compare_path=target;self.pin_button.setText('A 고정됨');self.pin_button.setChecked(True);self.pin_button.setToolTip('A 고정됨: '+target+' (다시 누르면 해제)')
+        self.compare_button.setText('A/B 비교');self.compare_button.setToolTip('A: '+target)
+        self.library.viewport().update()
         self.statusBar().showMessage('A 고정: '+self.path.name+' · 다른 이미지를 선택하고 A/B 비교를 누르세요.',5000)
 
     def compare_selection(self):
-        first=getattr(self,'compare_path',None);second=str(self.path) if self.path else None
-        if not first or not second or first==second:self.statusBar().showMessage('A를 고정한 뒤 다른 이미지 B를 선택하세요.');return
+        selected=self.selection_paths()
+        if len(selected)==2 and selected[0]!=selected[1]:
+            first,second=selected[0],selected[1];mode='selection'
+        else:
+            first=getattr(self,'compare_path',None);second=str(self.path) if self.path else None;mode='pinned'
+        if not first or not second or first==second:
+            self.statusBar().showMessage('이미지 2장을 다중 선택하거나 A를 고정한 뒤 다른 이미지 B를 선택하세요.');return
         from .core import inspect_image,load_image,file_stamp
         from .compare_browser import BrowserCompareDialog
+        token=getattr(self,'_compare_gen',0)+1;self._compare_gen=token
         def read():
             result=[]
             for path in (first,second):
@@ -87,8 +102,57 @@ class WorkspaceMixin:
                 result.append((path,info,image))
             return result
         def show(result):
-            if not self.closing_requested and str(self.path)==second and self.compare_path==first:BrowserCompareDialog(*result,self).exec()
+            if self.closing_requested or getattr(self,'_compare_gen',0)!=token:return
+            if mode=='pinned' and (str(self.path)!=second or getattr(self,'compare_path',None)!=first):return
+            BrowserCompareDialog(*result,self).exec()
         self.task(read,show)
+
+    def apply_library_sort(self,*args):
+        if not hasattr(self,'library') or not hasattr(self,'sort_order'):return
+        key=self.sort_order.currentData() or 'added'
+        self.library.proxy.set_sort_key(key)
+
+    def refresh_inspector_organize(self):
+        if not hasattr(self,'inspector_fav_btn'):return
+        path_str=str(self.path) if self.path else ''
+        has_image=bool(path_str)
+        self.inspector_fav_btn.setEnabled(has_image)
+        for btn in self.inspector_star_buttons:btn.setEnabled(has_image)
+        if not has_image:
+            self.inspector_fav_btn.setChecked(False);self.inspector_fav_btn.setText('☆ 즐겨찾기')
+            for i,btn in enumerate(self.inspector_star_buttons,1):btn.setText('☆');btn.setChecked(False)
+            self.inspector_collections.set_chips([])
+            return
+        rating=self.library.favorite_ratings.get(path_str)
+        is_fav=rating is not None
+        self.inspector_fav_btn.setChecked(is_fav)
+        self.inspector_fav_btn.setText('★ 즐겨찾기' if is_fav else '☆ 즐겨찾기')
+        for i,btn in enumerate(self.inspector_star_buttons,1):
+            filled=is_fav and rating>=i
+            btn.setText('★' if filled else '☆');btn.setChecked(bool(is_fav and rating==i))
+        names=[r[0] for r in self.store.db.execute('SELECT name FROM collection_items WHERE path=? ORDER BY name',(path_str,))]
+        self.inspector_collections.set_chips([(name,lambda n=name:self.remove_current_collection(n)) for name in names])
+
+    def toggle_current_favorite(self):
+        if not self.path:return
+        path_str=str(self.path);on=path_str not in self.library.favorite_ratings
+        set_favorites(self.store.db,[path_str],on);self.refresh_favorite_badges();self.library.refresh_query();self.update_workspace_status()
+        self.statusBar().showMessage('즐겨찾기에 추가했습니다.' if on else '즐겨찾기를 해제했습니다.',4000)
+
+    def rate_current_image(self,stars):
+        if not self.path:return
+        path_str=str(self.path);current=self.library.favorite_ratings.get(path_str)
+        target=0 if current==stars else stars
+        set_rating(self.store.db,[path_str],target);self.refresh_favorite_badges();self.library.refresh_query();self.update_workspace_status()
+        self.statusBar().showMessage('별점을 해제했습니다.' if target==0 else f'★{target} 별점을 적용했습니다.',4000)
+
+    def remove_current_collection(self,name):
+        if not self.path:return
+        path_str=str(self.path)
+        with self.store.db:
+            self.store.db.execute('DELETE FROM collection_items WHERE name=? AND path=?',(name,path_str))
+        self.library.refresh_query();self.refresh_inspector_organize()
+        self.statusBar().showMessage(f'"{name}" 컬렉션에서 해제했습니다.',4000)
 
     def add_section(self,layout,key,title,expanded=True):
         """Collapsible group; its open/closed state is remembered per key in the appearance settings."""
@@ -175,6 +239,7 @@ class WorkspaceMixin:
         if hasattr(self,'collection_drop'):
             self.collection_drop.clear();self.collection_drop.addItems([name for name, in self.store.db.execute('SELECT name FROM collections ORDER BY name')])
             self.collection_drop.setVisible(self.collection_drop.count()>0)
+        self.refresh_inspector_organize()
 
     def new_collection(self):
         name,ok=QInputDialog.getText(self,'컬렉션 만들기','이름 (원본 파일 위치는 유지됩니다)')
@@ -280,13 +345,15 @@ class WorkspaceMixin:
     def refresh_favorite_badges(self):
         self.library.favorite_ratings=dict(self.store.db.execute('SELECT path,rating FROM favorites'))
         if self.library.count():self.library.records.dataChanged.emit(self.library.records.index(0),self.library.records.index(self.library.count()-1),[Qt.ItemDataRole.DisplayRole])
+        if self.library.proxy.sort_key=='rating_desc':self.library.proxy.invalidate()
+        self.refresh_inspector_organize()
 
     def assign_collection(self,name,on):
         paths=self.selection_paths()
         with self.store.db:
             sql='INSERT OR IGNORE INTO collection_items VALUES(?,?)' if on else 'DELETE FROM collection_items WHERE name=? AND path=?'
             self.store.db.executemany(sql,[(name,path) for path in paths])
-        self.library.refresh_query();self.statusBar().showMessage(f'{len(paths)}개 · {name} '+('추가' if on else '소속 해제'),4000)
+        self.library.refresh_query();self.refresh_inspector_organize();self.statusBar().showMessage(f'{len(paths)}개 · {name} '+('추가' if on else '소속 해제'),4000)
 
     def refresh_saved_searches(self):
         self.saved_search.clear();self.saved_search.addItem('저장된 검색 선택',None)
@@ -346,6 +413,11 @@ class WorkspaceMixin:
         self.library.removeSelectionRequested.connect(self.remove_library_selection)
         state=self.store.state('browser_workspace') or {};self.workspace_positions=state.get('positions',{});self.workspace_sizes=state.get('sizes',{})
         self.refresh_favorite_badges()
+        self.library.load_sort_meta(self.store.db)
+        saved_sort=state.get('sort')
+        if isinstance(saved_sort,str) and hasattr(self,'sort_order'):
+            sidx=self.sort_order.findData(saved_sort)
+            if sidx>=0:self.sort_order.setCurrentIndex(sidx)
         self.set_browser_state(state);self.note_search.setText(state.get('note_query',''))
         self.workspace_mode.setCurrentIndex(max(0,self.workspace_mode.findData(state.get('mode','browse'))));self.switch_workspace()
         self.workspace_timer=QTimer(self);self.workspace_timer.setSingleShot(True);self.workspace_timer.setInterval(50);self.workspace_timer.timeout.connect(self.update_workspace_status)
@@ -366,7 +438,8 @@ class WorkspaceMixin:
         if not hasattr(self,'active_workspace'):return
         mode=self.active_workspace;self.workspace_positions[mode]=[self.library.horizontalScrollBar().value(),self.library.verticalScrollBar().value()];self.workspace_sizes[mode]=self.main_splitter.sizes()
         self.disk_browser.save();self.save_main_workspace()
-        self.store.state('browser_workspace',{'query':self.search.text(),'filters':self.browser_filters(),'note_query':self.note_search.text(),'mode':mode,'positions':self.workspace_positions,'sizes':self.workspace_sizes})
+        sort_key=self.sort_order.currentData() if hasattr(self,'sort_order') else 'added'
+        self.store.state('browser_workspace',{'query':self.search.text(),'filters':self.browser_filters(),'note_query':self.note_search.text(),'mode':mode,'sort':sort_key,'positions':self.workspace_positions,'sizes':self.workspace_sizes})
 
     def update_workspace_status(self,*args):
         if self.closed or self.closing_requested:return
@@ -375,6 +448,13 @@ class WorkspaceMixin:
         if self.selection_label.text()!=sel_text:self.selection_label.setText(sel_text)
         has_sel=selected_count>0
         if self.selection_actions.isEnabled()!=has_sel:self.selection_actions.setEnabled(has_sel)
+        if hasattr(self,'compare_button'):
+            if selected_count==2:
+                self.compare_button.setToolTip('선택한 2개 이미지를 즉시 A/B 비교')
+            elif getattr(self,'compare_path',None):
+                self.compare_button.setToolTip('A: '+str(self.compare_path))
+            else:
+                self.compare_button.setToolTip('2장 다중 선택 즉시 비교 또는 A 고정 후 비교')
         count_text=f'{self.library.proxy.rowCount()} / {self.library.count()}개'+(' · 검색 중' if self.library.search_pending else '')
         if self.browser_count.text()!=count_text:self.browser_count.setText(count_text)
         autosave_active=self.autosave.isActive()

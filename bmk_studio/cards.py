@@ -28,7 +28,7 @@ def wrap_lines(metrics, text, width):
     return [text[:cut], metrics.elidedText(text[cut:], Qt.TextElideMode.ElideMiddle, width)]
 
 
-def paint_card(painter, option, rect, draw_content, title, badge=None, current=False):
+def paint_card(painter, option, rect, draw_content, title, badge=None, current=False, secondary_badge=None):
     """Draw one card: `draw_content(painter, content_rect)` paints the thumbnail area; the caption is laid out from the bottom."""
     t = tokens()
     selected = bool(option.state & QStyle.StateFlag.State_Selected); hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
@@ -49,4 +49,9 @@ def paint_card(painter, option, rect, draw_content, title, badge=None, current=F
         width = metrics.horizontalAdvance(badge) + 12; box = QRectF(content.left(), content.top(), width, 20)
         pill = QPainterPath(); pill.addRoundedRect(box, 10, 10); painter.fillPath(pill, QColor(t['accent']))
         painter.setPen(QColor(t['on_accent'])); painter.drawText(box, Qt.AlignmentFlag.AlignCenter, badge)
+    if secondary_badge:
+        width = max(22, metrics.horizontalAdvance(secondary_badge) + 12)
+        box = QRectF(content.left(), max(content.top(), content.bottom() - 20), width, 20)
+        pill = QPainterPath(); pill.addRoundedRect(box, 10, 10); painter.fillPath(pill, QColor('#b45309'))
+        painter.setPen(QColor('#ffffff')); painter.drawText(box, Qt.AlignmentFlag.AlignCenter, secondary_badge)
     painter.restore()
