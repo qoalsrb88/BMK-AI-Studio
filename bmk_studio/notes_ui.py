@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QSignalBlocker, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QTextCursor, QTextDocument
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -255,6 +255,7 @@ class NoteFindReplaceBar(QFrame):
         self.close_button.clicked.connect(self.close_bar)
         for ed in self.editors:
             ed.textChanged.connect(self._on_editor_text_changed)
+            ed.installEventFilter(self)
 
     def _on_editor_text_changed(self):
         if not self._replacing_batch:
@@ -321,6 +322,13 @@ class NoteFindReplaceBar(QFrame):
             ed.setExtraSelections([])
 
     def eventFilter(self, watched, event):
+        if watched in self.editors and self.has_pending_batch_undo():
+            if event.type() == QEvent.Type.ShortcutOverride and event.matches(QKeySequence.StandardKey.Undo):
+                event.accept()
+                return True
+            if event.type() == QEvent.Type.KeyPress and event.matches(QKeySequence.StandardKey.Undo):
+                self.undo_last_replace()
+                return True
         if watched in (getattr(self, 'find_input', None), getattr(self, 'replace_input', None)) and event.type() == QEvent.Type.KeyPress:
             if event.key() == Qt.Key.Key_Escape:
                 self.close_bar()

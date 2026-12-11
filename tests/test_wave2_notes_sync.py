@@ -221,25 +221,25 @@ class Wave2NotesUiTests(unittest.TestCase):
                 studio.find_bar.replace_input.setText('fox')
                 self.assertEqual(studio.find_bar.update_matches(), 2)  # 현재 칸(draft) 2건
 
-                # 3칸 전체 체크 시 총 4건, 모두 바꾸기 후 찾기 바 포커스 상태에서 Ctrl+Z 1회로 3칸 모두 원복
+                # 3칸 전체 체크 시 총 4건, 바를 닫아 본문 에디터에 포커스가 돌아간 뒤 실제 Ctrl+Z 키 이벤트로 3칸 모두 원복
                 studio.find_bar.all_fields_check.setChecked(True)
                 self.assertEqual(studio.find_bar.update_matches(), 4)
-                studio.find_bar.replace_all_button.setFocus()
                 changed = studio.find_bar.replace_all()
                 self.assertEqual(changed, 4)
                 self.assertEqual(studio.draft.toPlainText(), '😀 fox, ß dog, fox')
                 self.assertEqual(studio.draft_negative.toPlainText(), '🔥 bad fox')
                 self.assertEqual(studio.memo.toPlainText(), 'fox memo')
 
-                studio.undo_shortcut()
-                self.assertEqual(studio.draft.toPlainText(), '😀 cat, ß dog, CAT')
-                self.assertEqual(studio.draft_negative.toPlainText(), '🔥 bad cat')
-                self.assertEqual(studio.memo.toPlainText(), 'cat memo')
-
-                # 닫기 시 하이라이트 해제
                 studio.find_bar.close_bar()
                 self.assertFalse(studio.find_bar.isVisible())
                 self.assertEqual(studio.draft.extraSelections(), [])
+                studio.draft.setFocus()
+                app.processEvents()
+                QTest.keyClick(studio.draft, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+                app.processEvents()
+                self.assertEqual(studio.draft.toPlainText(), '😀 cat, ß dog, CAT')
+                self.assertEqual(studio.draft_negative.toPlainText(), '🔥 bad cat')
+                self.assertEqual(studio.memo.toPlainText(), 'cat memo')
             finally:
                 self._close_studio(studio)
 

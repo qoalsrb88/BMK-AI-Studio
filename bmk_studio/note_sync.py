@@ -243,12 +243,18 @@ def backup_folder(folder, destination):
         target = destination / f"{target.stem.split(' (')[0]} ({i}).zip"
         i += 1
     count = 0
+    folder_resolved = folder.resolve()
     with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as archive:
         for current, dirs, names in os.walk(folder):
-            dirs.sort()
+            dirs[:] = sorted(d for d in dirs if not (Path(current) / d).is_symlink())
             for name in sorted(names):
                 if Path(name).suffix.lower() in ('.json', '.txt'):
                     path = Path(current) / name
+                    try:
+                        if path.is_symlink():
+                            path.resolve().relative_to(folder_resolved)
+                    except (OSError, ValueError):
+                        continue
                     archive.write(path, path.relative_to(folder).as_posix())
                     count += 1
     return {'path': str(target), 'files': count}
@@ -427,7 +433,7 @@ class NoteFolderSync:
         if not self._folder_text or not self.root.is_dir():
             raise NoteSyncError(f'노트 폴더를 찾을 수 없습니다: {self._folder_text or "(비어 있음)"}\n드라이브 연결과 설정의 폴더 경로를 확인하세요.')
 
-    def scan(self, problems=None, collisions=None):
+    def scan(self, problems=None, collisions=None, blocked_links=None):
         """Note files by OS-normalized path key. Like the node: dot folders/files are hidden and the root holds no notes."""
         files, seen, top = {}, {}, os.fspath(self.root)
 
@@ -458,8 +464,10 @@ class NoteFolderSync:
                         continue
                     if not is_top and name.lower().endswith('.json') and entry.is_file(follow_symlinks=True):
                         if entry.is_symlink() and not within_root(entry.path):
+                            rel_link = f'{rel_prefix}/{name}'
+                            if blocked_links is not None:
+                                blocked_links[path_key(rel_link)] = rel_link
                             if problems is not None:
-                                rel_link = f'{rel_prefix}/{name}'
                                 problems.append({'title': None, 'path': rel_link, 'reason': '동기화 폴더 밖을 가리키는 심볼릭 링크는 읽지 않음'})
                             continue
                         json_entries.append(entry)
@@ -506,10 +514,25 @@ class NoteFolderSync:
         return files
 
     def abs(self, rel):
-        path = self.root.joinpath(*PurePosixPath(rel).parts)
-        if '..' in PurePosixPath(rel).parts or not PurePosixPath(rel).parts:
+        parts = PurePosixPath(rel).parts
+        if '..' in parts or not parts:
             raise NoteSyncError('노트 폴더 밖의 경로는 쓰지 않습니다: ' + rel)
+        path = self.root.joinpath(*parts)
+        root_resolved = self.root.resolve()
+        # 존재하지 않는 새 파일/중간 분류 폴더까지 포함해 실제 경로가 동기화 루트 내부인지 검증합니다.
+        for candidate in (path, path.parent):
+            try:
+                candidate.resolve(strict=False).relative_to(root_resolved)
+            except (OSError, ValueError):
+                raise NoteSyncError('노트 폴더 밖을 가리키는 경로는 읽거나 쓰지 않습니다: ' + rel)
         return path
+
+    def outside_root(self, rel):
+        try:
+            self.abs(rel)
+            return False
+        except NoteSyncError:
+            return True
 
     def too_long(self, rel):
         return len(os.path.abspath(str(self.abs(rel)))) > MAX_ABS_PATH
@@ -527,7 +550,8 @@ class NoteFolderSync:
         rows = self.rows()
         notes, problems = self.notes()
         collisions = {}
-        files = self.scan(problems, collisions)
+        blocked_links = {}
+        files = self.scan(problems, collisions, blocked_links)
         actions, conflicts = [], []
         deferred = 0
         ignored = Counter()
@@ -563,6 +587,12 @@ class NoteFolderSync:
                 actions.append({'op': 'unlink', 'note_id': nid})
                 continue
             key = path_key(row['path'])
+            if key in blocked_links or self.outside_root(row['path']):
+                claimed.add(key)
+                owner[key] = nid
+                problems.append({'title': note.title, 'path': row['path'],
+                                 'reason': '동기화 폴더 밖을 가리키는 심볼릭 링크가 있어 변경을 보류함'})
+                continue
             if key in collisions:
                 claimed.add(key)
                 owner[key] = nid
@@ -650,7 +680,9 @@ class NoteFolderSync:
 
         for note, row, target, content_changed in moving:
             key, tkey = path_key(row['path']), path_key(target)
-            if self.too_long(target):
+            if tkey in blocked_links or self.outside_root(target):
+                problems.append({'title': note.title, 'path': target, 'reason': '동기화 폴더 밖을 가리키는 경로에는 옮기지 않음'})
+            elif self.too_long(target):
                 problems.append({'title': note.title, 'path': target, 'reason': f'경로가 {MAX_ABS_PATH}자를 넘어 옮기지 않음 · 이름이나 분류를 줄이세요'})
             elif tkey in collisions:
                 problems.append({'title': note.title, 'path': target,
@@ -733,6 +765,9 @@ class NoteFolderSync:
                 continue
             target = note_path(note.title, note.category)
             tkey = path_key(target)
+            if tkey in blocked_links or self.outside_root(target):
+                problems.append({'title': note.title, 'path': target, 'reason': '동기화 폴더 밖을 가리키는 경로에는 쓰지 않음'})
+                continue
             if self.too_long(target):
                 problems.append({'title': note.title, 'path': target, 'reason': f'경로가 {MAX_ABS_PATH}자를 넘어 쓰지 않음 · 이름이나 분류를 줄이세요'})
                 continue
