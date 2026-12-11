@@ -6,6 +6,7 @@ TIFF_IMAGECODECS_MODULES = frozenset({
     "imagecodecs",
     "imagecodecs.imagecodecs",
     "imagecodecs._shared",
+    "imagecodecs._shared_cython",
     "imagecodecs._imcd",
     "imagecodecs._ccitt",
     "imagecodecs._deflate",

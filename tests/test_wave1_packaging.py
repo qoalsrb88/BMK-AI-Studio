@@ -1,4 +1,5 @@
 """Wave 1-4 회귀 테스트: 패키징 안전 슬림화 훅·빌드 정리·통합 릴리스 스크립트 8종 검증."""
+import ast
 import hashlib
 import importlib.util
 import io
@@ -126,6 +127,24 @@ class Wave1PackagingSlimmingTests(unittest.TestCase):
                 tifffile.imwrite(path, pixels, photometric='rgb', compression=codec)
                 loaded = tifffile.imread(path)
                 np.testing.assert_array_equal(loaded, pixels)
+        # 화이트리스트 내 코덱들이 전이 import하는 imagecodecs 내부 모듈(예: _shared_cython) 누락 차단
+        hook_ast = ast.parse((SCRIPTS_DIR / 'pyinstaller_hooks' / 'hook-imagecodecs.py').read_text(encoding='utf-8'))
+        allow = set()
+        for node in hook_ast.body:
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'TIFF_IMAGECODECS_MODULES' for t in node.targets):
+                allow = set(ast.literal_eval(node.value.args[0]))
+        self.assertIn('imagecodecs._shared_cython', allow)
+        missing = set()
+        for mod_name in sorted(allow):
+            before = set(sys.modules)
+            try:
+                importlib.import_module(mod_name)
+            except ImportError:
+                continue
+            for loaded_name in set(sys.modules) - before:
+                if (loaded_name == 'imagecodecs' or loaded_name.startswith('imagecodecs.')) and loaded_name not in allow:
+                    missing.add(loaded_name)
+        self.assertEqual(sorted(missing), [], f'imagecodecs 화이트리스트 전이 의존성 누락: {sorted(missing)}')
 
 
 class Wave1ReleaseScriptsTests(unittest.TestCase):
