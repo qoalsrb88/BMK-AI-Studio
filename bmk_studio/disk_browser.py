@@ -303,7 +303,7 @@ class DiskBrowser(QWidget):
         self.address.setCompleter(self.address_completer)
         self.address_complete_timer=QTimer(self);self.address_complete_timer.setSingleShot(True);self.address_complete_timer.setInterval(120)
         self.address_complete_timer.timeout.connect(self.update_address_completions)
-        self.address.textEdited.connect(lambda _text:self.address_complete_timer.start())
+        self.address.textEdited.connect(self._on_address_edited)
         self.address_completer.activated.connect(self.navigate)
         self.favorites=QComboBox();self.favorites.setMinimumContentsLength(12);self.favorites.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon);self.favorites.setMaximumWidth(240);self.refresh_favorites();self.favorites.activated.connect(lambda i:self.navigate(self.favorites.itemData(i)) if i else None)
         self.search=QLineEdit();self.search.setPlaceholderText('현재 폴더의 이름 검색 · 하위 폴더 제외');self.sort=QComboBox();self.sort.addItems(['이름 ↑','이름 ↓','수정일 ↑','수정일 ↓','크기 ↑','크기 ↓'])
@@ -438,6 +438,15 @@ class DiskBrowser(QWidget):
         finally:
             if prev_mode!=QListView.LayoutMode.SinglePass:
                 self.view.setLayoutMode(prev_mode)
+    def _on_address_edited(self,_text):
+        # 주소가 바뀌는 즉시 이전 경로에서 계산된 후보와 팝업을 무효화합니다.
+        self.address_complete_gen+=1
+        if self.address_complete_job:self.address_complete_job.requestInterruption()
+        self.address_model.setStringList([])
+        popup=self.address_completer.popup()
+        if popup is not None:popup.hide()
+        self.address_complete_timer.start()
+
     def update_address_completions(self):
         if not self.active:return
         text=self.address.text()

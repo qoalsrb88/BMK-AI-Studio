@@ -14,9 +14,10 @@ A1111_WEIGHT = re.compile(r':\s*-?\d+(?:\.\d+)?(?=\s*[)\]])')
 EMPHASIS = re.compile(r'[{}\[\]()]')
 
 _A1111_WRAPPED = re.compile(r'^\((.+):\s*(-?\d+(?:\.\d+)?)\)$', re.DOTALL)
-_NAI_WRAPPED = re.compile(r'^(-?\d+(?:\.\d+)?)::(.+)::$', re.DOTALL)
+_NAI_OPEN = re.compile(r'(?<![\w.])([+-]?(?:\d+(?:\.\d+)?|\.\d+))::')
+_NAI_WRAPPED = re.compile(r'^([+-]?(?:\d+(?:\.\d+)?|\.\d+))::(.+)::$', re.DOTALL)
 _OUTER_A1111_TAIL = re.compile(r'^:\s*(-?\d+(?:\.\d+)?)\)')
-_OUTER_NAI_HEAD = re.compile(r'(?<![\w.])(-?\d+(?:\.\d+)?)::$')
+_OUTER_NAI_HEAD = re.compile(r'(?<![\w.])([+-]?(?:\d+(?:\.\d+)?|\.\d+))::$')
 _BRACKET_PAIRS = {'(': ')', '[': ']', '{': '}'}
 _CLOSING_BRACKETS = {')': '(', ']': '[', '}': '{'}
 
@@ -40,6 +41,21 @@ def _is_escaped(text: str, idx: int) -> bool:
     return (slashes % 2) == 1
 
 
+def _iter_nai_groups(text: str):
+    """NovelAI 가중치 블록 (start, end) 구간을 순회합니다(본문 끝 숫자와 닫는 :: 구분)."""
+    i = 0
+    n = len(text)
+    while i < n:
+        m = _NAI_OPEN.search(text, i)
+        if not m:
+            break
+        close_idx = text.find('::', m.end())
+        if close_idx < 0:
+            break
+        yield m.start(), close_idx + 2
+        i = close_idx + 2
+
+
 def _is_single_a1111_group(core: str) -> bool:
     if not _A1111_WRAPPED.match(core) or _is_escaped(core, len(core) - 1):
         return False
@@ -59,21 +75,10 @@ def _is_single_a1111_group(core: str) -> bool:
 
 
 def _is_single_nai_group(core: str) -> bool:
-    m = _NAI_WRAPPED.match(core)
-    if not m:
+    if not _NAI_WRAPPED.match(core):
         return False
-    depth = 0
-    end_idx = len(core)
-    for tok in NAI_WEIGHT.finditer(core):
-        if tok.group() != '::':
-            depth += 1
-        else:
-            depth -= 1
-            if depth == 0 and tok.end() != end_idx:
-                return False
-            if depth < 0:
-                return False
-    return depth == 0
+    groups = list(_iter_nai_groups(core))
+    return len(groups) == 1 and groups[0] == (0, len(core))
 
 
 def _has_balanced_syntax(segment: str) -> bool:
@@ -89,15 +94,13 @@ def _has_balanced_syntax(segment: str) -> bool:
             stack.pop()
     if stack:
         return False
-    nai_depth = 0
-    for tok in NAI_WEIGHT.finditer(segment):
-        if tok.group() != '::':
-            nai_depth += 1
-        else:
-            nai_depth -= 1
-            if nai_depth < 0:
-                return False
-    return nai_depth == 0
+    # 완전한 NovelAI 블록 구간을 제외한 영역에 닫히지 않은/남은 :: 기호가 없어야 합니다.
+    pos = 0
+    for s, e in _iter_nai_groups(segment):
+        if '::' in segment[pos:s]:
+            return False
+        pos = e
+    return '::' not in segment[pos:]
 
 
 def _find_enclosing_weight_group(text: str, pos: int):
@@ -114,15 +117,9 @@ def _find_enclosing_weight_group(text: str, pos: int):
             e = i + 1
             if s <= pos <= e and _A1111_WRAPPED.match(text[s:e]):
                 candidates.append((s, e))
-    nai_stack = []
-    for tok in NAI_WEIGHT.finditer(text):
-        if tok.group() != '::':
-            nai_stack.append(tok.start())
-        elif nai_stack:
-            s = nai_stack.pop()
-            e = tok.end()
-            if s <= pos <= e:
-                candidates.append((s, e))
+    for s, e in _iter_nai_groups(text):
+        if s <= pos <= e:
+            candidates.append((s, e))
     if not candidates:
         return None
     return min(candidates, key=lambda pair: (pair[1] - pair[0], -pair[0]))
@@ -139,20 +136,14 @@ def _find_cursor_tag_span(text: str, pos: int):
     line = text[line_start:line_end]
     if COMMENT.match(line):
         return None
-    # 현재 줄의 각 위치별 NAI 열기/닫기 경계를 미리 집계합니다.
-    nai_events = {}
-    for tok in NAI_WEIGHT.finditer(line):
-        nai_events[tok.start()] = (tok.end(), 1 if tok.group() != '::' else -1)
+    nai_spans = dict(_iter_nai_groups(line))
     splits = [0]
     bracket_depth = 0
-    nai_depth = 0
     i = 0
     L = len(line)
     while i < L:
-        if i in nai_events:
-            end_i, delta = nai_events[i]
-            nai_depth = max(0, nai_depth + delta)
-            i = end_i
+        if i in nai_spans:
+            i = nai_spans[i]
             continue
         ch = line[i]
         if ch in '()[]{}' and _is_escaped(line, i):
@@ -162,7 +153,7 @@ def _find_cursor_tag_span(text: str, pos: int):
             bracket_depth += 1
         elif ch in _CLOSING_BRACKETS:
             bracket_depth = max(0, bracket_depth - 1)
-        elif ch == ',' and bracket_depth == 0 and nai_depth == 0:
+        elif ch == ',' and bracket_depth == 0:
             splits.append(i)
             splits.append(i + 1)
         i += 1
@@ -181,6 +172,24 @@ def _find_cursor_tag_span(text: str, pos: int):
     return None
 
 
+def _adjust_core_segment(core: str, delta: float):
+    """앞뒤 공백이 제거된 핵심 구간에 가중치 증감을 적용합니다(불균형 문법 시 None)."""
+    if _is_single_a1111_group(core):
+        m_a1111 = _A1111_WRAPPED.match(core)
+        inner, cur = m_a1111.group(1), float(m_a1111.group(2))
+        new_val = round(cur + delta, 2)
+        return inner if abs(new_val - 1.0) < 1e-6 else f'({inner}:{_format_weight(new_val)})'
+    if _is_single_nai_group(core):
+        m_nai = _NAI_WRAPPED.match(core)
+        cur, inner = float(m_nai.group(1)), m_nai.group(2)
+        new_val = round(cur + delta, 2)
+        return inner if abs(new_val - 1.0) < 1e-6 else f'{_format_weight(new_val)}::{inner}::'
+    if not _has_balanced_syntax(core):
+        return None
+    new_val = round(1.0 + delta, 2)
+    return core if abs(new_val - 1.0) < 1e-6 else f'({core}:{_format_weight(new_val)})'
+
+
 def adjust_prompt_weight(text: str, sel_start: int, sel_end: int, delta: float = 0.1):
     """선택 영역 또는 커서가 위치한 태그의 가중치를 증감하고 (새 텍스트, 새 선택 시작, 새 선택 끝)을 반환합니다."""
     n = len(text)
@@ -195,10 +204,52 @@ def adjust_prompt_weight(text: str, sel_start: int, sel_end: int, delta: float =
     if selected_lines and all((not ln.strip()) or COMMENT.match(ln) for ln in selected_lines):
         return text, sel_start, sel_end
 
+    # 다중 줄 선택에 주석 줄과 비주석 줄이 섞여 있으면 주석 줄을 원형 유지하고 비주석 줄만 안전 변환합니다.
+    if start < end and '\n' in text[start:end] and any(COMMENT.match(ln) for ln in selected_lines):
+        # 앞쪽/뒤쪽의 순수 주석·빈 줄은 선택 범위 밖으로 밀어내 단순 1개 비주석 구간이면 일반 경로로 처리합니다.
+        pieces = text[start:end].splitlines(keepends=True)
+        head_skip = 0
+        while pieces and (not pieces[0].strip() or COMMENT.match(pieces[0])):
+            head_skip += len(pieces.pop(0))
+        tail_skip = 0
+        while pieces and (not pieces[-1].strip() or COMMENT.match(pieces[-1])):
+            tail_skip += len(pieces.pop())
+        if not pieces:
+            return text, sel_start, sel_end
+        trimmed_start = start + head_skip
+        trimmed_end = end - tail_skip
+        # 중간에 여전히 주석 줄이 섞여 있으면 줄 단위로 비주석 줄만 치환합니다.
+        if any(COMMENT.match(ln) for ln in pieces):
+            rebuilt = []
+            changed = False
+            for ln in pieces:
+                body = ln.rstrip('\r\n')
+                eol = ln[len(body):]
+                if not body.strip() or COMMENT.match(body):
+                    rebuilt.append(ln)
+                    continue
+                lead = body[:len(body) - len(body.lstrip(' \t'))]
+                trail = body[len(body.rstrip(' \t')):]
+                inner = body[len(lead):len(body) - len(trail)] if trail else body[len(lead):]
+                rep = _adjust_core_segment(inner, delta)
+                if rep is not None and rep != inner:
+                    rebuilt.append(lead + rep + trail + eol)
+                    changed = True
+                else:
+                    rebuilt.append(ln)
+            if not changed:
+                return text, sel_start, sel_end
+            out_seg = ''.join(rebuilt)
+            new_text = text[:trimmed_start] + out_seg + text[trimmed_end:]
+            return new_text, trimmed_start, trimmed_start + len(out_seg)
+        start, end = trimmed_start, trimmed_end
+
+    from_enclosing_group = False
     if start == end:
         group = _find_enclosing_weight_group(text, start)
         if group is not None:
             start, end = group
+            from_enclosing_group = True
         else:
             span = _find_cursor_tag_span(text, start)
             if span is None:
@@ -208,19 +259,21 @@ def adjust_prompt_weight(text: str, sel_start: int, sel_end: int, delta: float =
     if start >= end:
         return text, sel_start, sel_end
 
-    # 선택 영역 바깥이 이미 "(inner:1.2)" 또는 "1.2::inner::"로 감싸져 있으면 전체 래퍼를 대상으로 확장합니다.
-    if start > 0 and text[start - 1] == '(' and not _is_escaped(text, start - 1):
-        m_tail = _OUTER_A1111_TAIL.match(text[end:])
-        if m_tail:
-            cand_s, cand_e = start - 1, end + m_tail.end()
-            if _is_single_a1111_group(text[cand_s:cand_e]):
-                start, end = cand_s, cand_e
-    elif text[end:end + 2] == '::':
-        m_head = _OUTER_NAI_HEAD.search(text[:start])
-        if m_head:
-            cand_s, cand_e = m_head.start(), end + 2
-            if _is_single_nai_group(text[cand_s:cand_e]):
-                start, end = cand_s, cand_e
+    # 사용자가 내부 텍스트만 선택했을 때 바깥이 "(inner:1.2)" 또는 "1.2::inner::"이면 전체 래퍼로 확장합니다.
+    # 커서 자동 탐색으로 이미 가장 안쪽 그룹을 찾은 경우(예: ((cat:1.2):1.4))는 바깥 그룹으로 재확장하지 않습니다.
+    if not from_enclosing_group:
+        if start > 0 and text[start - 1] == '(' and not _is_escaped(text, start - 1):
+            m_tail = _OUTER_A1111_TAIL.match(text[end:])
+            if m_tail:
+                cand_s, cand_e = start - 1, end + m_tail.end()
+                if _is_single_a1111_group(text[cand_s:cand_e]):
+                    start, end = cand_s, cand_e
+        elif text[end:end + 2] == '::':
+            m_head = _OUTER_NAI_HEAD.search(text[:start])
+            if m_head:
+                cand_s, cand_e = m_head.start(), end + 2
+                if _is_single_nai_group(text[cand_s:cand_e]):
+                    start, end = cand_s, cand_e
 
     segment = text[start:end]
     stripped = segment.strip()
@@ -228,27 +281,15 @@ def adjust_prompt_weight(text: str, sel_start: int, sel_end: int, delta: float =
         return text, sel_start, sel_end
 
     # 앞뒤 공백은 유지한 채 핵심 토큰만 가중치 변환합니다.
-    lead_ws = segment[:len(segment) - len(segment.lstrip(' \t'))]
-    trail_ws = segment[len(segment.rstrip(' \t')):]
+    lead_ws = segment[:len(segment) - len(segment.lstrip(' \t\r\n'))]
+    trail_ws = segment[len(segment.rstrip(' \t\r\n')):]
     core = segment[len(lead_ws):len(segment) - len(trail_ws)] if trail_ws else segment[len(lead_ws):]
     start += len(lead_ws)
     end -= len(trail_ws)
 
-    if _is_single_a1111_group(core):
-        m_a1111 = _A1111_WRAPPED.match(core)
-        inner, cur = m_a1111.group(1), float(m_a1111.group(2))
-        new_val = round(cur + delta, 2)
-        replacement = inner if abs(new_val - 1.0) < 1e-6 else f'({inner}:{_format_weight(new_val)})'
-    elif _is_single_nai_group(core):
-        m_nai = _NAI_WRAPPED.match(core)
-        cur, inner = float(m_nai.group(1)), m_nai.group(2)
-        new_val = round(cur + delta, 2)
-        replacement = inner if abs(new_val - 1.0) < 1e-6 else f'{_format_weight(new_val)}::{inner}::'
-    else:
-        if not _has_balanced_syntax(core):
-            return text, sel_start, sel_end
-        new_val = round(1.0 + delta, 2)
-        replacement = core if abs(new_val - 1.0) < 1e-6 else f'({core}:{_format_weight(new_val)})'
+    replacement = _adjust_core_segment(core, delta)
+    if replacement is None:
+        return text, sel_start, sel_end
 
     new_text = text[:start] + replacement + text[end:]
     return new_text, start, start + len(replacement)

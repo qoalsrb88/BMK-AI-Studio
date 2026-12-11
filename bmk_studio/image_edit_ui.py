@@ -374,19 +374,26 @@ class ImageEditMixin:
             if preview_state['closed']:return
             cur_mode=mode.currentData()
             cur_opts={'mode':cur_mode,'encoding':encoding.currentData(),'exposure':exposure.value(),'tone_map':tone.currentData(),'premultiplied':premult.isChecked()}
-            if cur_mode=='icc' and (preview_state['icc_qim'] is not None or preview_state['icc_err'] is not None):
-                if preview_state['icc_qim'] is not None:
-                    after_lbl.setPixmap(QPixmap.fromImage(preview_state['icc_qim']));after_lbl.setText('')
-                    preview_status.setText('실시간 미리보기 · 내장 ICC → sRGB')
-                else:
-                    after_lbl.setPixmap(QPixmap());after_lbl.setText('ICC 없음');preview_status.setText(preview_state['icc_err'])
-                return
-            if cur_mode=='hdr' and preview_state['loading_native']:
-                preview_state['rerun']=True
-                return
-            if preview_state['job'] is not None:
-                preview_state['job'].requestInterruption()
-            preview_state['gen']+=1;gen=preview_state['gen']
+            if cur_mode=='icc':
+                # ICC 모드로 전환되면 실행 중이던 이전 HDR 작업과 세대를 즉시 무효화합니다.
+                preview_state['gen']+=1;gen=preview_state['gen']
+                preview_state['rerun']=False
+                if preview_state['job'] is not None:
+                    preview_state['job'].requestInterruption()
+                if preview_state['icc_qim'] is not None or preview_state['icc_err'] is not None:
+                    if preview_state['icc_qim'] is not None:
+                        after_lbl.setPixmap(QPixmap.fromImage(preview_state['icc_qim']));after_lbl.setText('')
+                        preview_status.setText('실시간 미리보기 · 내장 ICC → sRGB')
+                    else:
+                        after_lbl.setPixmap(QPixmap());after_lbl.setText('ICC 없음');preview_status.setText(preview_state['icc_err'])
+                    return
+            else:
+                if preview_state['loading_native']:
+                    preview_state['rerun']=True
+                    return
+                if preview_state['job'] is not None:
+                    preview_state['job'].requestInterruption()
+                preview_state['gen']+=1;gen=preview_state['gen']
             if cur_mode=='hdr' and preview_state['native_small'] is not None:
                 small_ref=preview_state['native_small']
                 preview_status.setText('실시간 미리보기 계산 중…')
@@ -400,7 +407,7 @@ class ImageEditMixin:
                     except Exception as exc:
                         return ('hdr_cached',None,str(exc))
                 def hdr_cached_ready(payload):
-                    if payload is None or preview_state['closed'] or gen!=preview_state['gen']:return
+                    if payload is None or preview_state['closed'] or gen!=preview_state['gen'] or mode.currentData()!='hdr':return
                     _,qim,err=payload
                     if qim is not None:
                         after_lbl.setPixmap(QPixmap.fromImage(qim));after_lbl.setText('')
@@ -439,14 +446,17 @@ class ImageEditMixin:
             def preview_ready(payload):
                 if cur_mode=='hdr':
                     preview_state['loading_native']=False
-                if payload is None or preview_state['closed'] or gen!=preview_state['gen']:return
+                if payload is None or preview_state['closed']:return
                 kind,data,err=payload
+                # ICC/HDR 캐시는 재사용 가능하도록 저장하되, 화면 반영은 세대·현재 모드가 일치할 때만 수행합니다.
                 if kind=='icc':
                     preview_state['icc_qim']=data;preview_state['icc_err']=err
+                    if gen!=preview_state['gen'] or mode.currentData()!='icc':return
                     render_preview()
                 elif data is not None:
                     small,qim=data
                     preview_state['native_small']=small
+                    if gen!=preview_state['gen'] or mode.currentData()!='hdr':return
                     if preview_state['rerun']:
                         preview_state['rerun']=False
                         render_preview()
@@ -454,6 +464,7 @@ class ImageEditMixin:
                         after_lbl.setPixmap(QPixmap.fromImage(qim));after_lbl.setText('')
                         preview_status.setText(f"실시간 미리보기 · {cur_opts['encoding']} / {cur_opts['exposure']:+.1f} EV / {cur_opts['tone_map']}")
                 elif err:
+                    if gen!=preview_state['gen'] or mode.currentData()!='hdr':return
                     after_lbl.setPixmap(QPixmap());after_lbl.setText('미리보기 불가');preview_status.setText(err)
             job=self.run_discovery('색상 정규화 미리보기',load_preview,preview_ready)
             preview_state['job']=job

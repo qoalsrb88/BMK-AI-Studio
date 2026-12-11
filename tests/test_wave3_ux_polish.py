@@ -152,12 +152,15 @@ class Wave3UxPolishTests(unittest.TestCase):
                 self.assertEqual(check_ll.getpixel((0, 0)), (40, 120, 200, 128))
                 self.assertEqual(check_ll.getpixel((1, 1)), (200, 100, 50, 0))
 
-            # 비-RGB(CMYK) ICC는 RGB 출력에 잘못 삽입되지 않아야 함
+            # 비-RGB(CMYK) ICC는 WebP뿐 아니라 기본 PNG 출력에서도 승계·삽입되지 않아야 함
             cmyk_dummy = Image.new('RGBA', (16, 16), (10, 20, 30, 255))
             cmyk_dummy.info['icc_profile'] = b'\x00' * 16 + b'CMYK' + b'\x00' * 108
-            cmyk_out = save_derived(cmyk_dummy, self.root / 'cmyk_guard.webp', {'source': str(src)}, image_format='WEBP')
-            with Image.open(cmyk_out) as check_c:
+            cmyk_webp = save_derived(cmyk_dummy, self.root / 'cmyk_guard.webp', {'source': str(src)}, image_format='WEBP')
+            with Image.open(cmyk_webp) as check_c:
                 self.assertFalse(check_c.info.get('icc_profile'))
+            cmyk_png = save_derived(cmyk_dummy, self.root / 'cmyk_guard.png', {'source': str(src)}, image_format='PNG')
+            with Image.open(cmyk_png) as check_p:
+                self.assertFalse(check_p.info.get('icc_profile'))
 
             # JPEG: RGBA 알파를 흰 배경으로 안전 합성해 RGB 저장 + 원본 불변
             jpg_out = save_derived(img, self.root / 'out.jpg', {'source': str(src)}, image_format='JPEG', quality=90)
@@ -203,8 +206,12 @@ class Wave3UxPolishTests(unittest.TestCase):
             w.save_draft()
             self.assertTrue(w.note_mode)
             self.assertFalse(w.quick_export_shortcut())
+            export_dir = w._export_dir()
+            before_webps = set(export_dir.glob('*.webp'))
             self.assertTrue(w.quick_export_image())
-            newest = sorted((w.store.root / 'exports').glob('*.webp'))[-1]
+            created_webps = set(export_dir.glob('*.webp')) - before_webps
+            self.assertEqual(len(created_webps), 1)
+            newest = next(iter(created_webps))
             meta_iso = json.loads(Path(str(newest) + '.bmk.json').read_text(encoding='utf-8'))
             self.assertEqual(meta_iso['work']['prompt'], 'image_a_prompt')
             self.assertNotIn('note_b_prompt_must_not_leak', json.dumps(meta_iso))
@@ -316,6 +323,11 @@ class Wave3UxPolishTests(unittest.TestCase):
                 app.processEvents()
                 time.sleep(0.01)
             self.assertEqual(w.disk_browser.address_model.stringList(), comp_a)
+            # 주소 입력 변경 시 이전 경로 후보가 즉시 무효화되어야 함
+            w.disk_browser.address.setText(str(tree_root) + os.sep + 'b')
+            w.disk_browser._on_address_edited(w.disk_browser.address.text())
+            self.assertEqual(w.disk_browser.address_model.stringList(), [])
+            w.disk_browser.address_complete_timer.stop()
             # 상위 세그먼트('alpha_chars') 버튼 클릭 -> 해당 폴더로 이동
             alpha_btn = next(b for b in w.disk_browser.breadcrumbs._buttons if b.text() == 'alpha_chars')
             alpha_btn.click()
@@ -354,8 +366,14 @@ class Wave3UxPolishTests(unittest.TestCase):
         self.assertEqual(adjust_prompt_weight('(cat:6)', 2, 2, 0.1)[0], '(cat:6.1)')
         self.assertEqual(adjust_prompt_weight('(flat color:-18.0)', 5, 5, 0.1)[0], '(flat color:-17.9)')
         self.assertEqual(adjust_prompt_weight('7.5::boost::', 6, 6, -0.1)[0], '7.4::boost::')
-        # // 주석 줄은 가중치 단축키로 변형되지 않아야 함
+        # // 주석 줄은 가중치 단축키로 변형되지 않아야 함(단일·혼합 다중 줄 모두)
         self.assertEqual(adjust_prompt_weight('// 메모 주석', 4, 4, 0.1)[0], '// 메모 주석')
+        self.assertEqual(adjust_prompt_weight('// 메모\ncat', 0, len('// 메모\ncat'), 0.1)[0], '// 메모\n(cat:1.1)')
+        self.assertEqual(adjust_prompt_weight('cat\n// 메모\ndog', 0, len('cat\n// 메모\ndog'), 0.1)[0], '(cat:1.1)\n// 메모\n(dog:1.1)')
+        # 중첩 가중치 내부 커서에서는 가장 안쪽 그룹만 조절
+        self.assertEqual(adjust_prompt_weight('((cat:1.2):1.4)', 3, 3, 0.1)[0], '((cat:1.3):1.4)')
+        # 숫자로 끝나는 NovelAI 본문(예: persona 5)과 닫는 :: 충돌 없이 조절
+        self.assertEqual(adjust_prompt_weight('1.2::persona 5::', 8, 8, 0.1)[0], '1.3::persona 5::')
         # 다중 그룹 전체 선택 시 잘못 언래핑/오파싱하지 않고 안전하게 감싸기
         self.assertEqual(adjust_prompt_weight('(a:1.1), (b:1.2)', 0, 16, 0.1)[0], '((a:1.1), (b:1.2):1.1)')
 

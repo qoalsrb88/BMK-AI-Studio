@@ -1088,6 +1088,9 @@ def save_derived(image, destination, record, *, image_format=None, quality=92, l
     icc = image.info.get('icc_profile') if isinstance(getattr(image, 'info', None), dict) else None
     if isinstance(icc, (bytes, bytearray)) and len(icc) >= 20 and bytes(icc[16:20]) == b'RGB ':
         save_kwargs['icc_profile'] = bytes(icc)
+    elif icc is not None:
+        # 비-RGB(CMYK/Gray 등) ICC가 Pillow 저장 시 image.info에서 자동 승계되지 않도록 명시적으로 제거합니다.
+        save_kwargs['icc_profile'] = None
     if fmt == 'WEBP':
         save_kwargs['quality'] = quality
         if lossless:
