@@ -1,30 +1,24 @@
 # 현재 작업 상태 (Working Memory — 덮어쓰기 전용, ≤ 100줄)
 
-- **갱신:** 2026-12-11 · **브랜치/기준:** `main` (Wave 0 + Wave 1 전체 + Wave 2 전체 완료, **0.9.19 Windows 베타**(`v0.9.19`) 배포 기준)
-- **현재 단계:** **0.9.19** (`v0.9.19`) 릴리스 배포 완료 기준 → **다음: Wave 3 (FTS5·`inspect_image` 단일 open·`semantic`/`batch` 가속·크롭/내보내기/브레드크럼)**
+- **갱신:** 2026-12-11 · **브랜치/기준:** `main` (Wave 0·1·2 + **Wave 3-1 완료** `788f95d`, 공개 배포 기준 **0.9.19 베타** `v0.9.19`)
+- **현재 단계:** **Wave 3 진행 중** — Wave 3-1 완료 → **다음: Wave 3-2 (AI 태깅·의미 검색 고도화) → Wave 3-3 (편집·탐색·프롬프트 편의)**
 
-## 방금 끝난 일 (Wave 2 전체 완료 · 2-1/2-2 3계열 교차 리뷰 + 150% DPI 시각 확인 완료)
-- **사전 구조 분리 리팩토링 (별도 커밋·기존 테스트 무변경 통과):**
-  - `bmk_studio/notes_ui.py` (`NotesMixin`, `0ad3369`) · `bmk_studio/image_edit_ui.py` (`ImageEditMixin`, `d42166c`) 분리로 `app.py` 비대화 해소(`Studio` 파사드·지연 로드·테스트 패치 호환성 유지).
-- **Wave 2-1 노트·프롬프트·ComfyUI 동기화 고도화 (`94fbc89` → 3계열 3차 리뷰 반영 `0f450fe`):**
-  - `schema.py`(v3 `idx_note_sync_path`), `core.py` 다중 단어 AND 검색·JSON 키 제외·`_note_search_cache`·정렬 3종·일괄 이동/보관/폴더명 변경.
-  - `note_sync.py` 영속 스탬프 해시 캐시·지연 파싱·비-노트 스킵 캐시·`os.scandir`·Windows 정션/심볼릭 링크 루트 탈출 차단(`resolve().relative_to()`, `to_trash()` 루트 검증).
-  - `note_sync_ui.py` 충돌 나란히/통합 Diff, `notes_ui.py` `NoteTreeWidget` 드래그 이동·`NoteFindReplaceBar`(UTF-16 정확 오프셋·3칸 일괄 `Ctrl+Z`), `note_fields.py` `<lora:...>` 파싱/붙여넣기·체크박스 수정, `dialogs.py` 버전 이력 Diff(`tests/test_wave2_notes_sync.py`).
-- **Wave 2-2 이미지 라이브러리·파일 탐색 고도화 (`7adaf2c` → 3계열 2차 리뷰 반영 `1a7f0a0`):**
-  - 라이브러리 9종 정렬(`seed_mtime_meta` JSON 0회 기동 + `ensure_sort_meta` 워커 1회 파싱 지연 적재 + 200ms 디바운스), 2장 선택 즉시 A/B 비교 및 프롬프트·NovelAI `characters` Diff(`compare_browser.py`), `A` 고정 배지(`cards.py`), 인스펙터 1클릭 즐겨찾기·별점·컬렉션 칩 해제, 핵심 파라미터 요약(`metadata.py`).
-  - 파일 탐색 7종 개선: 정렬 저장, 뒤로/앞으로가기 `QItemSelection` 다중 선택 + 100장+ `Batched` 스크롤 복원, 라이브러리 `등록` 배지, 이미지 더블클릭 작업 화면 진입(열기 성공 시만 등록·`Enter`/클릭 격리 유지), 우측 수직 스플리터, 메타 요약 원문 복사, 필터 결과 수(`tests/test_wave2_lib_explorer.py`).
-- **Wave 2-3 이미지 편집 고도화 (`979755e`):**
-  - `MaskCanvas`/`MaskDialog`: 베이스·오버레이·실제 크기 원형 브러시 커서 3-레이어 분리(`alpha_composite` 제거), Space/중클릭 팬, `[`/`]`·`X`·`Ctrl+Z/Y` 단축키 및 Redo 스택.
-  - `ToneDialog`: `strength`별 `corrected` 캐싱으로 분할 슬라이더 드래그 시 `apply_tone_delta()` 재호출 0회.
-  - 반시계 90°·시계 90°·180° 회전, 좌우/상하 반전, 이미지 Redo 스택(`Ctrl+Shift+Z`/`Ctrl+Y`, 텍스트 포커스 존중), 원본/작업본 원클릭 상태 배지 및 Undo 복구 가능한 편집 초기화(`tests/test_wave2_image_edit.py`).
+## 방금 끝난 일 (Wave 3-1 완료 · 3계열 3차 교차 리뷰 완료)
+- **Wave 3-1 검색·색인 심화 가속 (`788f95d`):**
+  - `schema.py`(v4 `image_index_meta` 파생 검색 컬럼 + `idx_image_index_path_stamp` 커버링 인덱스 + `FTS_SCHEMA` `image_fts` trigram + 무효화/dirty 트리거), `core.py` `BEGIN IMMEDIATE` 중단·재개 가능 배치 백필·FTS 미지원↔지원 전환 방어·64비트 범위 밖 `mtime_ns` 처리.
+  - `library_disk.py`·`discovery.py`·`library_view.py`: FTS5 trigram 사전 필터링 + `image_index_meta` 파생 컬럼 직접 조회(동기화 DB JSON 파싱 0회) + `BEGIN` MVCC 단일 스냅샷 조회; `relink.py`·`data_location.py` 파생 메타/FTS 정합성 유지.
+  - `core.py` `inspect_image()` 단일 `Image.open()` 통합 + EXIF Orientation 무디코딩 크기 계산 + `vendor/bmk_prompt_from_image.py` PNG/APNG 무디코딩 trailing 청크 스캔 및 RGBA stealth pnginfo 앞 열 시그니처 선검사(`tests/test_wave3_search_index.py` 13건).
 
-## 직전 완료 요약 (Wave 0 · Wave 1)
+## 직전 완료 요약 (Wave 0 · Wave 1 · Wave 2)
+- **Wave 2 (`v0.9.19`):** `notes_ui.py`/`image_edit_ui.py` 분리, 노트 다중검색·동기화 Diff·찾기/바꾸기(2-1), 라이브러리 9종 정렬·A/B 비교·파일 탐색 7종(2-2), `MaskCanvas` 3-레이어·`ToneDialog` 캐싱·회전/반전·Redo(2-3).
 - **Wave 1 (1-1~1-4):** 기동 49.6% 단축·SQLite PRAGMA/인덱스·캐시 상한(1-1), 최소 창 `1120×620`·`fit_to_screen`·고DPI/다크 보정(1-2), 전역 단축키·Undo 보존·Stitch/Resize UX(1-3), PyInstaller 안전 슬림화(~36.1 MiB 절감 추정)·릴리스 스크립트 8종 `scripts/release/` 통합(1-4).
 - **Wave 0:** 3-Tier 구축, 레거시 21개 정리, `capture_ui.py`·`seed_dev_profile.py`, `schema`/`ui_helpers`/`viewer` 분리.
 
 ## 마스터 로드맵 & 바로 할 다음 작업 (우선순위 순)
 - **Wave 1 · Wave 2:** ~~전체 완료~~ (`v0.9.19` 공개 배포)
-- **다음 — Wave 3 (대형 마일스톤):** FTS5/파생 검색 컬럼, `inspect_image` 단일 open·EXIF 무디코딩, `semantic.py`·`batch.py`/`tagger.py` 가속, 크롭/내보내기/브레드크럼 완성.
+- **Wave 3-1:** ~~완료~~ (`788f95d`)
+- **다음 — Wave 3-2:** `semantic.py` ONNX 세션 캐싱·벌크 SQL·NumPy 행렬곱·갤러리 썸네일/점수순 연동, `batch.py`/`tagger.py` `saved_tags` 선조회·compact JSON·대기열 단일 워커 스트리밍·VRAM 해제.
+- **다음 — Wave 3-3:** 크롭 변 핸들·비율 스왑·중앙정렬, WebP/JPEG 내보내기, ICC/HDR 실시간 미리보기, 파일 탐색 브레드크럼·자동완성, 와일드카드·프롬프트 가중치 단축키·카운터.
 
 ## 열린 결정 / 주의사항
 - **EXE 배포 빈도(2026-12-11):** 큰 마일스톤 단위 배포 정책상 Wave 1+2 완료 시점이 첫 대형 릴리스 검토 시점(Wave 1-4 슬림화 실측 용량 포함).
