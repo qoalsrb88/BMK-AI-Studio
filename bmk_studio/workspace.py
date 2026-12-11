@@ -31,6 +31,29 @@ def bar(*items):
 SIDEBAR_WIDTH=256
 PANES=(256,728,480)
 
+
+class TrackedJobs(list):
+    """백그라운드 작업 목록이 변경될 때마다 상태바 갱신을 자동 예약하는 list 서브클래스."""
+    def __init__(self, on_change):
+        super().__init__()
+        self._on_change = on_change
+    def append(self, item):
+        super().append(item); self._on_change()
+    def extend(self, items):
+        super().extend(items); self._on_change()
+    def insert(self, index, item):
+        super().insert(index, item); self._on_change()
+    def remove(self, item):
+        super().remove(item); self._on_change()
+    def pop(self, index=-1):
+        result = super().pop(index); self._on_change(); return result
+    def clear(self):
+        super().clear(); self._on_change()
+    def __delitem__(self, index):
+        super().__delitem__(index); self._on_change()
+    def __setitem__(self, index, value):
+        super().__setitem__(index, value); self._on_change()
+
 class WorkspaceMixin:
     def viewer_menu(self,parent):
         menu=QMenu(parent)

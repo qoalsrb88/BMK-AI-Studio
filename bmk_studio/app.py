@@ -4,7 +4,6 @@ import os
 import sys
 import copy
 import base64
-import importlib
 import stat
 from datetime import datetime
 from pathlib import Path
@@ -16,7 +15,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
     QCheckBox, QGraphicsView, QGraphicsScene, QGraphicsRectItem, QAbstractItemView,
     QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QProgressBar, QTreeWidget, QTreeWidgetItem, QScrollArea, QTabBar, QMenu, QSlider, QStackedWidget, QFrame, QHeaderView, QInputDialog)
 from . import shell_actions
-from .workspace import WorkspaceMixin, bar, PANES, SIDEBAR_WIDTH
+from .workspace import WorkspaceMixin, TrackedJobs, bar, PANES, SIDEBAR_WIDTH
 from .discovery_ui import DiscoveryMixin
 from .main_tabs import MainTabsMixin
 from .note_sync_ui import NoteSyncMixin
@@ -41,32 +40,105 @@ from .library_disk import SearchExtras
 from .sessions import Sessions
 
 # 기동 시 불필요한 다이얼로그·네트워크·이미지 가공 모듈은 실제 사용 시점에 지연 로드합니다.
-_LAZY_EXPORTS = {
-    'DataDirectoryDialog': ('.data_dialog', 'DataDirectoryDialog'),
-    'BatchTagJob': ('.batch', 'BatchTagJob'),
-    'relink_source': ('.relink', 'relink_source'),
-    'export_stem': ('.prompt_tools', 'export_stem'),
-    'WildcardDialog': ('.wildcard_dialog', 'WildcardDialog'),
-    'NoteFieldsDialog': ('.note_fields', 'NoteFieldsDialog'),
-    'compile_loras': ('.note_fields', 'compile_loras'),
-    'ModelDownloadDialog': ('.model_dialog', 'ModelDownloadDialog'),
-    'QueueDialog': ('.queue_dialog', 'QueueDialog'),
-    'tone_restore_cuda': ('.gpu_tone', 'tone_restore_cuda'),
-    'normalize_source': ('.color', 'normalize_source'),
-    'high_precision': ('.color', 'high_precision'),
-    'StitchDialog': ('.stitch_dialog', 'StitchDialog'),
-    'ResizeDialog': ('.dialogs', 'ResizeDialog'),
-    'CompareDialog': ('.dialogs', 'CompareDialog'),
-    'MaskDialog': ('.dialogs', 'MaskDialog'),
-    'ToneDialog': ('.dialogs', 'ToneDialog'),
-    'RevisionDialog': ('.dialogs', 'RevisionDialog'),
+# PyInstaller가 정적 바이트코드 분석으로 모든 하위 모듈을 누락 없이 수집하도록 함수 내부에 명시적 import를 둡니다.
+def _load_data_directory_dialog():
+    from .data_dialog import DataDirectoryDialog
+    return DataDirectoryDialog
+
+def _load_batch_tag_job():
+    from .batch import BatchTagJob
+    return BatchTagJob
+
+def _load_relink_source():
+    from .relink import relink_source
+    return relink_source
+
+def _load_export_stem():
+    from .prompt_tools import export_stem
+    return export_stem
+
+def _load_wildcard_dialog():
+    from .wildcard_dialog import WildcardDialog
+    return WildcardDialog
+
+def _load_note_fields_dialog():
+    from .note_fields import NoteFieldsDialog
+    return NoteFieldsDialog
+
+def _load_compile_loras():
+    from .note_fields import compile_loras
+    return compile_loras
+
+def _load_model_download_dialog():
+    from .model_dialog import ModelDownloadDialog
+    return ModelDownloadDialog
+
+def _load_queue_dialog():
+    from .queue_dialog import QueueDialog
+    return QueueDialog
+
+def _load_tone_restore_cuda():
+    from .gpu_tone import tone_restore_cuda
+    return tone_restore_cuda
+
+def _load_normalize_source():
+    from .color import normalize_source
+    return normalize_source
+
+def _load_high_precision():
+    from .color import high_precision
+    return high_precision
+
+def _load_stitch_dialog():
+    from .stitch_dialog import StitchDialog
+    return StitchDialog
+
+def _load_resize_dialog():
+    from .dialogs import ResizeDialog
+    return ResizeDialog
+
+def _load_compare_dialog():
+    from .dialogs import CompareDialog
+    return CompareDialog
+
+def _load_mask_dialog():
+    from .dialogs import MaskDialog
+    return MaskDialog
+
+def _load_tone_dialog():
+    from .dialogs import ToneDialog
+    return ToneDialog
+
+def _load_revision_dialog():
+    from .dialogs import RevisionDialog
+    return RevisionDialog
+
+_LAZY_LOADERS = {
+    'DataDirectoryDialog': _load_data_directory_dialog,
+    'BatchTagJob': _load_batch_tag_job,
+    'relink_source': _load_relink_source,
+    'export_stem': _load_export_stem,
+    'WildcardDialog': _load_wildcard_dialog,
+    'NoteFieldsDialog': _load_note_fields_dialog,
+    'compile_loras': _load_compile_loras,
+    'ModelDownloadDialog': _load_model_download_dialog,
+    'QueueDialog': _load_queue_dialog,
+    'tone_restore_cuda': _load_tone_restore_cuda,
+    'normalize_source': _load_normalize_source,
+    'high_precision': _load_high_precision,
+    'StitchDialog': _load_stitch_dialog,
+    'ResizeDialog': _load_resize_dialog,
+    'CompareDialog': _load_compare_dialog,
+    'MaskDialog': _load_mask_dialog,
+    'ToneDialog': _load_tone_dialog,
+    'RevisionDialog': _load_revision_dialog,
 }
 
 def __getattr__(name):
-    spec = _LAZY_EXPORTS.get(name)
-    if spec is None:
+    loader = _LAZY_LOADERS.get(name)
+    if loader is None:
         raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
-    value = getattr(importlib.import_module(spec[0], __package__), spec[1])
+    value = loader()
     globals()[name] = value
     return value
 
@@ -125,7 +197,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         self.rotation = 0
         self.box = None
         self.scores = None
-        self.jobs = []
+        self.jobs = TrackedJobs(self.schedule_workspace_status)
         self.tagger = Tagger()
         self.tag_busy = False
         self.note_id = None
@@ -657,22 +729,25 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         self.statusBar().showMessage('선택한 정적 텍스트를 작업 프롬프트로 복사했습니다. 원본 메타데이터는 유지됩니다.')
     def add_paths(self,paths,open_first=True,restore_hidden=True):
         self.index_cancelled=False
-        accepted=[];to_reveal=[];new_entries=[];seen_new=set();stamps={}
+        accepted=[];to_reveal=[];seen_reveal=set();new_entries=[];seen_new=set();stamps={}
         for raw in paths:
             p=Path(raw)
             if p.suffix.lower() not in EXTENSIONS:continue
             try:
                 resolved=p.resolve();st=resolved.stat()
-            except OSError:continue
+            except (OSError,RuntimeError):continue
             if not stat.S_ISREG(st.st_mode):continue
             key=str(resolved)
             if key in self.removed_paths:
                 if not restore_hidden:continue
-                to_reveal.append(key);self.removed_paths.discard(key)
+                if key not in seen_reveal:seen_reveal.add(key);to_reveal.append(key)
             accepted.append(key);stamps[key]=f'{st.st_mtime_ns}:{st.st_size}'
             if key not in self.library_items and key not in seen_new:
                 seen_new.add(key);new_entries.append((key,p.name))
-        if to_reveal:self.store.reveal_paths(to_reveal)
+        # DB 숨김 해제가 성공한 뒤에만 메모리 removed_paths에서 제거해 실패 시 DB·UI 불일치를 방지합니다.
+        if to_reveal:
+            self.store.reveal_paths(to_reveal)
+            self.removed_paths.difference_update(to_reveal)
         if new_entries:
             for item in self.library.add_paths(new_entries):
                 self.library_items[item.path]=item;self.searchable[item.path]=item.title.casefold()
@@ -1382,12 +1457,13 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,QMainWind
         if self.queue_running and not queued:self.statusBar().showMessage('대기열을 일시 정지한 뒤 직접 태깅하세요.');return
         model=self.model_path.text().strip()
         if not model:self.error('WD v3 모델 폴더를 선택하세요.');return
+        batch_cls=_lazy('BatchTagJob')
         self.tag_busy=True;self.tag_button.setEnabled(False);self.batch_button.setEnabled(False);self.cancel_button.setEnabled(True);self.tag_progress_row.show()
         self.tagger.precision=self.precision.currentData();self.precision.setEnabled(False)
         self.model_path.setEnabled(False);self.batch_size.setEnabled(False)
         self.tag_progress.setRange(0,len(paths));self.tag_progress.setValue(0);self.job_log.clear()
         self.tag_status.setText(f'{len(paths)}개 이미지 · 모델 로딩 / 캐시 확인 중…')
-        job=_lazy('BatchTagJob')(paths,model,self.tagger,self.store.root,self.batch_size.value());self.batch_job=job;self.jobs.append(job)
+        job=batch_cls(paths,model,self.tagger,self.store.root,self.batch_size.value());self.batch_job=job;self.jobs.append(job)
         processed=set()
         if queued:
             job.item_ready.connect(lambda payload:processed.add(payload['path']))

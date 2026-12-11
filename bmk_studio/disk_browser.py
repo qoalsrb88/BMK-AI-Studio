@@ -29,25 +29,26 @@ def scan_folder(folder,cancelled=lambda:False):
 
 CACHE_BUDGET=256*1024**2
 CACHE_TARGET=240*1024**2
-CACHE_PRUNE_WRITES=32
-CACHE_PRUNE_INTERVAL=30.0
 
 
-def _thumbnail_entry(path,stamp,cache):
-    key=hashlib.sha256((path+str(stamp)).encode()).hexdigest();target=cache/(key+'.png')
-    if target.exists():return target.read_bytes(),False
-    image=load_image(path);image.thumbnail((320,320));buf=io.BytesIO();image.save(buf,format='PNG')
-    if file_stamp(path)!=stamp:return None,False
-    blob=buf.getvalue();cache.mkdir(parents=True,exist_ok=True);target.write_bytes(blob);return blob,True
+def _cache_target(path,stamp,cache):
+    key=hashlib.sha256((path+str(stamp)).encode()).hexdigest()
+    return cache/(key+'.png')
 
 
 def thumbnail(path,stamp,cache):
-    return _thumbnail_entry(path,stamp,cache)[0]
+    target=_cache_target(path,stamp,cache)
+    if target.exists():return target.read_bytes()
+    image=load_image(path);image.thumbnail((320,320));buf=io.BytesIO();image.save(buf,format='PNG')
+    if file_stamp(path)!=stamp:return None
+    blob=buf.getvalue();cache.mkdir(parents=True,exist_ok=True);target.write_bytes(blob);return blob
 
 
-def prune_thumbnail_cache(cache,budget=CACHE_BUDGET,target=CACHE_TARGET):
-    """파생 썸네일 캐시만 256 MiB 이내로 정리합니다. 원본 파일은 절대 제거하지 않습니다."""
-    if not cache.exists():return 0
+def prune_thumbnail_cache(cache,budget=None,target=None):
+    """파생 썸네일 캐시만 256 MiB 이내로 정리하고 (삭제 수, 남은 총 바이트)를 반환합니다."""
+    if budget is None:budget=CACHE_BUDGET
+    if target is None:target=CACHE_TARGET
+    if not cache.exists():return 0,0
     entries=[];total=0
     try:
         with os.scandir(cache) as scan:
@@ -58,15 +59,15 @@ def prune_thumbnail_cache(cache,budget=CACHE_BUDGET,target=CACHE_TARGET):
                     entries.append((st.st_mtime_ns,st.st_size,entry.path))
                     total+=st.st_size
                 except OSError:continue
-    except OSError:return 0
-    if total<=budget:return 0
+    except OSError:return 0,0
+    if total<=budget:return 0,total
     entries.sort(key=lambda item:item[0])
     removed=0
     for _,size,path in entries:
         if total<=target:break
         try:os.unlink(path);total-=size;removed+=1
         except OSError:continue
-    return removed
+    return removed,total
 
 
 def _sorted_disk_rows(rows,kind):
@@ -153,7 +154,7 @@ class DiskBrowser(QWidget):
     def __init__(self,owner,viewer_class):
         super().__init__();self.owner=owner;self.folder='';self.history=[];self.history_at=-1;self.generation=0;self.preview_generation=0;self.active=False
         self.scan_job=None;self.thumb_job=None;self.preview_job=None;self.pending=OrderedDict();self.icons=OrderedDict();self.preview_path=None
-        self._cache_writes=0;self._last_cache_prune=0.0
+        self._cache_bytes=None
         self.cache=owner.store.root/'folder-thumbnails';self.state=owner.store.state('disk_browser') or {}
         layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0)
         self.address=QLineEdit();self.address.setPlaceholderText('폴더 주소 입력 후 Enter · 예: H:\\Images');self.address.setAccessibleName('폴더 탐색 주소')
@@ -378,23 +379,31 @@ class DiskBrowser(QWidget):
         if not self.active or self.owner.closing_requested or self.thumb_job or not self.pending:return
         # 최근 뷰포트가 요청한 항목(LIFO)부터 처리해 빠른 스크롤 시 현재 화면 반응성을 높입니다.
         paths=[self.pending.popitem(last=True)[0] for _ in range(min(8,len(self.pending)))];token=self.generation;cache=self.cache
-        pending_writes=self._cache_writes;last_prune=self._last_cache_prune
+        known_bytes=self._cache_bytes
         def read(job):
-            results=[];wrote=0
+            results=[];wrote_bytes=0
             for path in paths:
                 if job.isInterruptionRequested():break
-                try:blob,created=_thumbnail_entry(path,file_stamp(path),cache)
-                except Exception:blob,created=None,False
-                if created:wrote+=1
+                try:
+                    stamp=file_stamp(path)
+                    target=_cache_target(path,stamp,cache)
+                    existed=target.exists()
+                    blob=thumbnail(path,stamp,cache)
+                    if not existed and blob and target.exists():
+                        try:wrote_bytes+=target.stat().st_size
+                        except OSError:wrote_bytes+=len(blob)
+                except Exception:blob=None
                 results.append((path,blob))
-            pruned=False
-            if wrote and (last_prune==0.0 or pending_writes+wrote>=CACHE_PRUNE_WRITES or time.monotonic()-last_prune>=CACHE_PRUNE_INTERVAL):
-                prune_thumbnail_cache(cache);pruned=True
-            return results,wrote,pruned
+            updated_bytes=known_bytes
+            if wrote_bytes:
+                if known_bytes is None or known_bytes+wrote_bytes>CACHE_BUDGET:
+                    _,updated_bytes=prune_thumbnail_cache(cache)
+                else:
+                    updated_bytes=known_bytes+wrote_bytes
+            return results,updated_bytes
         def ready(payload):
-            results,wrote,pruned=payload
-            if pruned:self._cache_writes=0;self._last_cache_prune=time.monotonic()
-            elif wrote:self._cache_writes+=wrote
+            results,updated_bytes=payload
+            if updated_bytes is not None:self._cache_bytes=updated_bytes
             if token!=self.generation or not self.active:return
             for path,blob in results:
                 pix=QPixmap()

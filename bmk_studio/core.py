@@ -15,14 +15,15 @@ from .schema import ALL_SCHEMA, SCHEMA_VERSION
 EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff', '.exr'}
 
 def connect_db(path, *, wal=False):
-    """공통 SQLite 성능 PRAGMA(busy_timeout·temp_store·cache_size·synchronous)를 적용해 연결을 엽니다."""
+    """공통 SQLite 성능 PRAGMA(busy_timeout·temp_store·cache_size)를 적용해 연결을 엽니다."""
     db = sqlite3.connect(path)
     db.execute('PRAGMA busy_timeout = 5000')
     db.execute('PRAGMA temp_store = MEMORY')
     db.execute('PRAGMA cache_size = -16000')
-    if wal:
-        db.execute('PRAGMA journal_mode = WAL')
-    db.execute('PRAGMA synchronous = NORMAL')
+    mode = db.execute('PRAGMA journal_mode = WAL' if wal else 'PRAGMA journal_mode').fetchone()[0]
+    # WAL이 실제 활성화된 경우에만 synchronous=NORMAL을 쓰고, 비-WAL 폴백에서는 기본 FULL을 유지합니다.
+    if isinstance(mode, str) and mode.lower() == 'wal':
+        db.execute('PRAGMA synchronous = NORMAL')
     return db
 
 def data_dir():

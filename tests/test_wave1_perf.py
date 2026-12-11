@@ -94,6 +94,20 @@ class Wave1PerfTests(unittest.TestCase):
         finally:
             store.db.close()
 
+        # 비-WAL(delete) DB에 wal=False로 접속하면 synchronous=FULL(2)을 유지해야 함
+        delete_db = self.root / 'nonwal.sqlite3'
+        raw = sqlite3.connect(delete_db)
+        raw.execute('PRAGMA journal_mode = DELETE')
+        raw.execute('CREATE TABLE t(x INT)')
+        raw.commit()
+        raw.close()
+        conn = connect_db(delete_db, wal=False)
+        try:
+            self.assertEqual(conn.execute('PRAGMA journal_mode').fetchone()[0].lower(), 'delete')
+            self.assertEqual(conn.execute('PRAGMA synchronous').fetchone()[0], 2)
+        finally:
+            conn.close()
+
     def test_note_headers_and_categories_match_note_entries(self):
         store = Store(self.root)
         try:
@@ -166,8 +180,9 @@ class Wave1PerfTests(unittest.TestCase):
         keep_non_png = cache / 'readme.txt'
         keep_non_png.write_bytes(b'y' * 500)
 
-        removed = prune_thumbnail_cache(cache, budget=350, target=250)
+        removed, remaining = prune_thumbnail_cache(cache, budget=350, target=250)
         self.assertEqual(removed, 3)
+        self.assertEqual(remaining, 200)
         self.assertFalse(files[0].exists())
         self.assertFalse(files[1].exists())
         self.assertFalse(files[2].exists())
@@ -254,9 +269,27 @@ class Wave1PerfTests(unittest.TestCase):
             add_font.assert_not_called()
 
         with patch.object(app, 'platformName', return_value='offscreen'), \
+             patch('bmk_studio.app.Path.is_file', return_value=True), \
              patch('bmk_studio.app.QFontDatabase.addApplicationFont') as add_font:
             app_mod.configure_app(app)
-            self.assertGreaterEqual(add_font.call_count, 0)
+            self.assertEqual(add_font.call_count, 3)
+
+        # PyInstaller 정적 분석기가 _LAZY_LOADERS 모든 지연 모듈을 수집할 수 있는지 AST로 검증
+        import ast
+        import inspect
+        app_tree = ast.parse(Path(inspect.getsourcefile(app_mod)).read_text(encoding='utf-8'))
+        loader_imports = {}
+        for node in app_tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name.startswith('_load_'):
+                mods = [
+                    sub.module
+                    for sub in ast.walk(node)
+                    if isinstance(sub, ast.ImportFrom) and sub.level == 1 and sub.module
+                ]
+                loader_imports[node.name] = mods
+        for name, loader in app_mod._LAZY_LOADERS.items():
+            self.assertTrue(loader_imports.get(loader.__name__), f'정적 import 누락: {name}')
+            self.assertIsNotNone(getattr(app_mod, name))
 
         # 동일 테마 재적용 스킵 및 테마 변경 시 재적용 확인
         appearance.apply_theme(app, 'light')
@@ -287,19 +320,33 @@ class Wave1PerfTests(unittest.TestCase):
                 # 유휴 상태에서는 workspace_timer가 상시 동작하지 않아야 함
                 self.assertFalse(w.workspace_timer.isActive())
 
-                # 미리 숨긴 경로 5개 포함해 25개 일괄 추가 시 rowsInserted 1회, reveal_paths 1회
+                # 미리 숨긴 경로 5개에 대해 reveal_paths 실패 시 removed_paths에서 조기 제거되지 않아야 함
                 hidden = [str(p.resolve()) for p in paths[:5]]
                 w.store.hide_paths(hidden)
                 w.removed_paths = w.store.hidden_paths()
+                with patch.object(w.store, 'reveal_paths', side_effect=sqlite3.OperationalError('locked')):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        w.add_paths(paths[:5], open_first=False)
+                self.assertTrue(set(hidden).issubset(w.removed_paths))
+
+                # 순환 링크 등으로 Path.resolve()가 RuntimeError를 내도 나머지 정상 파일은 일괄 삽입
+                real_resolve = Path.resolve
+                bad_path = images_dir / 'loop.png'
+                def flaky_resolve(self_p, *a, **kw):
+                    if self_p.name == 'loop.png':
+                        raise RuntimeError('Symlink loop')
+                    return real_resolve(self_p, *a, **kw)
 
                 inserts = []
                 w.library.records.rowsInserted.connect(lambda parent, first, last: inserts.append((first, last)))
-                with patch.object(w.store, 'reveal_paths', wraps=w.store.reveal_paths) as reveal_spy:
-                    w.add_paths(paths, open_first=False)
+                with patch.object(Path, 'resolve', flaky_resolve), \
+                     patch.object(w.store, 'reveal_paths', wraps=w.store.reveal_paths) as reveal_spy:
+                    w.add_paths([bad_path] + paths, open_first=False)
                     self.assertEqual(reveal_spy.call_count, 1)
                     self.assertEqual(len(reveal_spy.call_args.args[0]), 5)
                 self.assertEqual(inserts, [(0, 24)])
                 self.assertEqual(w.library.count(), 25)
+                self.assertFalse(set(hidden) & w.removed_paths)
 
                 # 색인 완료 대기 후 유휴 상태 복귀 확인
                 deadline = time.monotonic() + 20
@@ -311,11 +358,58 @@ class Wave1PerfTests(unittest.TestCase):
                 w.update_workspace_status()
                 self.assertFalse(w.workspace_timer.isActive())
 
+                # TrackedJobs: 유휴 상태에서 외부 작업(ThumbnailJob/ModelJob 등) 등록 시 상태바 타이머 자동 기동
+                dummy_job = object()
+                w.jobs.append(dummy_job)
+                self.assertTrue(w.workspace_timer.isActive())
+                w.jobs.remove(dummy_job)
+                w.workspace_timer.stop()
+                w.update_workspace_status()
+                self.assertFalse(w.workspace_timer.isActive())
+
                 # update_workspace_status는 favorites DB를 직접 쿼리하지 않고 favorite_ratings 캐시를 사용
                 w.load(paths[0])
                 w.library.favorite_ratings[str(paths[0].resolve())] = 5
                 w.update_workspace_status()
                 self.assertIn('즐겨찾기 ★5', w.save_status.text())
+
+                # DiskBrowser 썸네일 워커가 공개 thumbnail()을 호출하며 바이트 누적으로 불필요한 재스캔을 피하고 상한 초과 시 정리함
+                from bmk_studio import disk_browser as db_mod
+                d = w.disk_browser
+                d.active = True
+                d.folder = str(images_dir)
+                d.model.replace([(str(p.resolve()), p.name, False, p.stat().st_size, p.stat().st_mtime_ns) for p in paths[:3]], 0)
+                with patch.object(db_mod, 'thumbnail', wraps=db_mod.thumbnail) as thumb_spy, \
+                     patch.object(db_mod, 'prune_thumbnail_cache', wraps=db_mod.prune_thumbnail_cache) as prune_spy:
+                    d.pending[str(paths[0].resolve())] = None
+                    d.start_thumbnails()
+                    deadline = time.monotonic() + 10
+                    while d.thumb_job is not None and time.monotonic() < deadline:
+                        app.processEvents()
+                        time.sleep(0.01)
+                    self.assertEqual(thumb_spy.call_count, 1)
+                    self.assertEqual(prune_spy.call_count, 1)  # 최초 미스캔 상태에서 1회 실측
+                    self.assertIsNotNone(d._cache_bytes)
+                    # 상한 여유가 충분하면 다음 쓰기 배치에서는 디렉터리 재스캔(prune) 0회
+                    d.pending[str(paths[1].resolve())] = None
+                    d.start_thumbnails()
+                    deadline = time.monotonic() + 10
+                    while d.thumb_job is not None and time.monotonic() < deadline:
+                        app.processEvents()
+                        time.sleep(0.01)
+                    self.assertEqual(thumb_spy.call_count, 2)
+                    self.assertEqual(prune_spy.call_count, 1)
+                    # 상한을 초과하는 쓰기가 발생하면 즉시 정리 호출
+                    with patch.object(db_mod, 'CACHE_BUDGET', 10), patch.object(db_mod, 'CACHE_TARGET', 0):
+                        d.pending[str(paths[2].resolve())] = None
+                        d.start_thumbnails()
+                        deadline = time.monotonic() + 10
+                        while d.thumb_job is not None and time.monotonic() < deadline:
+                            app.processEvents()
+                            time.sleep(0.01)
+                    self.assertEqual(prune_spy.call_count, 2)
+                    self.assertEqual(d._cache_bytes, 0)
+                d.set_active(False)
             finally:
                 w.close()
                 deadline = time.monotonic() + 10
