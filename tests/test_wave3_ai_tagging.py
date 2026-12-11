@@ -264,8 +264,20 @@ class Wave3AiTaggingTests(unittest.TestCase):
             ts = st.db.execute('SELECT text FROM tag_search WHERE path=?', (p1,)).fetchone()[0]
             self.assertIn('alpha_only', ts)
             self.assertNotIn('beta_only', ts)
+            # A->B->A 직후 원본 재연결 시 마지막 A의 tag_search가 B로 뒤바뀌지 않고 보존되는지 검증
+            st.remember_source(p1, fingerprint(p1))
         finally:
             st.db.close()
+        moved_a = self.root / 'switch_moved.png'
+        shutil.copy2(p1, moved_a)
+        relink_source(data, p1, moved_a)
+        st_moved = Store(data)
+        try:
+            ts_moved = st_moved.db.execute('SELECT text FROM tag_search WHERE path=?', (str(moved_a),)).fetchone()[0]
+            self.assertIn('alpha_only', ts_moved)
+            self.assertNotIn('beta_only', ts_moved)
+        finally:
+            st_moved.db.close()
 
         # relink_source: X의 태그 기록이 있는 경로에 Y로 교체 후 Y를 재연결해도 X의 태그가 복사되지 않아야 함
         r_data = self.root / 'relink_data'
