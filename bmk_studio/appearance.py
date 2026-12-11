@@ -16,6 +16,7 @@ PATHS = {
     'info': '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7v1"/>',
     'settings': '<path d="m9 3-1 3-3 1 1 3-2 2 2 2-1 3 3 1 1 3h6l1-3 3-1-1-3 2-2-2-2 1-3-3-1-1-3z"/><circle cx="12" cy="12" r="3"/>',
     'undo': '<path d="M8 4 3 9l5 5M3 9h11a6 6 0 0 1 0 12"/>',
+    'redo': '<path d="M16 4 21 9l-5 5M21 9H10a6 6 0 0 0 0 12"/>',
     'save': '<path d="M4 3h13l3 3v15H4zM8 3v6h8V3M8 21v-8h8v8"/>',
     'paste': '<path d="M9 5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/>',
     'external': '<path d="M14 4h6v6M20 4 10 14M18 13v6H5V6h6"/>',

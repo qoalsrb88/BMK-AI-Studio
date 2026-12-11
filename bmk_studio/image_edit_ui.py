@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from .appearance import tokens
 from .core import (
     crop_image,
     fingerprint,
@@ -58,12 +59,54 @@ def _lazy_attr(name):
 
 
 class ImageEditMixin:
+    def update_view_state_badge(self):
+        """원본/작업본 보기 상태 배지와 Undo·Redo·편집 초기화 버튼 활성 상태를 동기화합니다."""
+        badge=getattr(self,'view_mode_badge',None)
+        if badge is not None:
+            if not self.original:
+                badge.hide()
+            else:
+                t=tokens()
+                if getattr(self,'showing_original',False):
+                    badge.setText('원본 보는 중 · 작업본으로')
+                    badge.setToolTip('현재 원본을 보고 있습니다. 클릭하면 작업본 보기로 돌아갑니다.')
+                    badge.setStyleSheet(
+                        f"QPushButton {{ background:{t['accent']}; color:{t['on_accent']}; border:none; border-radius:10px; padding:2px 10px; font-weight:600; }}"
+                        f"QPushButton:hover {{ background:{t['accent_hover']}; }}"
+                    )
+                elif self.operations:
+                    badge.setText(f'작업본 · 편집 {len(self.operations)}건')
+                    badge.setToolTip('현재 작업본을 보고 있습니다. 클릭하면 원본 보기로 전환합니다.')
+                    badge.setStyleSheet(
+                        f"QPushButton {{ background:{t['surface2']}; color:{t['fg']}; border:1px solid {t['border']}; border-radius:10px; padding:2px 10px; }}"
+                        f"QPushButton:hover {{ border-color:{t['accent']}; }}"
+                    )
+                else:
+                    badge.setText('작업본 (원본과 동일)')
+                    badge.setToolTip('편집 전 상태입니다. 클릭하면 원본 보기로 전환합니다.')
+                    badge.setStyleSheet(
+                        f"QPushButton {{ background:{t['surface2']}; color:{t['muted']}; border:1px solid {t['border']}; border-radius:10px; padding:2px 10px; }}"
+                    )
+                badge.show()
+        if hasattr(self,'undo_button'):
+            self.undo_button.setEnabled(bool(self.history))
+        if hasattr(self,'redo_button'):
+            self.redo_button.setEnabled(bool(getattr(self,'redo_history',None)))
+        if hasattr(self,'reset_edits_button'):
+            self.reset_edits_button.setEnabled(bool(self.original and (self.operations or self.crop_context is not None)))
+    def toggle_original_view(self):
+        if not self.original:return
+        if getattr(self,'showing_original',False):self.show_current()
+        else:self.show_original()
     def show_original(self):
-        if self.original:self.viewer.display(self.original);self.crop_toggle.setChecked(False)
+        if self.original:
+            self.showing_original=True;self.viewer.display(self.original);self.crop_toggle.setChecked(False)
+            self.update_view_state_badge()
     def show_current(self):
         if self.current:
-            self.viewer.display(self.current)
+            self.showing_original=False;self.viewer.display(self.current)
             if self.box:self.viewer.set_crop_box(self.box)
+            self.update_view_state_badge()
     def compare_images(self):
         if self.require_image():_lazy_attr('CompareDialog')(self.original,self.current,self).exec()
     def resize_current(self):
@@ -73,22 +116,51 @@ class ImageEditMixin:
         width,height,mode,bg=dialog.settings()
         def done(image):
             if self.current is token and not self.closing_requested:
-                self.push();self.current=image;self.operations.append({'resize':[width,height],'mode':mode,'background':bg});self.viewer.display(image);self.set_box((0,0,*image.size));self.schedule_workspace_status()
+                self.push();self.current=image;self.operations.append({'resize':[width,height],'mode':mode,'background':bg});self.viewer.display(image);self.set_box((0,0,*image.size));self.update_view_state_badge();self.schedule_workspace_status()
         self.task(lambda:resize_image(token,width,height,mode,bg),done)
     def push(self):
         self.history.append((self.current.copy(),self.rotation,self.box,self.crop_context, list(self.operations)))
-        self.history=self.history[-5:]
+        self.history=self.history[-10:]
+        if hasattr(self,'redo_history'):self.redo_history.clear()
+        self.showing_original=False
     def undo(self):
         if self.history:
-            self.current,self.rotation,self.box,self.crop_context,self.operations=self.history.pop();self.viewer.display(self.current)
+            if not hasattr(self,'redo_history'):self.redo_history=[]
+            self.redo_history.append((self.current.copy(),self.rotation,self.box,self.crop_context,list(self.operations)))
+            self.redo_history=self.redo_history[-10:]
+            self.current,self.rotation,self.box,self.crop_context,self.operations=self.history.pop()
+            self.showing_original=False;self.viewer.display(self.current)
             if self.box:self.set_box(self.box)
             if not self.image_dirty():self.discard_recovery(self.path)
-            self.schedule_workspace_status()
+            self.update_view_state_badge();self.schedule_workspace_status()
+    def redo(self):
+        if getattr(self,'redo_history',None):
+            self.history.append((self.current.copy(),self.rotation,self.box,self.crop_context,list(self.operations)))
+            self.history=self.history[-10:]
+            self.current,self.rotation,self.box,self.crop_context,self.operations=self.redo_history.pop()
+            self.showing_original=False;self.viewer.display(self.current)
+            if self.box:self.set_box(self.box)
+            if not self.image_dirty():self.discard_recovery(self.path)
+            self.update_view_state_badge();self.schedule_workspace_status()
+    def reset_edits(self):
+        """작업본을 원본 상태로 초기화합니다. 실행 취소(Ctrl+Z)로 되돌릴 수 있습니다."""
+        if not self.require_image():return False
+        if not self.operations and self.crop_context is None:
+            if getattr(self,'showing_original',False):self.show_current()
+            self.statusBar().showMessage('초기화할 편집 내용이 없습니다.',3000);return False
+        self.push()
+        self.current=self.original.copy();self.rotation=0;self.crop_context=None;self.operations=[];self.showing_original=False
+        self.crop_toggle.setChecked(False);self.viewer.display(self.current);self.set_box((0,0,*self.current.size))
+        self.discard_recovery(self.path);self.update_view_state_badge();self.schedule_workspace_status()
+        self.statusBar().showMessage('모든 편집을 원본으로 초기화했습니다. 실행 취소(Ctrl+Z)로 되돌릴 수 있습니다.',5000)
+        return True
     def toggle_crop(self,on):
         if on and self.current:
+            self.showing_original=False
             self.viewer.display(self.current,fit=False)
             box=self.box or (0,0,*self.current.size)
             self.viewer.set_crop_box(box if tuple(box)!=(0,0,*self.current.size) else None)
+            self.update_view_state_badge()
         self.viewer.crop_mode=on;self.viewer.crop_drag=None;self.viewer.crop_pan=None
         self.viewer.setDragMode(QGraphicsView.DragMode.NoDrag if on else QGraphicsView.DragMode.ScrollHandDrag)
         self.viewer.viewport().unsetCursor();self.viewer.viewport().update()
@@ -122,9 +194,15 @@ class ImageEditMixin:
             else:w=h*self.viewer.ratio
             x,y,w,h=anchored_box((x,y),(x+w,y+h),self.current.size,self.viewer.ratio)
         self.set_box((x,y,w,h))
-    def rotate(self):
+    def rotate(self,degrees=90):
         if self.require_image():
-            self.push();self.current=self.current.rotate(-90,expand=True);self.rotation=(self.rotation+90)%360;self.operations.append({'rotate':90});self.viewer.display(self.current);self.set_box((0,0,*self.current.size));self.schedule_workspace_status()
+            deg=int(degrees)
+            self.push();self.current=self.current.rotate(-deg,expand=True);self.rotation=(self.rotation+deg)%360;self.operations.append({'rotate':deg});self.viewer.display(self.current);self.set_box((0,0,*self.current.size));self.update_view_state_badge();self.schedule_workspace_status()
+    def flip(self,axis='horizontal'):
+        if not self.require_image():return
+        from PIL import Image
+        method=Image.Transpose.FLIP_LEFT_RIGHT if axis=='horizontal' else Image.Transpose.FLIP_TOP_BOTTOM
+        self.push();self.current=self.current.transpose(method);self.operations.append({'flip':axis});self.viewer.display(self.current);self.set_box((0,0,*self.current.size));self.update_view_state_badge();self.schedule_workspace_status()
     def apply_crop(self):
         if not self.require_image():return
         def work():
@@ -134,7 +212,7 @@ class ImageEditMixin:
             basepath=unique_path(self.store.root/'crop_sources',datetime.now().strftime('%Y%m%d-%H%M%S'))
             self.current.save(basepath)
             self.crop_context={'base':str(basepath),'base_hash':fingerprint(basepath),'box':list(self.box),'rotation':0,'source':str(self.path)}
-            self.current=result;self.operations.append({'crop':self.crop_context});self.rotation=0;self.viewer.display(result);self.set_box((0,0,*result.size));self.crop_toggle.setChecked(False);self.schedule_workspace_status()
+            self.current=result;self.operations.append({'crop':self.crop_context});self.rotation=0;self.viewer.display(result);self.set_box((0,0,*result.size));self.crop_toggle.setChecked(False);self.update_view_state_badge();self.schedule_workspace_status()
             self.statusBar().showMessage('크롭 적용 완료. 내보내기 후 외부 수정본을 불러와 합성할 수 있습니다.')
         self.safe(work)
     def open_crop_record(self):
@@ -146,7 +224,7 @@ class ImageEditMixin:
             base=Path(ctx['base'])
             if fingerprint(base)!=ctx['base_hash']:raise ValueError('크롭 원본 파일이 변경되었습니다.')
             if self.load(base) is False:return
-            self.crop_context=ctx;self.statusBar().showMessage('크롭 작업을 복원했습니다. 외부 수정본을 불러오세요.')
+            self.crop_context=ctx;self.update_view_state_badge();self.statusBar().showMessage('크롭 작업을 복원했습니다. 외부 수정본을 불러오세요.')
         self.safe(work)
     def edit_stitch_mask(self):
         if not self.crop_context:self.error('먼저 크롭을 적용하거나 크롭 작업 기록을 여세요.');return
@@ -164,7 +242,7 @@ class ImageEditMixin:
                 path=unique_path(self.store.root/'masks',datetime.now().strftime('%Y%m%d-%H%M%S'))
                 dialog.canvas.result().save(path);self.push()
                 self.crop_context={**ctx,'mask':str(path),'mask_hash':fingerprint(path)}
-                self.operations.append({'mask':str(path)});self.schedule_workspace_status()
+                self.operations.append({'mask':str(path)});self.update_view_state_badge();self.schedule_workspace_status()
                 self.statusBar().showMessage('스티치 마스크를 저장했습니다. 외부 수정본 합성 시 적용됩니다.')
         self.safe(work)
     def stitch(self):
@@ -192,7 +270,7 @@ class ImageEditMixin:
         def done(result):
             if self.current is token and self.crop_context==ctx and not self.closing_requested:
                 self.push();self.current=result;self.operations.append({'stitch':path,'context':ctx,'offset':[dx,dy],'angle':angle,'scale':scale,'feather':feather})
-                self.crop_context=None;self.viewer.display(result);self.set_box((0,0,*result.size));self.schedule_workspace_status()
+                self.crop_context=None;self.viewer.display(result);self.set_box((0,0,*result.size));self.update_view_state_badge();self.schedule_workspace_status()
         self.task(compute,done)
     def choose_reference(self):
         path,_=_app_attr('QFileDialog',QFileDialog).getOpenFileName(self,'톤 기준 이미지','','Images (*.png *.jpg *.jpeg *.webp)')
@@ -227,7 +305,7 @@ class ImageEditMixin:
         def done(result):
             if self.current is not token or self.path!=path or self.closing_requested:return
             image,record=result;self.push();self.current=image;self.rotation=0;self.crop_context=None
-            self.operations=[{'color_normalization':record}];self.viewer.display(image);self.set_box((0,0,*image.size));self.schedule_workspace_status()
+            self.operations=[{'color_normalization':record}];self.viewer.display(image);self.set_box((0,0,*image.size));self.update_view_state_badge();self.schedule_workspace_status()
             self.statusBar().showMessage('sRGB 작업본으로 정규화했습니다. 원본 파일은 유지됩니다.')
         self.task(work,done)
     def preview_tone(self):
@@ -249,7 +327,7 @@ class ImageEditMixin:
         self.statusBar().showMessage('톤 복원 계산 중… 다른 이미지로 이동하면 결과를 적용하지 않습니다.')
         def done(result):
             if self.current is token and not self.closing_requested:
-                self.push();self.current=result;self.operations.append({'tone':ref,'strength':strength,'levels':levels,'luminance':lum,'backend':backend});self.viewer.display(result);self.schedule_workspace_status();self.statusBar().showMessage('톤 복원을 적용했습니다. 원본 보기 / 실행 취소로 비교할 수 있습니다.')
+                self.push();self.current=result;self.operations.append({'tone':ref,'strength':strength,'levels':levels,'luminance':lum,'backend':backend});self.viewer.display(result);self.update_view_state_badge();self.schedule_workspace_status();self.statusBar().showMessage('톤 복원을 적용했습니다. 원본 보기 / 실행 취소로 비교할 수 있습니다.')
         restore=_lazy_attr('tone_restore_cuda') if backend=='cuda' else tone_restore
         self.task(lambda:restore(content,load_image(ref),strength,levels,lum),done)
     def export_image(self):

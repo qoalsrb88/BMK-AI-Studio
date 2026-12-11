@@ -212,6 +212,8 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.note_tab_clock = 0
         self.loading = False
         self.history = []
+        self.redo_history = []
+        self.showing_original = False
         self.operations = []
         self.exported_state = ''
         self.checkpoint_state = ''
@@ -269,6 +271,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         for key,section in getattr(self,'sections',{}).items():section.set_expanded((self.appearance.get('sections') or {}).get(key,section.default))
         if refresh_notes and changed and hasattr(self,'notes'):self.refresh_notes()
         if hasattr(self,'note_tabs') and self.preview_index():self.set_tab_preview(self.preview_index(),True)  # recolor the icon for the theme
+        if hasattr(self,'view_mode_badge'):self.update_view_state_badge()
         self.viewer.set_interpolation(self.appearance.get('interpolation','smooth'))
         try:self.viewer.overscroll=max(0,min(50,int(self.appearance.get('overscroll',25))))
         except (ValueError,TypeError):self.viewer.overscroll=25
@@ -468,16 +471,20 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         center_layout.addWidget(self.gallery_toolbar)
         center = QWidget();self.preview_panel=center;cl=QVBoxLayout(center);cl.setContentsMargins(0,0,0,0)
         # One line: name and size keep their width first, the folder takes the rest and is shortened in the middle.
-        self.file_label=ElidedLabel('이미지를 여기에 놓으세요',keep=220);self.file_folder=ElidedLabel('',role='muted');cl.addWidget(bar(self.file_label,(self.file_folder,1)))
+        self.file_label=ElidedLabel('이미지를 여기에 놓으세요',keep=220);self.file_folder=ElidedLabel('',role='muted')
+        self.view_mode_badge=QPushButton('');self.view_mode_badge.setCursor(Qt.CursorShape.PointingHandCursor);self.view_mode_badge.clicked.connect(self.toggle_original_view);self.view_mode_badge.hide()
+        cl.addWidget(bar(self.file_label,(self.file_folder,1),self.view_mode_badge))
         self.viewer=Viewer(); self.viewer.cropChanged.connect(self.set_box); cl.addWidget(self.viewer,1)
         self.zoom_label=caption('—');self.zoom_label.setMinimumWidth(44);self.zoom_label.setToolTip('현재 확대율')
         self.viewer.zoomChanged.connect(lambda z:self.zoom_label.setText(f'{z*100:.0f}%' if z>0 else '—'))
         self.viewer.interpolationChanged.connect(self.save_interpolation)
-        fit=button('',self.viewer.fit);decorate(fit,'fit');undo=button('',self.undo);decorate(undo,'undo')
-        for item,label,tip in ((fit,'화면 맞춤','화면 맞춤 · Ctrl+0 / 0'),(undo,'실행 취소','실행 취소 · Ctrl+Z')):ghost(item);item.setFixedSize(CONTROL,CONTROL);item.setToolTip(tip);item.setAccessibleName(label)
+        fit=button('',self.viewer.fit);decorate(fit,'fit')
+        self.undo_button=button('',self.undo);decorate(self.undo_button,'undo');self.undo_button.setEnabled(False)
+        self.redo_button=button('',self.redo);decorate(self.redo_button,'redo');self.redo_button.setEnabled(False)
+        for item,label,tip in ((fit,'화면 맞춤','화면 맞춤 · Ctrl+0 / 0'),(self.undo_button,'실행 취소','실행 취소 · Ctrl+Z'),(self.redo_button,'다시 실행','다시 실행 · Ctrl+Shift+Z / Ctrl+Y')):ghost(item);item.setFixedSize(CONTROL,CONTROL);item.setToolTip(tip);item.setAccessibleName(label)
         self.viewer_more=QPushButton('더 보기');self.viewer_more.setToolTip('보기 / 복사 / 보관');self.viewer_more.setMenu(self.viewer_menu(self.viewer_more))
         actual=ghost(button('1:1',self.viewer.actual_size));actual.setToolTip('실제 크기 (100%) · 1');actual.setAccessibleName('실제 크기 (100%)')
-        cl.addWidget(bar(fit,actual,self.zoom_label,None,undo,self.viewer_more,button('작업본 내보내기',self.export_image,True)))
+        cl.addWidget(bar(fit,actual,self.zoom_label,None,self.undo_button,self.redo_button,self.viewer_more,button('작업본 내보내기',self.export_image,True)))
         center_layout.addWidget(center,1);center_layout.addWidget(self.library,1);center_layout.addWidget(self.gallery_footer)
         # Save and job state live in the status bar; the job segment opens the job list.
         self.save_status=caption('텍스트 저장됨');self.statusBar().addPermanentWidget(self.save_status)
@@ -621,9 +628,12 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         el.addWidget(button('크롭 적용',self.apply_crop,True))
         el.addStretch()
         resize_page=QWidget();el=QVBoxLayout(resize_page);self.edit_pages.addWidget(resize_page)
-        el.addWidget(QLabel('출력 크기를 정하거나 작업본을 회전합니다.'))
-        el.addWidget(button('90° 회전',self.rotate))
+        el.addWidget(QLabel('출력 크기를 정하거나 작업본을 회전·반전합니다.'))
+        el.addWidget(row(button('반시계 90°',lambda:self.rotate(-90)),button('시계 90°',lambda:self.rotate(90)),button('180° 회전',lambda:self.rotate(180))))
+        el.addWidget(row(button('좌우 반전',lambda:self.flip('horizontal')),button('상하 반전',lambda:self.flip('vertical'))))
         el.addWidget(button('출력 규격 / 리사이즈',self.resize_current))
+        self.reset_edits_button=button('편집 초기화 (원본으로)',self.reset_edits);self.reset_edits_button.setEnabled(False)
+        el.addWidget(self.reset_edits_button)
         el.addStretch()
         stitch_page=QWidget();el=QVBoxLayout(stitch_page);self.edit_pages.addWidget(stitch_page)
         el.addWidget(QLabel('크롭 → 외부 수정 → 스티치'))
@@ -695,6 +705,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             ('Ctrl+2',['Ctrl+2'],lambda:self.main_tabs.setCurrentIndex(1)),
             ('Ctrl+3',['Ctrl+3'],lambda:self.main_tabs.setCurrentIndex(2)),
             ('Ctrl+Z',['Ctrl+Z'],self.undo_shortcut),
+            ('Ctrl+Shift+Z',['Ctrl+Shift+Z','Ctrl+Y'],self.redo_shortcut),
             ('Ctrl+=',['Ctrl+=','Ctrl++'],lambda:self.zoom_active_viewer('in')),
             ('Ctrl+-',['Ctrl+-'],lambda:self.zoom_active_viewer('out')),
             ('Ctrl+0',['Ctrl+0'],lambda:self.zoom_active_viewer('fit')),
@@ -734,6 +745,12 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             if hasattr(focus,'undo'):focus.undo()
             return
         if hasattr(self,'main_tabs') and self.main_tabs.currentIndex()==1:self.undo()
+    def redo_shortcut(self):
+        focus=QApplication.focusWidget()
+        if self._is_text_input(focus):
+            if hasattr(focus,'redo'):focus.redo()
+            return
+        if hasattr(self,'main_tabs') and self.main_tabs.currentIndex()==1:self.redo()
     def active_viewer(self):
         tab=self.main_tabs.currentIndex() if hasattr(self,'main_tabs') else 1
         if tab==0 and self.disk_browser.isVisible():return self.disk_browser.viewer
@@ -784,7 +801,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.load_stamp=file_stamp(self.path)
         self.source_hash=source_hash
         self.store.remember_source(self.path,source_hash)
-        self.rotation=0;self.box=None;self.crop_context=None;self.history=[];self.operations=[];self.scores=None;self.note_id=None;self.note_extra={};self.note_mode=False
+        self.rotation=0;self.box=None;self.crop_context=None;self.history=[];self.redo_history=[];self.showing_original=False;self.operations=[];self.scores=None;self.note_id=None;self.note_extra={};self.note_mode=False
         self.exported_state=''
         self.checkpoint_state=''
         self.note_category.setCurrentText('')
@@ -823,6 +840,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         if restore_error:self.source.setText(restore_error+' · 원본 이미지만 열었습니다.')
         self.refresh_saved_tags()
         self.refresh_inspector_organize()
+        self.update_view_state_badge()
         self.save_window_state()
         self.schedule_workspace_status()
         return True
