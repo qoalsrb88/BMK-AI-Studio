@@ -100,7 +100,7 @@ class Wave1ShortcutsUxTests(unittest.TestCase):
     def test_library_rating_and_favorite_shortcuts_respect_text_focus(self):
         app = _app()
         with tempfile.TemporaryDirectory(prefix='bmk-w13-rate-') as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             img = root / 'sample.png'
             Image.new('RGB', (64, 64), '#406080').save(img)
             studio = self._new_studio(root)
@@ -345,7 +345,7 @@ class Wave1ShortcutsUxTests(unittest.TestCase):
     def test_export_remembers_folder_and_falls_back_when_missing(self):
         app = _app()
         with tempfile.TemporaryDirectory(prefix='bmk-w13-export-') as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             src = root / 'source.png'
             custom_dir = root / 'custom_out'
             custom_dir.mkdir()

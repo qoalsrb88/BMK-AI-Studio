@@ -249,6 +249,8 @@ class Wave1ReleaseScriptsTests(unittest.TestCase):
                 [sys.executable, str(script), '--help'],
                 capture_output=True,
                 text=True,
+                encoding='utf-8',
+                errors='replace',
                 timeout=20,
             )
             self.assertEqual(proc.returncode, 0, f'--help 실패({filename}): {proc.stderr}')

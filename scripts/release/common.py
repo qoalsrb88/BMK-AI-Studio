@@ -5,7 +5,22 @@ import hashlib
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
+
+
+def ensure_utf8_stdio() -> None:
+    """영문 Windows(cp1252) 콘솔에서도 한글 CLI 출력이 깨지거나 예외가 나지 않도록 UTF-8로 재설정합니다."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, 'reconfigure', None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding='utf-8', errors='replace')
+            except (OSError, ValueError):
+                pass
+
+
+ensure_utf8_stdio()
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_REPO = 'qoalsrb88/BMK-AI-Studio'

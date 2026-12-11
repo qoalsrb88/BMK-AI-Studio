@@ -155,7 +155,7 @@ class DiskBrowser(QWidget):
     def __init__(self,owner,viewer_class):
         super().__init__();self.owner=owner;self.folder='';self.history=[];self.history_at=-1;self.history_views={};self.generation=0;self.preview_generation=0;self.active=False
         self.scan_job=None;self.thumb_job=None;self.preview_job=None;self.pending=OrderedDict();self.icons=OrderedDict();self.preview_path=None
-        self._cache_bytes=None;self._last_skipped=0;self._library_norm_paths=set()
+        self._cache_bytes=None;self._last_skipped=0;self._library_norm_paths=set();self._library_match_cache={}
         self.cache=owner.store.root/'folder-thumbnails';self.state=owner.store.state('disk_browser') or {}
         layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0)
         self.address=QLineEdit();self.address.setPlaceholderText('폴더 주소 입력 후 Enter · 예: H:\\Images');self.address.setAccessibleName('폴더 탐색 주소')
@@ -217,10 +217,19 @@ class DiskBrowser(QWidget):
     def refresh_library_membership(self):
         items=getattr(self.owner,'library_items',None) or {}
         self._library_norm_paths={os.path.normcase(os.path.normpath(p)) for p in items}
+        self._library_match_cache={}
         if hasattr(self,'view'):self.view.viewport().update()
     def is_in_library(self,path):
         if not path or not self._library_norm_paths:return False
-        return os.path.normcase(os.path.normpath(path)) in self._library_norm_paths
+        norm=os.path.normcase(os.path.normpath(path))
+        if norm in self._library_norm_paths:return True
+        cached=self._library_match_cache.get(norm)
+        if cached is not None:return cached
+        try:resolved=os.path.normcase(str(Path(path).resolve()))
+        except OSError:resolved=norm
+        matched=resolved in self._library_norm_paths
+        self._library_match_cache[norm]=matched
+        return matched
     def _update_status_text(self):
         if not self.folder:return
         total=len(self.model.rows);shown=self.proxy.rowCount()
@@ -321,7 +330,7 @@ class DiskBrowser(QWidget):
             value,error=result
             if error:self.status.setText('폴더를 열 수 없습니다: '+error);self.address.setText(self.folder);return
             if value is None:self.status.setText('폴더 읽기가 취소되었습니다. 새로고침으로 다시 읽을 수 있습니다.');return
-            rows,skipped=value;self._last_skipped=skipped;self.folder=folder;self.address.setText(folder);self.icons.clear();self.model.replace(rows,self.sort.currentIndex());self.search.clear();self.filter_changed();self.viewer.display(None);self.metadata.clear();self.positive.clear();self.negative.clear();self.meta_summary.setText('');self.meta_copy_button.setEnabled(False);self.meta_summary_row.hide();self.preview_path=None;self.label.setText('원본 미리보기')
+            rows,skipped=value;self._last_skipped=skipped;self.folder=folder;self._library_match_cache.clear();self.address.setText(folder);self.icons.clear();self.model.replace(rows,self.sort.currentIndex());self.search.clear();self.filter_changed();self.viewer.display(None);self.metadata.clear();self.positive.clear();self.negative.clear();self.meta_summary.setText('');self.meta_copy_button.setEnabled(False);self.meta_summary_row.hide();self.preview_path=None;self.label.setText('원본 미리보기')
             if history_at is not None:
                 self.history_at=history_at
                 saved=self.history_views.get(history_at)
