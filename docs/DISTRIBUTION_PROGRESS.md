@@ -1,6 +1,13 @@
 # 배포 개선 진행 기록
 
-현재 소스는 **0.9.19 공개 ZIP 배포판**입니다. 사용자가 소스와 실행 파일 공개, 유료 서명 없이 개인·지인에게 무료로 공유하는 방향을 선택했습니다. 아래 0.9.11까지의 서명·로그인·자동 설치 계획은 과거 기록입니다.
+현재 소스는 **0.9.20 공개 ZIP 배포판**입니다. 사용자가 소스와 실행 파일 공개, 유료 서명 없이 개인·지인에게 무료로 공유하는 방향을 선택했습니다. 아래 0.9.11까지의 서명·로그인·자동 설치 계획은 과거 기록입니다.
+
+## 0.9.20 검색·AI 태깅·편집·탐색·프롬프트 편의(Wave 3) 고도화 — 2026-12-12
+
+- **검색·색인 심화 가속(Wave 3-1):** SQLite 스키마 v4(`image_index_meta` 파생 검색 컬럼·커버링 인덱스·`image_fts` trigram FTS5·무효화/dirty 트리거), `BEGIN IMMEDIATE` 중단·재개 가능 백그라운드 배치 백필, `discovery.py`/`library_disk.py` JSON 무파싱 직접 조회 및 MVCC 읽기 스냅샷, `inspect_image()` 단일 `Image.open()`·EXIF Orientation 무디코딩 크기 계산·PNG/APNG trailing 무디코딩 스캔·RGBA stealth 시그니처 선검사.
+- **AI 태깅·의미 검색 고도화(Wave 3-2):** `semantic.py` ONNX 세션 single-flight 캐싱·벌크 SQL·NumPy 청크 행렬곱·거리순 유사 그룹, 유사/의미 검색 썸네일 지연 로드 및 유사도 점수순 갤러리 연동, `batch.py`/`tagger.py` `saved_tags` 선조회·compact JSON·대기열 단일 워커 스트리밍(`batch_pull`)·모델/정밀도 전환 시 VRAM 선해제·SHA256 일치 `tag_runs` 재연결.
+- **편집·탐색·프롬프트 편의 완성(Wave 3-3):** 크롭 4방향 변 핸들(가장자리 확장 포함)·비율 가로/세로 스왑·중앙 정렬, ICC/HDR 색상 정규화 비동기 실시간 미리보기, PNG/WebP(손실·무손실 `exact=True`)/JPEG(알파 흰배경·RGB ICC 선별) 및 빠른 내보내기(`Ctrl+Shift+E`, 이미지 작업 모드 격리·`_image_work_body()` 분리), 파일 탐색 클릭형 브레드크럼 바·비동기 주소창 폴더 자동완성(UNC/원격 드라이브 제외·무절단), 와일드카드 `__이름__` 자동 삽입·랜덤 시드, 프롬프트 가중치 단축키(`Ctrl+↑`/`↓`, A1111/NAI 그룹·주석 보존)·글자/태그 수 카운터 및 150% 고DPI 레이아웃 보정.
+- Wave 3 전 트랙(3-1·3-2·3-3)은 모두 3계열 이종 교차 리뷰(Codex + Claude `ccapi`)를 거쳤고, 로컬 `wd-eva02-large-tagger-v3` GPU 스모크(FP32/FP16/BF16)와 150% DPI 오프스크린 캡처 시각 확인을 통과했습니다. 최종 게시 상태와 검증 범위는 [v0.9.20 Release](https://github.com/qoalsrb88/BMK-AI-Studio/releases/tag/v0.9.20)의 안내와 `RELEASE_VALIDATION.json`을 기준으로 확인합니다.
 
 ## 0.9.19 성능·고DPI·핵심 워크플로(Wave 1+2) 고도화 및 패키지 슬림화 — 2026-12-11
 

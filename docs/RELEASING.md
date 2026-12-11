@@ -9,13 +9,13 @@
 3. CPU 환경과 NVIDIA 환경에서 각각 새 출력 폴더로 빌드합니다. 기존 패키지를 덮어쓰지 않습니다.
 
 ```powershell
-$env:BMK_BUILD_FOLDER='package-0.9.19-cpu'
+$env:BMK_BUILD_FOLDER='package-0.9.20-cpu'
 $env:BMK_RELEASE_BUILD='1'
 # CPU torch를 설치한 독립 환경의 Python을 사용합니다.
 python build_windows.py
 ```
 
-NVIDIA판은 CUDA torch 환경에서 별도 `BMK_BUILD_FOLDER='package-0.9.19-nvidia'`를 지정해 빌드합니다. ZIP에는 EXE와 `_internal` 전체, 라이선스·사용 안내를 포함하며 모델은 포함하지 않습니다.
+NVIDIA판은 CUDA torch 환경에서 별도 `BMK_BUILD_FOLDER='package-0.9.20-nvidia'`를 지정해 빌드합니다. ZIP에는 EXE와 `_internal` 전체, 라이선스·사용 안내를 포함하며 모델은 포함하지 않습니다.
 
 4. `scripts/release/`의 통합 릴리스 스크립트로 ZIP 패키징·새 포터블 폴더 압축 해제·전수 SHA256 대조(`package_verify.py`), 격리·네이티브·실제 모델 진단(`probe_release.py`, `--model` 또는 `BMK_TAGGER_MODEL` 지정), 컴파일된 `PYZ.pyz` 개인정보/레거시 검사(`scan_compiled.py`)를 수행합니다(단독 ZIP 생성만 필요할 때는 `scripts/package_release.py` 또는 `package_verify.py --package-only` 사용).
 5. 런타임과 맞는 라이선스 고지 및 Qt/PySide 소스 아카이브를 준비하고, `snapshot_and_ci.py` → `finalize.py`로 `RELEASE_VALIDATION.json`, `SHA256SUMS.txt`, `asset-index.json`, `release-notes.md`를 생성합니다. 공개용 검증 요약에서 개인 경로·로그를 제외합니다.
