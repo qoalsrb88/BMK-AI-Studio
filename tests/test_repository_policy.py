@@ -21,3 +21,7 @@ class RepositoryPolicyTests(unittest.TestCase):
   res=subprocess.run([sys.executable,'-c','assert False, "assertions active"'],env=env,capture_output=True,text=True)
   self.assertNotEqual(res.returncode,0)
   self.assertIn('AssertionError',res.stderr)
+ def test_unstaged_deletion_does_not_crash_working_tree_check(self):
+  tracked=self.root/'README.md';tracked.write_text('ok',encoding='utf-8');policy.git('add','README.md')
+  tracked.unlink()
+  with contextlib.redirect_stdout(io.StringIO()):self.assertTrue(policy.check(False))

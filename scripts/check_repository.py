@@ -2,7 +2,7 @@
 import argparse,os,re,subprocess,sys
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-ROOT_FILES={'.gitignore','.gitattributes','.editorconfig','README.md','LICENSE','THIRD_PARTY_NOTICES.md','CONTRIBUTING.md','SECURITY.md','AGENTS.md','build_windows.py','package_entry.py','launch.pyw','Start.cmd','Start.vbs'}
+ROOT_FILES={'.gitignore','.gitattributes','.editorconfig','README.md','LICENSE','THIRD_PARTY_NOTICES.md','CONTRIBUTING.md','SECURITY.md','AGENTS.md','CLAUDE.md','GEMINI.md','STATE.md','build_windows.py','package_entry.py','launch.pyw','Start.cmd','Start.vbs'}
 DIRS={'.github','bmk_studio','tests','scripts','docs'}
 TEXT={'.py','.pyw','.md','.txt','.yml','.yaml','.json','.toml','.cmd','.vbs'}
 DENIED={'__pycache__','.venv','models','data','user','notes','cache','folder-thumbnails','.downloads','ImageSample'}
@@ -17,6 +17,7 @@ def check(staged=False):
         allowed=(parts[0] in DIRS or name in ROOT_FILES or (len(parts)==1 and name.startswith('requirements') and path.suffix=='.txt'))
         if not allowed or any(p in DENIED for p in parts) or path.name=='local-settings.json' or name.endswith('.private.json'):issues.append((name,'excluded path'));continue
         if name not in ROOT_FILES and path.suffix not in TEXT:issues.append((name,'non-source file'));continue
+        if not staged and not (ROOT/path).exists() and not (ROOT/path).is_symlink():continue
         if (ROOT/path).is_symlink():issues.append((name,'symlink'));continue
         content=git('show',':'+name) if staged else (ROOT/path).read_bytes();total+=len(content)
         if len(content)>5*1024**2:issues.append((name,'over 5 MiB source limit'));continue

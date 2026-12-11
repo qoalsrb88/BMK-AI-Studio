@@ -13,6 +13,9 @@
 !/CONTRIBUTING.md
 !/SECURITY.md
 !/AGENTS.md
+!/CLAUDE.md
+!/GEMINI.md
+!/STATE.md
 !/requirements*.txt
 !/build_windows.py
 !/package_entry.py
