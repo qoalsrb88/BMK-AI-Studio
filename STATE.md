@@ -1,7 +1,7 @@
 # 현재 작업 상태 (Working Memory — 덮어쓰기 전용, ≤ 100줄)
 
-- **갱신:** 2026-12-11 · **브랜치/기준:** `main` (Wave 0 + Wave 1 전체 + **Wave 2 전체(2-1~2-3) 완료**, 공개 배포판 `v0.9.18` + 미배포 개선 누적)
-- **현재 단계:** Wave 2 전체 완료 → **다음: Wave 1+2 대형 묶음 EXE 배포 검토(푸시·릴리스 빌드·검증) 또는 Wave 3 착수**
+- **갱신:** 2026-12-11 · **브랜치/기준:** `main` (Wave 0 + Wave 1 전체 + Wave 2 전체 완료, **0.9.19 Windows 베타**(`v0.9.19`) 배포 기준)
+- **현재 단계:** **0.9.19** (`v0.9.19`) 릴리스 배포 완료 기준 → **다음: Wave 3 (FTS5·`inspect_image` 단일 open·`semantic`/`batch` 가속·크롭/내보내기/브레드크럼)**
 
 ## 방금 끝난 일 (Wave 2 전체 완료 · 2-1/2-2 3계열 교차 리뷰 + 150% DPI 시각 확인 완료)
 - **사전 구조 분리 리팩토링 (별도 커밋·기존 테스트 무변경 통과):**
@@ -23,9 +23,8 @@
 - **Wave 0:** 3-Tier 구축, 레거시 21개 정리, `capture_ui.py`·`seed_dev_profile.py`, `schema`/`ui_helpers`/`viewer` 분리.
 
 ## 마스터 로드맵 & 바로 할 다음 작업 (우선순위 순)
-- **Wave 1 · Wave 2:** ~~전체 완료~~ *(미푸시 로컬 커밋 누적 상태)*
-- **권장 다음 단계 — Wave 1+2 대형 묶음 EXE 배포 검토:** `origin/main` 푸시 → `scripts/build_windows.py`·`scripts/release/` 파이프라인으로 CPU/NVIDIA 빌드·실측 용량 확인·격리 검증·공개 Release 게시.
-- **후속 — Wave 3 (대형 마일스톤):** FTS5/파생 검색 컬럼, `inspect_image` 단일 open·EXIF 무디코딩, `semantic.py`·`batch.py`/`tagger.py` 가속, 크롭/내보내기/브레드크럼 완성.
+- **Wave 1 · Wave 2:** ~~전체 완료~~ (`v0.9.19` 공개 배포)
+- **다음 — Wave 3 (대형 마일스톤):** FTS5/파생 검색 컬럼, `inspect_image` 단일 open·EXIF 무디코딩, `semantic.py`·`batch.py`/`tagger.py` 가속, 크롭/내보내기/브레드크럼 완성.
 
 ## 열린 결정 / 주의사항
 - **EXE 배포 빈도(2026-12-11):** 큰 마일스톤 단위 배포 정책상 Wave 1+2 완료 시점이 첫 대형 릴리스 검토 시점(Wave 1-4 슬림화 실측 용량 포함).

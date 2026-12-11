@@ -1,11 +1,11 @@
 # BMK AI Studio 유지보수와 개선 개발 핸드오프
 
-기준일: 2026-12-11. 현재 공개 배포판은 **0.9.18 Windows 베타**(`v0.9.18`)이며, 이후 `main`의 최신 진행 상태와 다음 작업은 루트의 [STATE.md](../STATE.md)에서 관리합니다. 이 문서는 개발/실사용 분리, 브랜치·배포 제안 기준, 불변 원칙과 코드 맵의 정본입니다.
+기준일: 2026-12-11. 현재 공개 배포판은 **0.9.19 Windows 베타**(`v0.9.19`)이며, 이후 `main`의 최신 진행 상태와 다음 작업은 루트의 [STATE.md](../STATE.md)에서 관리합니다. 이 문서는 개발/실사용 분리, 브랜치·배포 제안 기준, 불변 원칙과 코드 맵의 정본입니다.
 
 ## 현재 제품 방향과 완료 상태
 
 - Windows용 독립 이미지·프롬프트 유틸리티입니다. ComfyUI 서버를 실행하거나 앱에서 가져오지 않습니다.
-- [공개 저장소](https://github.com/qoalsrb88/BMK-AI-Studio)와 [0.9.18 Release](https://github.com/qoalsrb88/BMK-AI-Studio/releases/tag/v0.9.18)에 소스와 무료 CPU/NVIDIA ZIP을 제공합니다.
+- [공개 저장소](https://github.com/qoalsrb88/BMK-AI-Studio)와 [0.9.19 Release](https://github.com/qoalsrb88/BMK-AI-Studio/releases/tag/v0.9.19)에 소스와 무료 CPU/NVIDIA ZIP을 제공합니다.
 - 기본 사용 방식은 ZIP 전체 압축 해제 후 EXE 실행입니다. 모델 가중치는 별도 설치합니다.
 - 업데이트는 로그인 없는 버전 확인 → GitHub 배포 페이지 → 새 ZIP을 새 폴더에 풀어 실행하는 방식입니다.
 - **유료 코드 서명, GitHub App 로그인, 자동 다운로드·설치는 현재 필수 개발 과제가 아닙니다.** 이전 관련 소스(14개 파일)는 2026-12-11에 소스에서 정리했으며 과거 기록은 Git 이력 및 `archive/checkpoint-20260914-141509` 태그로 보관합니다. 과거 문서의 미완료 서명 계획을 현재 할 일로 되살리지 마세요.
