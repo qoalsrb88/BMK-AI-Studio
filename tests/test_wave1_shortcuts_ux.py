@@ -76,14 +76,20 @@ class Wave1ShortcutsUxTests(unittest.TestCase):
                     self.assertTrue(studio.sections['search'].header.isChecked())
                     self.assertTrue(studio.search.hasFocus())
 
-                    # Ctrl+3 → 노트 + Ctrl+F → 노트 검색창
+                    # Ctrl+3 → 노트 트리에서 Ctrl+F → 노트 검색창, 본문에서 Ctrl+F → 본문 찾기 바
                     QTest.keyClick(studio, Qt.Key.Key_3, Qt.KeyboardModifier.ControlModifier)
                     app.processEvents()
                     self.assertEqual(studio.main_tabs.currentIndex(), 2)
+                    studio.notes.setFocus()
+                    QTest.keyClick(studio.notes, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)
+                    app.processEvents()
+                    self.assertTrue(studio.note_search.hasFocus())
                     studio.draft.setFocus()
                     QTest.keyClick(studio.draft, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)
                     app.processEvents()
-                    self.assertTrue(studio.note_search.hasFocus())
+                    self.assertTrue(studio.find_bar.isVisible())
+                    self.assertTrue(studio.find_bar.find_input.hasFocus())
+                    studio.find_bar.close_bar()
                 finally:
                     self._close_studio(studio)
         finally:

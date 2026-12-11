@@ -7,13 +7,18 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QThread, QTimer, Signal, Qt
+from PySide6.QtGui import QColor, QTextCursor, QTextFormat
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel,
-                               QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout, QWidget)
+                               QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton,
+                               QSplitter, QStackedWidget, QTextEdit, QVBoxLayout, QWidget)
 
-from .appearance import caption
+from .appearance import caption, tokens
+from .chips import flow
 from .core import Store
-from .note_sync import (RESOLVABLE, SETTINGS_KEY, NoteFolderSync, backup_folder, conflict_label, folder_key, forget_file_base,
-                        plan_question, report_summary)
+from .note_sync import (RESOLVABLE, SETTINGS_KEY, NoteFolderSync, backup_folder, compute_side_by_side_diff,
+                        compute_unified_diff, conflict_label, describe_diff_summary, folder_key, forget_file_base,
+                        format_note_for_diff, path_category, plan_question, report_summary, title_for)
+from .ui_helpers import fit_to_screen
 
 DEBOUNCE_MS = 2000  # after an edit; typing a folder name must not leave folders such as "M", "MO" behind
 POLL_MS = 10000
@@ -41,6 +46,62 @@ def prune_backups(folder, keep=KEEP_BACKUPS):
     backups = sorted(Path(folder).glob('bmk_notes-*.zip'), key=lambda path: path.stat().st_mtime, reverse=True)
     for old in backups[keep:]:
         old.unlink(missing_ok=True)
+
+
+def _diff_colors():
+    dark = QColor(tokens()['surface']).lightness() < 128
+    if dark:
+        return {
+            'delete': QColor('#5c2329'),
+            'insert': QColor('#1e462f'),
+            'replace': QColor('#53401c'),
+            'empty': QColor('#23262c'),
+            'hunk': QColor('#253652'),
+        }
+    return {
+        'delete': QColor('#fee2e2'),
+        'insert': QColor('#dcfce7'),
+        'replace': QColor('#fef3c7'),
+        'empty': QColor('#f3f4f6'),
+        'hunk': QColor('#dbeafe'),
+    }
+
+
+def apply_diff_highlights(editor, tags):
+    """QPlainTextEdit의 각 줄에 Diff 태그별 배경색 ExtraSelection을 적용합니다."""
+    colors = _diff_colors()
+    selections = []
+    block = editor.document().begin()
+    index = 0
+    while block.isValid() and index < len(tags):
+        tag = tags[index]
+        color = colors.get(tag)
+        if color is not None:
+            sel = QTextEdit.ExtraSelection()
+            sel.format.setBackground(color)
+            sel.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
+            cursor = QTextCursor(block)
+            cursor.clearSelection()
+            sel.cursor = cursor
+            selections.append(sel)
+        block = block.next()
+        index += 1
+    editor.setExtraSelections(selections)
+
+
+def apply_unified_diff_highlights(editor):
+    """통합 Diff 텍스트의 +/-/@@ 줄을 하이라이트합니다."""
+    tags = []
+    for line in editor.toPlainText().splitlines():
+        if line.startswith('+++') or line.startswith('---') or line.startswith('@@'):
+            tags.append('hunk')
+        elif line.startswith('+'):
+            tags.append('insert')
+        elif line.startswith('-'):
+            tags.append('delete')
+        else:
+            tags.append('equal')
+    apply_diff_highlights(editor, tags)
 
 
 class NoteSyncMixin:
@@ -475,16 +536,60 @@ class NoteSyncMixin:
             self.note_sync_tick()  # back from ComfyUI: pick up its edits now
 
     # ---- conflicts ---------------------------------------------------------------------------------------
+    def _load_conflict_diff_pair(self, item):
+        """충돌 항목 1건의 (요약, 앱 텍스트, 파일 텍스트)를 안전하게 읽습니다."""
+        record = self.store.note(item['note_id'])
+        app_title = record[1] if record else item.get('title', '')
+        app_cat = record[3] if record else item.get('category', '')
+        app_doc = None
+        if record:
+            try:
+                app_doc = json.loads(record[2])
+            except ValueError as exc:
+                app_text = f'(앱 노트를 읽지 못함: {exc})'
+            else:
+                app_text = format_note_for_diff(app_title, app_cat, app_doc)
+        else:
+            app_text = '(앱에서 노트를 찾을 수 없습니다)'
+
+        folder = self.note_sync_config().get('folder', '')
+        rel = item.get('path')
+        file_doc = None
+        file_title = title_for(rel, app_title) if rel else ''
+        file_cat = path_category(rel) if rel else ''
+        if not rel:
+            file_text = '(연결된 폴더 파일 경로가 없습니다)'
+        elif not folder:
+            file_text = '(동기화 폴더가 설정되지 않았습니다)'
+        else:
+            try:
+                engine = NoteFolderSync(self.store, folder, self.note_sync_cache)
+                target = engine.abs(rel)
+                if not target.exists():
+                    file_text = '(폴더에 파일이 없습니다 · [파일 내용으로 앱 바꾸기]를 고르면 앱 노트를 보관함으로 옮깁니다)'
+                else:
+                    file_doc = json.loads(target.read_bytes().decode('utf-8-sig'))
+                    if isinstance(file_doc, dict):
+                        file_text = format_note_for_diff(file_title, file_cat, file_doc)
+                    else:
+                        file_doc = None
+                        file_text = '(JSON 객체가 아닌 파일입니다)'
+            except Exception as exc:
+                file_text = f'(폴더 파일을 읽지 못함: {exc})'
+        summary = describe_diff_summary(app_title, app_cat, app_doc, file_title, file_cat, file_doc)
+        return summary, app_text, file_text
+
     def show_note_sync_conflicts(self):
         dialog = QDialog(self)
         dialog.setWindowTitle('노트 폴더 동기화 · 충돌과 건너뛴 항목')
-        dialog.resize(760, 480)
+        fit_to_screen(dialog, 1080, 700)
         layout = QVBoxLayout(dialog)
-        intro = QLabel('앱과 폴더가 서로 다른 노트는 어느 쪽도 덮어쓰지 않았습니다. 항목을 골라 맞출 쪽을 정하세요.\n'
+        intro = QLabel('앱과 폴더가 서로 다른 노트는 어느 쪽도 덮어쓰지 않았습니다. 항목을 골라 아래 차이(Diff)를 확인하고 맞출 쪽을 정하세요.\n'
                        '바뀌는 파일은 폴더의 .trash로, 바뀌는 앱 내용은 버전 이력에 남습니다. '
                        '파일이 사라진 노트에서 [파일 내용으로]를 고르면 앱 노트를 보관함으로 옮깁니다.')
         intro.setWordWrap(True)
         layout.addWidget(intro)
+        split = QSplitter(Qt.Orientation.Vertical)
         listing = QListWidget()
         listing.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         for item in self.note_sync_conflicts:
@@ -495,19 +600,118 @@ class NoteSyncMixin:
             entry = QListWidgetItem(f"[건너뜀] {item.get('path') or item.get('title')} — {item['reason']}")
             entry.setFlags(Qt.ItemFlag.ItemIsEnabled)
             listing.addItem(entry)
-        layout.addWidget(listing, 1)
+        split.addWidget(listing)
+
+        diff_host = QWidget()
+        diff_layout = QVBoxLayout(diff_host)
+        diff_layout.setContentsMargins(0, 4, 0, 0)
+        diff_header = QHBoxLayout()
+        diff_summary = caption('충돌 항목을 선택하면 앱 내용과 폴더 파일의 차이를 나란히 비교합니다.')
+        diff_summary.setWordWrap(True)
+        unified_toggle = QCheckBox('통합 Diff 보기')
+        diff_header.addWidget(diff_summary, 1)
+        diff_header.addWidget(unified_toggle)
+        diff_layout.addLayout(diff_header)
+
+        diff_stack = QStackedWidget()
+        side_split = QSplitter(Qt.Orientation.Horizontal)
+        left_box = QWidget()
+        left_l = QVBoxLayout(left_box)
+        left_l.setContentsMargins(0, 0, 0, 0)
+        left_l.addWidget(caption('앱 내용 (현재 저장됨)', 'field'))
+        app_diff = QPlainTextEdit()
+        app_diff.setReadOnly(True)
+        app_diff.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        left_l.addWidget(app_diff, 1)
+        right_box = QWidget()
+        right_l = QVBoxLayout(right_box)
+        right_l.setContentsMargins(0, 0, 0, 0)
+        right_l.addWidget(caption('폴더 파일 (ComfyUI)', 'field'))
+        file_diff = QPlainTextEdit()
+        file_diff.setReadOnly(True)
+        file_diff.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        right_l.addWidget(file_diff, 1)
+        side_split.addWidget(left_box)
+        side_split.addWidget(right_box)
+        side_split.setSizes([500, 500])
+
+        # 좌/우 스크롤 동기화
+        syncing_scroll = [False]
+
+        def sync_scroll(source, target, value):
+            if syncing_scroll[0]:
+                return
+            syncing_scroll[0] = True
+            try:
+                target.setValue(value)
+            finally:
+                syncing_scroll[0] = False
+
+        app_diff.verticalScrollBar().valueChanged.connect(
+            lambda v: sync_scroll(app_diff.verticalScrollBar(), file_diff.verticalScrollBar(), v)
+        )
+        file_diff.verticalScrollBar().valueChanged.connect(
+            lambda v: sync_scroll(file_diff.verticalScrollBar(), app_diff.verticalScrollBar(), v)
+        )
+
+        unified_diff = QPlainTextEdit()
+        unified_diff.setReadOnly(True)
+        unified_diff.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        diff_stack.addWidget(side_split)
+        diff_stack.addWidget(unified_diff)
+        unified_toggle.toggled.connect(lambda on: diff_stack.setCurrentIndex(1 if on else 0))
+        diff_layout.addWidget(diff_stack, 1)
+        split.addWidget(diff_host)
+        split.setSizes([180, 400])
+        layout.addWidget(split, 1)
+
         status = QLabel('')
         status.setWordWrap(True)
         layout.addWidget(status)
-        buttons = QDialogButtonBox()
-        keep_app = buttons.addButton('앱 내용으로 파일 바꾸기', QDialogButtonBox.ButtonRole.ActionRole)
-        keep_file = buttons.addButton('파일 내용으로 앱 바꾸기', QDialogButtonBox.ButtonRole.ActionRole)
-        open_note = buttons.addButton('노트 열기', QDialogButtonBox.ButtonRole.ActionRole)
-        close = buttons.addButton('닫기', QDialogButtonBox.ButtonRole.RejectRole)
-        layout.addWidget(buttons)
+        keep_app = QPushButton('앱 내용으로 파일 바꾸기')
+        keep_file = QPushButton('파일 내용으로 앱 바꾸기')
+        open_note = QPushButton('노트 열기')
+        close = QPushButton('닫기')
+        layout.addWidget(flow(keep_app, keep_file, open_note, close))
+
+        dialog.listing = listing
+        dialog.app_diff = app_diff
+        dialog.file_diff = file_diff
+        dialog.unified_diff = unified_diff
+        dialog.diff_summary = diff_summary
+        dialog.unified_toggle = unified_toggle
 
         def selected():
             return [entry.data(Qt.ItemDataRole.UserRole) for entry in listing.selectedItems() if entry.data(Qt.ItemDataRole.UserRole)]
+
+        def update_diff(items):
+            if len(items) == 1:
+                summary, app_text, file_text = self._load_conflict_diff_pair(items[0])
+                diff_summary.setText(f"{items[0].get('title', '')} · {summary}")
+                left_lines, right_lines, left_tags, right_tags = compute_side_by_side_diff(app_text, file_text)
+                app_diff.setPlainText('\n'.join(left_lines))
+                file_diff.setPlainText('\n'.join(right_lines))
+                apply_diff_highlights(app_diff, left_tags)
+                apply_diff_highlights(file_diff, right_tags)
+                unified_diff.setPlainText(compute_unified_diff(app_text, file_text, '앱 내용', items[0].get('path') or '폴더 파일'))
+                apply_unified_diff_highlights(unified_diff)
+            elif len(items) > 1:
+                msg = f'충돌 항목 {len(items)}개를 선택했습니다. 하나를 고르면 앱 ↔ 파일 차이를 비교할 수 있습니다.'
+                diff_summary.setText(msg)
+                app_diff.setPlainText('')
+                file_diff.setPlainText('')
+                unified_diff.setPlainText('')
+                apply_diff_highlights(app_diff, [])
+                apply_diff_highlights(file_diff, [])
+                apply_diff_highlights(unified_diff, [])
+            else:
+                diff_summary.setText('충돌 항목을 선택하면 앱 내용과 폴더 파일의 차이를 나란히 비교합니다.')
+                app_diff.setPlainText('')
+                file_diff.setPlainText('')
+                unified_diff.setPlainText('')
+                apply_diff_highlights(app_diff, [])
+                apply_diff_highlights(file_diff, [])
+                apply_diff_highlights(unified_diff, [])
 
         def refresh_buttons():
             items = selected()
@@ -517,6 +721,7 @@ class NoteSyncMixin:
             open_note.setEnabled(len(items) == 1)
             status.setText('같은 이름이 되는 노트는 앱에서 이름이나 분류를 바꾸면 동기화됩니다.'
                            if any(item['kind'] not in RESOLVABLE for item in items) else '')
+            update_diff(items)
 
         def resolve(keep):
             items = selected()
@@ -535,6 +740,8 @@ class NoteSyncMixin:
         keep_file.clicked.connect(lambda: resolve('file'))
         open_note.clicked.connect(show_note)
         close.clicked.connect(dialog.reject)
+        if self.note_sync_conflicts and listing.count() > 0:
+            listing.setCurrentRow(0)
         refresh_buttons()
         self.note_sync_asking = True
         try:

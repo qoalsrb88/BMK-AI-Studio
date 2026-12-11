@@ -19,7 +19,7 @@ from .workspace import WorkspaceMixin, TrackedJobs, bar, PANES, SIDEBAR_WIDTH
 from .discovery_ui import DiscoveryMixin
 from .main_tabs import MainTabsMixin
 from .note_sync_ui import NoteSyncMixin
-from .notes_ui import NotesMixin
+from .notes_ui import NotesMixin, NoteTreeWidget, NoteFindReplaceBar
 from .ui_helpers import button, row, replace_text, fit_to_screen
 from .viewer import Viewer
 from .appearance import apply_theme, decorate, icon, ghost, caption, tokens, on_grid, ElidedLabel, CANVAS, CANVAS_TEXT, CONTROL
@@ -234,6 +234,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.build()
         self.appearance=appearance
         self.apply_appearance(refresh_notes=False)
+        self.restore_note_sort()
         self.refresh_notes()
         self.restore_library()
         self.restore_window_state()
@@ -410,10 +411,15 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.library_status=caption('폴더를 열면 감시를 켤 수 있습니다.');self.library_status.setWordWrap(True);manage.add(self.library_status);ll.addStretch(1)
         self.library.searching.connect(lambda active:self.library_status.setText('디스크 검색 중…' if active else f'{self.library.proxy.rowCount()} / {self.library.count()}개 이미지'))
         self.note_browser=QWidget();nl=QVBoxLayout(self.note_browser);nl.setContentsMargins(0,0,8,0)
-        nl.addWidget(caption('프롬프트 노트','section'))
-        self.note_search=QLineEdit();self.note_search.setPlaceholderText('노트만 검색');self.note_search.textChanged.connect(self.refresh_notes)
+        self.note_sort=QComboBox();self.note_sort.addItem('최근 수정','updated');self.note_sort.addItem('이름순','name');self.note_sort.addItem('이름 역순','name_desc')
+        self.note_sort.setToolTip('노트 목록 정렬 순서');self.note_sort.setAccessibleName('노트 정렬')
+        self.note_sort.currentIndexChanged.connect(self.change_note_sort)
+        nl.addWidget(bar(caption('프롬프트 노트','section'),None,self.note_sort))
+        self.note_search=QLineEdit();self.note_search.setPlaceholderText('노트 검색 (공백으로 다중 단어)');self.note_search.textChanged.connect(self.refresh_notes)
         self.new_note_button=button('새 노트',self.new_note);self.new_note_button.setToolTip('새 노트 · Ctrl+N');nl.addWidget(bar((self.note_search,1),self.new_note_button))
-        self.notes = QTreeWidget();self.notes.setHeaderHidden(True); self.notes.itemClicked.connect(self.open_note); self.notes.itemActivated.connect(self.keep_note); nl.addWidget(self.notes,2)
+        self.notes = NoteTreeWidget();self.notes.setHeaderHidden(True); self.notes.itemClicked.connect(self.open_note); self.notes.itemActivated.connect(self.keep_note)
+        self.notes.notesDropped.connect(self.move_tree_notes);self.notes.folderDropped.connect(self.drop_tree_folder)
+        nl.addWidget(self.notes,2)
         # Arrow keys browse like clicks; a short delay skips the notes passed while a key is held down.
         self.notes.installEventFilter(self);self.note_preview_timer=QTimer(self);self.note_preview_timer.setSingleShot(True);self.note_preview_timer.setInterval(80);self.note_preview_timer.timeout.connect(self.preview_tree_current)
         self.notes.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu);self.notes.customContextMenuRequested.connect(self.note_tree_context_menu)
@@ -490,21 +496,35 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.note_heading=QWidget();heading=QGridLayout(self.note_heading);heading.setContentsMargins(0,0,0,0);heading.setHorizontalSpacing(8);heading.setVerticalSpacing(4)
         heading.addWidget(caption('제목','field'),0,0);heading.addWidget(caption('분류 (폴더)','field'),0,1);heading.addWidget(self.note_title,1,0);heading.addWidget(self.note_category,1,1)
         heading.setColumnStretch(0,3);heading.setColumnStretch(1,2);wl.addWidget(self.note_heading)
-        self.draft=PromptEdit(); self.draft.setPlaceholderText('다음 생성에 사용할 프롬프트');self.work_prompt_header=self.prompt_header('작업 프롬프트',self.draft);wl.addWidget(self.work_prompt_header); wl.addWidget(self.draft,4)
-        self.draft_negative=PromptEdit(); self.draft_negative.setPlaceholderText('작업 네거티브');self.work_negative_header=self.prompt_header('작업 네거티브',self.draft_negative);wl.addWidget(self.work_negative_header); wl.addWidget(self.draft_negative,2)
+        self.draft=PromptEdit(); self.draft.setPlaceholderText('다음 생성에 사용할 프롬프트');self.work_prompt_header=self.prompt_header('작업 프롬프트',self.draft)
+        self.draft_negative=PromptEdit(); self.draft_negative.setPlaceholderText('작업 네거티브');self.work_negative_header=self.prompt_header('작업 네거티브',self.draft_negative)
+        self.memo=QPlainTextEdit(); self.memo.setPlaceholderText('설정·서비스·작업 메모')
+        self.find_bar=NoteFindReplaceBar([self.draft,self.draft_negative,self.memo],on_status=lambda msg:self.statusBar().showMessage(msg,4000))
+        wl.addWidget(self.find_bar)
+        wl.addWidget(self.work_prompt_header); wl.addWidget(self.draft,4)
+        wl.addWidget(self.work_negative_header); wl.addWidget(self.draft_negative,2)
         # Read-only LoRA line, shown only for a note that keeps LoRA settings; same order as the ComfyUI notes node.
         self.lora_box=QWidget();ll=QVBoxLayout(self.lora_box);ll.setContentsMargins(0,0,0,0)
         self.lora_view=PromptEdit();self.lora_view.setReadOnly(True);self.lora_view.setMaximumHeight(80);self.lora_view.setPlaceholderText('사용 중인 LoRA가 없습니다')
-        self.lora_view.setToolTip('ComfyUI 노트 노드가 복사하는 LoRA 텍스트입니다. 수정은 더 보기 → BMK 추가 필드에서 합니다.')
+        self.lora_view.setToolTip('ComfyUI 노트 노드가 복사하는 LoRA 텍스트입니다. 더블클릭하거나 편집 버튼을 누르면 LoRA 목록을 바로 수정합니다.')
+        self.lora_view.viewport().installEventFilter(self)
         self.lora_off=caption('');self.lora_off.setWordWrap(True)
-        ll.addWidget(self.prompt_header('LoRA',self.lora_view));ll.addWidget(self.lora_view);ll.addWidget(self.lora_off)
+        lora_copy=button('',lambda:self.copy_text(self.lora_view.toPlainText()));decorate(lora_copy,'copy');ghost(lora_copy)
+        lora_copy.setFixedSize(CONTROL,CONTROL);lora_copy.setToolTip('LoRA 전체 복사');lora_copy.setAccessibleName('LoRA 전체 복사')
+        lora_copy.setEnabled(bool(self.lora_view.toPlainText()))
+        self.lora_view.textChanged.connect(lambda:lora_copy.setEnabled(bool(self.lora_view.toPlainText())))
+        self.lora_edit_button=ghost(button('편집',lambda:self.edit_note_fields(0)))
+        self.lora_edit_button.setToolTip('LoRA 목록 바로 편집 (더블클릭으로도 열기)')
+        ll.addWidget(bar(caption('LoRA','field'),None,self.lora_edit_button,lora_copy));ll.addWidget(self.lora_view);ll.addWidget(self.lora_off)
         self.lora_box.hide();wl.addWidget(self.lora_box)
-        self.memo=QPlainTextEdit(); self.memo.setPlaceholderText('설정·서비스·작업 메모'); wl.addWidget(caption('메모','field')); wl.addWidget(self.memo,2)
+        wl.addWidget(caption('메모','field')); wl.addWidget(self.memo,2)
         self.conversion=QComboBox(); self.conversion.addItems(BMKPromptSyntaxConverter.MODES);self.conversion.setMinimumContentsLength(10);self.conversion.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         # Prompt tools act on the text above; document actions sit below with the primary save on the right.
         # Conversion stays one click; the other prompt tools share a menu, so the row is one line at any panel width.
         self.prompt_tools=QPushButton('도구');tools=QMenu(self.prompt_tools);tools.setToolTipsVisible(True);self.prompt_tools.setMenu(tools)
-        for label,fn,tip in (('와일드카드 편집 / 확장…',self.expand_work_wildcards,''),('조각 보관함 · 기존 노트에서 가져오기…',self.prompt_snippets,''),
+        for label,fn,tip in (('본문 찾기 / 바꾸기…',lambda:self.open_find_replace(True),'Ctrl+F / Ctrl+H'),
+                             ('LoRA 추가 / 편집…',lambda:self.edit_note_fields(0),'현재 노트의 LoRA 목록 편집'),
+                             ('와일드카드 편집 / 확장…',self.expand_work_wildcards,''),('조각 보관함 · 기존 노트에서 가져오기…',self.prompt_snippets,''),
                              ('중복 태그 정리',self.dedupe,'가중치 문법이 없는 평문 태그에만 적용')):tools.addAction(label,fn).setToolTip(tip)
         wl.addWidget(bar(self.conversion,button('문법 변환',self.convert),None,self.prompt_tools))
         self.note_save_button=button('노트 저장',self.save_note,True)
@@ -635,6 +655,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.app_shortcuts={}
         for key,sequences,fn in [
             ('Ctrl+F',['Ctrl+F'],self.focus_search),
+            ('Ctrl+H',['Ctrl+H'],lambda:self.open_find_replace(True)),
             ('Ctrl+1',['Ctrl+1'],lambda:self.main_tabs.setCurrentIndex(0)),
             ('Ctrl+2',['Ctrl+2'],lambda:self.main_tabs.setCurrentIndex(1)),
             ('Ctrl+3',['Ctrl+3'],lambda:self.main_tabs.setCurrentIndex(2)),
@@ -652,6 +673,10 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.update_note_shortcuts()
 
     def focus_search(self):
+        focus=QApplication.focusWidget()
+        in_find_bar=focus is not None and (focus is getattr(self,'find_bar',None) or (hasattr(self,'find_bar') and self.find_bar.isAncestorOf(focus)))
+        if focus in (self.draft,self.draft_negative,self.memo) or in_find_bar:
+            self.open_find_replace(False);return
         tab=self.main_tabs.currentIndex() if hasattr(self,'main_tabs') else 1
         if tab==0:
             self.disk_browser.search.setFocus();self.disk_browser.search.selectAll()

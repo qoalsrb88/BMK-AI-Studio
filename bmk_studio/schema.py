@@ -4,7 +4,7 @@
 `library.sqlite3`의 `PRAGMA user_version` 마이그레이션 기반을 제공합니다.
 """
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 ORGANIZE_SCHEMA = '''
 CREATE TABLE IF NOT EXISTS favorites(path TEXT PRIMARY KEY, rating INTEGER NOT NULL DEFAULT 0);
@@ -42,6 +42,7 @@ CREATE INDEX IF NOT EXISTS idx_notes_title ON notes(title);
 CREATE INDEX IF NOT EXISTS idx_note_meta_archived_category ON note_meta(archived, category, note_id);
 CREATE INDEX IF NOT EXISTS idx_large_thumbnails_used ON large_thumbnails(used);
 CREATE INDEX IF NOT EXISTS idx_collection_items_path ON collection_items(path);
+CREATE INDEX IF NOT EXISTS idx_note_sync_path ON note_sync(path);
 '''
 
 ALL_SCHEMA = ORGANIZE_SCHEMA + DISCOVERY_SCHEMA + CORE_SCHEMA + INDEX_SCHEMA

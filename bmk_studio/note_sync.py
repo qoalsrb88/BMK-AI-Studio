@@ -7,6 +7,7 @@ conflicts instead of overwrites. Files are never deleted: they move to the folde
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -20,8 +21,8 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-from .core import (NOTE_IMPORT_CONFIRM, NOTE_IMPORT_LOCK, NOTE_IMPORT_MAX_BYTES, canonical_json, large_non_note_reason,
-                   normalize_category, note_skip_reason, validate_note)
+from .core import (NOTE_IMPORT_CONFIRM, NOTE_IMPORT_LOCK, NOTE_IMPORT_MAX_BYTES, canonical_json, json_text,
+                   large_non_note_reason, normalize_category, note_skip_reason, validate_note)
 
 APP_FIELDS = ('schema', 'source', '_studio_category', '_studio_image_transfers')  # app-only keys never written to files
 NODE_FIELDS = ('prompt', 'negative', 'notes', 'loras', 'ui', 'params')  # the only keys the node keeps when it saves
@@ -31,6 +32,10 @@ MAX_ABS_PATH = 240  # same limit as the ComfyUI node
 MASS_MISSING = 20
 SETTINGS_KEY = 'note_sync'  # {'folder', 'enabled'}: chosen in the settings dialog
 BASE_KEY = 'note_sync_base'  # {'folder', 'dirs'}: folder the links belong to, folders this app created
+STAMPS_KEY = 'note_sync_stamps'  # {'folder', 'files', 'skip'}: persisted (mtime_ns, size) -> hash / skip reason
+_NOTES_CACHE = ('_notes',)
+_SKIP_CACHE = ('_skip',)
+_STAMPS_LOADED = ('_stamps_loaded',)
 SYNC_LOCK = threading.Lock()
 _INVALID = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
@@ -174,21 +179,54 @@ class Entry:
         return self.hash
 
     def note(self):
+        skip_cache = self.cache.get(_SKIP_CACHE)
+        if isinstance(skip_cache, dict):
+            cached_skip = skip_cache.get(self.rel)
+            if cached_skip and cached_skip[0] == self.stamp:
+                return None, cached_skip[1]
         if self.data is None and self.stamp[1] > NOTE_IMPORT_MAX_BYTES:
             reason = large_non_note_reason(self._path())
             if reason:
+                self.cache.setdefault(_SKIP_CACHE, {})[self.rel] = (self.stamp, reason)
                 return None, reason
-        return parse_note(self.read())
+        doc, reason = parse_note(self.read())
+        if reason:
+            self.cache.setdefault(_SKIP_CACHE, {})[self.rel] = (self.stamp, reason)
+        elif isinstance(skip_cache, dict):
+            skip_cache.pop(self.rel, None)
+        return doc, reason
 
 
 class Note:
-    def __init__(self, nid, title, body, category, archived):
+    def __init__(self, nid, title, body, category, archived, cached_hash=None):
         self.id, self.title, self.category, self.archived = nid, title, category, bool(archived)
-        self.body = json.loads(body)
-        if not isinstance(self.body, dict):
-            raise ValueError('노트 본문이 JSON 객체가 아닙니다.')
-        self.doc = file_doc(self.body)
-        self.hash = doc_hash(self.doc)
+        self._raw_body = body
+        if cached_hash is not None:
+            self._body = None
+            self._doc = None
+            self.hash = cached_hash
+        else:
+            parsed = json.loads(body)
+            if not isinstance(parsed, dict):
+                raise ValueError('노트 본문이 JSON 객체가 아닙니다.')
+            self._body = parsed
+            self._doc = file_doc(parsed)
+            self.hash = doc_hash(self._doc)
+
+    @property
+    def body(self):
+        if self._body is None:
+            parsed = json.loads(self._raw_body)
+            if not isinstance(parsed, dict):
+                raise ValueError('노트 본문이 JSON 객체가 아닙니다.')
+            self._body = parsed
+        return self._body
+
+    @property
+    def doc(self):
+        if self._doc is None:
+            self._doc = file_doc(self.body)
+        return self._doc
 
     def state(self):
         return (self.title, self.category, self.archived, self.hash)
@@ -224,6 +262,94 @@ class NoteFolderSync:
         self.root = Path(self._folder_text) if self._folder_text else Path()
         self.cache = cache if cache is not None else {}
         self.created = set()
+        self._owned = None
+        self._note_paths = None
+        self.load_stamps()
+
+    # ---- persisted stamp cache -----------------------------------------------------------------------
+    def load_stamps(self):
+        """재기동 후 첫 폴링에서 파일 재해싱·비-노트 재파싱을 줄이기 위해 영속 stamp 캐시를 읽습니다."""
+        if not self._folder_text or self.fresh():
+            return
+        fkey = folder_key(self.root)
+        if self.cache.get(_STAMPS_LOADED) == fkey:
+            return
+        saved = self.store.state(STAMPS_KEY)
+        if isinstance(saved, dict) and saved.get('folder') == fkey:
+            files = saved.get('files')
+            if isinstance(files, dict):
+                for rel, entry in files.items():
+                    if (
+                        isinstance(rel, str)
+                        and rel not in self.cache
+                        and isinstance(entry, list)
+                        and len(entry) == 3
+                        and isinstance(entry[0], int)
+                        and isinstance(entry[1], int)
+                        and isinstance(entry[2], str)
+                    ):
+                        self.cache[rel] = ((entry[0], entry[1]), entry[2])
+            skips = saved.get('skip')
+            if isinstance(skips, dict):
+                skip_cache = self.cache.setdefault(_SKIP_CACHE, {})
+                for rel, entry in skips.items():
+                    if (
+                        isinstance(rel, str)
+                        and rel not in skip_cache
+                        and isinstance(entry, list)
+                        and len(entry) == 3
+                        and isinstance(entry[0], int)
+                        and isinstance(entry[1], int)
+                        and isinstance(entry[2], str)
+                    ):
+                        skip_cache[rel] = ((entry[0], entry[1]), entry[2])
+        self.cache[_STAMPS_LOADED] = fkey
+
+    def save_stamps(self):
+        """변경된 파일 stamp·비-노트 스킵 캐시만 app_state에 영속 저장합니다."""
+        if not self._folder_text or self.fresh():
+            return False
+        fkey = folder_key(self.root)
+        files = {}
+        for rel, entry in self.cache.items():
+            if isinstance(rel, str) and isinstance(entry, tuple) and len(entry) == 2:
+                stamp, hashed = entry
+                if isinstance(stamp, tuple) and len(stamp) == 2 and isinstance(hashed, str):
+                    files[rel] = [int(stamp[0]), int(stamp[1]), hashed]
+        skips = {}
+        raw_skips = self.cache.get(_SKIP_CACHE)
+        if isinstance(raw_skips, dict):
+            for rel, entry in raw_skips.items():
+                if isinstance(rel, str) and isinstance(entry, tuple) and len(entry) == 2:
+                    stamp, reason = entry
+                    if isinstance(stamp, tuple) and len(stamp) == 2 and isinstance(reason, str):
+                        skips[rel] = [int(stamp[0]), int(stamp[1]), reason]
+        payload = {'folder': fkey, 'files': files, 'skip': skips}
+        if self.store.state(STAMPS_KEY) == payload:
+            return False
+        self.store.state(STAMPS_KEY, payload)
+        self.cache[_STAMPS_LOADED] = fkey
+        return True
+
+    def _invalidate_file_cache(self, rel):
+        self.cache.pop(rel, None)
+        skip_cache = self.cache.get(_SKIP_CACHE)
+        if isinstance(skip_cache, dict):
+            skip_cache.pop(rel, None)
+
+    def _invalidate_owned(self):
+        self._owned = None
+        self._note_paths = None
+
+    def _load_owned(self):
+        owned = {}
+        note_paths = {}
+        for nid, path in self.db.execute('SELECT note_id,path FROM note_sync'):
+            key = path_key(path)
+            owned.setdefault(key, set()).add(nid)
+            note_paths[nid] = key
+        self._owned = owned
+        self._note_paths = note_paths
 
     # ---- stored state -------------------------------------------------------------------------------
     def base(self):
@@ -244,18 +370,51 @@ class NoteFolderSync:
 
     def put_row(self, nid, path, file_hash, hashed, title, category):
         self.db.execute('INSERT OR REPLACE INTO note_sync VALUES(?,?,?,?,?,?)', (nid, path, file_hash, hashed, title, category))
+        if self._owned is not None:
+            old_key = self._note_paths.get(nid)
+            new_key = path_key(path)
+            if old_key and old_key != new_key:
+                holders = self._owned.get(old_key)
+                if holders is not None:
+                    holders.discard(nid)
+                    if not holders:
+                        del self._owned[old_key]
+            self._owned.setdefault(new_key, set()).add(nid)
+            self._note_paths[nid] = new_key
 
     def drop_row(self, nid):
         self.db.execute('DELETE FROM note_sync WHERE note_id=?', (nid,))
+        if self._owned is not None:
+            old_key = self._note_paths.pop(nid, None)
+            if old_key:
+                holders = self._owned.get(old_key)
+                if holders is not None:
+                    holders.discard(nid)
+                    if not holders:
+                        del self._owned[old_key]
 
     def notes(self):
         notes, problems = {}, []
+        notes_cache = self.cache.setdefault(_NOTES_CACHE, {})
+        seen_ids = set()
         for record in self.db.execute('SELECT n.id,n.title,n.body,COALESCE(m.category,\'\'),COALESCE(m.archived,0) FROM notes n '
                                       'LEFT JOIN note_meta m ON m.note_id=n.id ORDER BY n.updated DESC,n.rowid DESC'):
+            nid, title, raw_body, category, archived = record
+            seen_ids.add(nid)
+            cached = notes_cache.get(nid)
+            if cached is not None and cached[0] == raw_body:
+                notes[nid] = Note(nid, title, raw_body, category, archived, cached_hash=cached[1])
+                continue
             try:
-                notes[record[0]] = Note(*record)
+                note = Note(nid, title, raw_body, category, archived)
             except (ValueError, TypeError) as exc:
-                problems.append({'title': record[1], 'path': None, 'reason': '앱 노트를 읽지 못함: ' + str(exc)})
+                notes_cache.pop(nid, None)
+                problems.append({'title': title, 'path': None, 'reason': '앱 노트를 읽지 못함: ' + str(exc)})
+            else:
+                notes_cache[nid] = (raw_body, note.hash)
+                notes[nid] = note
+        for stale in set(notes_cache) - seen_ids:
+            notes_cache.pop(stale, None)
         return notes, problems
 
     def note(self, nid):
@@ -271,27 +430,51 @@ class NoteFolderSync:
     def scan(self, problems=None, collisions=None):
         """Note files by OS-normalized path key. Like the node: dot folders/files are hidden and the root holds no notes."""
         files, seen, top = {}, {}, os.fspath(self.root)
-        for current, dirs, names in os.walk(top):
-            dirs[:] = sorted(name for name in dirs if not name.startswith('.'))
-            if current == top:
-                continue
-            for name in sorted(names):
-                if name.startswith('.') or not name.lower().endswith('.json'):
+
+        def walk(dir_path, rel_prefix, is_top):
+            try:
+                with os.scandir(dir_path) as it:
+                    entries = list(it)
+            except OSError:
+                return
+            dirs = []
+            json_entries = []
+            for entry in entries:
+                name = entry.name
+                if name.startswith('.'):
                     continue
-                path = Path(current) / name
                 try:
-                    stat = path.stat()
+                    if entry.is_dir(follow_symlinks=False):
+                        dirs.append(entry)
+                        continue
+                    if not is_top and name.lower().endswith('.json') and entry.is_file(follow_symlinks=True):
+                        json_entries.append(entry)
                 except OSError:
                     continue
-                rel = path.relative_to(self.root).as_posix()
-                key = path_key(rel)
-                if key in seen:
-                    seen[key].append(rel)
-                    files.pop(key, None)
-                    continue
-                seen[key] = [rel]
-                files[key] = Entry(self.root, rel, stat, self.cache)
+            if not is_top and json_entries:
+                json_entries.sort(key=lambda e: e.name)
+                for entry in json_entries:
+                    try:
+                        st = entry.stat(follow_symlinks=True)
+                    except OSError:
+                        continue
+                    rel = f'{rel_prefix}/{entry.name}'
+                    key = path_key(rel)
+                    if key in seen:
+                        seen[key].append(rel)
+                        files.pop(key, None)
+                        continue
+                    seen[key] = [rel]
+                    files[key] = Entry(self.root, rel, st, self.cache)
+            dirs.sort(key=lambda e: e.name)
+            for entry in dirs:
+                sub_prefix = entry.name if not rel_prefix else f'{rel_prefix}/{entry.name}'
+                walk(entry.path, sub_prefix, False)
+
+        walk(top, '', True)
+        present_rels = set()
         for key, rels in seen.items():
+            present_rels.update(rels)
             if len(rels) > 1:
                 if collisions is not None:
                     collisions[key] = list(rels)
@@ -299,6 +482,13 @@ class NoteFolderSync:
                     joined = ', '.join(rels)
                     problems.append({'title': None, 'path': rels[0],
                                      'reason': f'경로 키가 겹치는 파일({joined})이 있어 동기화에서 보류함 · 파일 이름을 바꾸세요'})
+        # 폴더에서 사라진 파일의 오래된 캐시 항목을 정리합니다.
+        for cached_rel in [k for k in self.cache if isinstance(k, str) and k not in present_rels]:
+            self.cache.pop(cached_rel, None)
+        skip_cache = self.cache.get(_SKIP_CACHE)
+        if isinstance(skip_cache, dict):
+            for cached_rel in [k for k in skip_cache if k not in present_rels]:
+                skip_cache.pop(cached_rel, None)
         return files
 
     def abs(self, rel):
@@ -609,6 +799,7 @@ class NoteFolderSync:
                 with self.db:
                     self.db.execute('DELETE FROM note_sync')
                 self.store.state(BASE_KEY, {'folder': folder_key(self.root), 'dirs': []})
+            self._invalidate_owned()
             try:
                 for action in plan['actions']:
                     try:
@@ -618,9 +809,12 @@ class NoteFolderSync:
                     except Exception as exc:
                         if self.db.in_transaction:
                             self.db.rollback()
+                        self._invalidate_owned()
                         report['failed'].append({'path': action.get('path') or action.get('note_id'), 'error': str(exc)})
             finally:
+                self._invalidate_owned()
                 self.store.state(BASE_KEY, {'folder': folder_key(self.root), 'dirs': sorted(self.created)})
+                self.save_stamps()
         return report
 
     def _commit_row(self, *values):
@@ -629,8 +823,10 @@ class NoteFolderSync:
 
     def owned(self, rel, nid):
         """Raise Changed while another note is linked to this file name; one file never belongs to two notes."""
-        key = path_key(rel)
-        if any(path_key(path) == key and other != nid for other, path in self.db.execute('SELECT note_id,path FROM note_sync')):
+        if self._owned is None:
+            self._load_owned()
+        holders = self._owned.get(path_key(rel))
+        if holders and (len(holders) > 1 or nid not in holders):
             raise Changed()
 
     def _link(self, a, report):
@@ -689,30 +885,34 @@ class NoteFolderSync:
                 raise Changed()
             self.owned(a['path'], note.id)
             body = merged_body(note.body, doc)
-            self.put_row(note.id, a['path'], digest(data), doc_hash(file_doc(body)), a['title'], a['category'])
+            hashed = doc_hash(file_doc(body))
+            self.put_row(note.id, a['path'], digest(data), hashed, a['title'], a['category'])
             if canonical_json(body) == canonical_json(note.body) and (a['title'], a['category']) == (note.title, note.category):
                 self.db.commit()
             else:
                 self.store.save_note(a['title'], body, note.id, a['category'])  # commits with the link
+                self.cache.setdefault(_NOTES_CACHE, {})[note.id] = (json_text(body), hashed)
                 report['updated'].append(note.id)
         except BaseException:
             if self.db.in_transaction:
                 self.db.rollback()
+            self._invalidate_owned()
             raise
 
     def _import(self, a, report):
         data, doc = self._read_note(a['path'])
         self.db.execute('BEGIN IMMEDIATE')
         try:
-            taken = {path_key(row[0]) for row in self.db.execute('SELECT path FROM note_sync')}
-            if path_key(a['path']) in taken:
-                raise Changed()
+            self.owned(a['path'], None)
             nid = uuid.uuid4().hex
-            self.put_row(nid, a['path'], digest(data), doc_hash(doc), a['title'], a['category'])
+            hashed = doc_hash(doc)
+            self.put_row(nid, a['path'], digest(data), hashed, a['title'], a['category'])
             self.store.save_note(a['title'], doc, nid, a['category'])  # commits with the link
+            self.cache.setdefault(_NOTES_CACHE, {})[nid] = (json_text(doc), hashed)
         except BaseException:
             if self.db.in_transaction:
                 self.db.rollback()
+            self._invalidate_owned()
             raise
         report['imported'].append(nid)
 
@@ -727,6 +927,7 @@ class NoteFolderSync:
         except BaseException:
             if self.db.in_transaction:
                 self.db.rollback()
+            self._invalidate_owned()
             raise
         report['archived'].append(a['note_id'])
 
@@ -797,7 +998,7 @@ class NoteFolderSync:
                     temp.unlink()
                 except FileNotFoundError:
                     pass
-        self.cache.pop(rel, None)
+        self._invalidate_file_cache(rel)
 
     def move_file(self, old, new, expected):
         source, target = self.abs(old), self.abs(new)
@@ -822,7 +1023,8 @@ class NoteFolderSync:
                 self.to_trash(mirror)
             else:
                 _retry(lambda: os.rename(mirror, mirror_target))
-        self.cache.pop(old, None)
+        self._invalidate_file_cache(old)
+        self._invalidate_file_cache(new)
         self.tidy(source.parent)
 
     def trash_file(self, rel, expected=None):
@@ -836,7 +1038,7 @@ class NoteFolderSync:
         mirror = path.with_suffix('.txt')
         if mirror.exists():
             self.to_trash(mirror)
-        self.cache.pop(rel, None)
+        self._invalidate_file_cache(rel)
         self.tidy(path.parent)
         return moved
 
@@ -878,7 +1080,9 @@ class NoteFolderSync:
                 else:
                     self._keep_file(note, own, path, others)
             finally:
+                self._invalidate_owned()
                 self.store.state(BASE_KEY, {'folder': folder_key(self.root), 'dirs': sorted(self.created)})
+                self.save_stamps()
 
     def replaceable(self, rel, own=None):
         """Only valid BMK note files are replaced or moved to .trash; returns the verified byte digest."""
@@ -1002,3 +1206,126 @@ def report_summary(report):
 def conflict_label(item):
     where = (item['category'] or UNSORTED) + ' / ' + item['title']
     return f"{where} — {item['reason']}" + (f"\n    파일: {item['path']}" if item.get('path') else '')
+
+
+def format_note_for_diff(title, category, doc):
+    """노트 제목·분류·본문·LoRA·추가 필드를 줄 단위 Diff 비교용 일관 텍스트로 포맷합니다."""
+    if not isinstance(doc, dict):
+        return f'제목: {title or UNTITLED}\n분류: {category or UNSORTED}\n'
+    lines = [
+        f'제목: {title or UNTITLED}',
+        f'분류: {category or UNSORTED}',
+        '',
+        '[프롬프트]',
+        *(str(doc.get('prompt', '')).splitlines() or ['']),
+        '',
+        '[네거티브]',
+        *(str(doc.get('negative', '')).splitlines() or ['']),
+    ]
+    loras = doc.get('loras')
+    if isinstance(loras, list) and loras:
+        lines.extend(['', '[LoRA]'])
+        for entry in loras:
+            if isinstance(entry, dict):
+                name = str(entry.get('name', ''))
+                weight = entry.get('weight', 1.0)
+                enabled = 'ON' if entry.get('enabled', True) else 'OFF'
+                lines.append(f'{name} | weight={weight} | {enabled}')
+            else:
+                lines.append(json.dumps(entry, ensure_ascii=False, sort_keys=True))
+    notes = str(doc.get('notes', ''))
+    if notes:
+        lines.extend(['', '[메모]', *notes.splitlines()])
+    extras = {
+        k: v
+        for k, v in doc.items()
+        if k not in APP_FIELDS and k not in ('prompt', 'negative', 'notes', 'loras')
+    }
+    if extras:
+        lines.extend(['', '[추가 필드]'])
+        lines.extend(json.dumps(extras, ensure_ascii=False, indent=2, sort_keys=True).splitlines())
+    return '\n'.join(lines)
+
+
+def describe_diff_summary(left_title, left_cat, left_doc, right_title, right_cat, right_doc):
+    """두 노트 버전 간 달라진 영역을 한 줄 요약으로 반환합니다."""
+    if right_doc is None:
+        return '폴더에 파일이 없거나 읽을 수 없음'
+    if left_doc is None:
+        return '앱 노트를 읽을 수 없음'
+    changed = []
+    if (left_title or '') != (right_title or ''):
+        changed.append('제목')
+    if (left_cat or '') != (right_cat or ''):
+        changed.append('분류')
+    if left_doc.get('prompt', '') != right_doc.get('prompt', ''):
+        changed.append('프롬프트')
+    if left_doc.get('negative', '') != right_doc.get('negative', ''):
+        changed.append('네거티브')
+    if left_doc.get('loras', []) != right_doc.get('loras', []):
+        changed.append('LoRA')
+    if left_doc.get('notes', '') != right_doc.get('notes', ''):
+        changed.append('메모')
+    left_extra = {k: v for k, v in left_doc.items() if k not in APP_FIELDS and k not in ('prompt', 'negative', 'notes', 'loras')}
+    right_extra = {k: v for k, v in right_doc.items() if k not in APP_FIELDS and k not in ('prompt', 'negative', 'notes', 'loras')}
+    if left_extra != right_extra:
+        changed.append('추가 필드')
+    return ' · '.join(changed) + ' 다름' if changed else '표시 내용 동일 (메타/서식 차이)'
+
+
+def compute_side_by_side_diff(left_text, right_text):
+    """두 텍스트를 1:1 행 정렬된 좌/우 Diff 라인과 태그('equal'/'delete'/'insert'/'replace'/'empty')로 변환합니다."""
+    left_src = left_text.splitlines()
+    right_src = right_text.splitlines()
+    matcher = difflib.SequenceMatcher(None, left_src, right_src)
+    left_lines, right_lines, left_tags, right_tags = [], [], [], []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == 'equal':
+            for offset in range(i2 - i1):
+                left_lines.append(left_src[i1 + offset])
+                right_lines.append(right_src[j1 + offset])
+                left_tags.append('equal')
+                right_tags.append('equal')
+        elif tag == 'replace':
+            span = max(i2 - i1, j2 - j1)
+            for offset in range(span):
+                if i1 + offset < i2:
+                    left_lines.append(left_src[i1 + offset])
+                    left_tags.append('replace')
+                else:
+                    left_lines.append('')
+                    left_tags.append('empty')
+                if j1 + offset < j2:
+                    right_lines.append(right_src[j1 + offset])
+                    right_tags.append('replace')
+                else:
+                    right_lines.append('')
+                    right_tags.append('empty')
+        elif tag == 'delete':
+            for offset in range(i2 - i1):
+                left_lines.append(left_src[i1 + offset])
+                right_lines.append('')
+                left_tags.append('delete')
+                right_tags.append('empty')
+        elif tag == 'insert':
+            for offset in range(j2 - j1):
+                left_lines.append('')
+                right_lines.append(right_src[j1 + offset])
+                left_tags.append('empty')
+                right_tags.append('insert')
+    return left_lines, right_lines, left_tags, right_tags
+
+
+def compute_unified_diff(left_text, right_text, from_label='앱', to_label='파일'):
+    """통합(unified) Diff 문자열을 생성합니다."""
+    lines = list(
+        difflib.unified_diff(
+            left_text.splitlines(),
+            right_text.splitlines(),
+            fromfile=from_label,
+            tofile=to_label,
+            lineterm='',
+            n=3,
+        )
+    )
+    return '\n'.join(lines) if lines else '(변경된 줄이 없습니다)'

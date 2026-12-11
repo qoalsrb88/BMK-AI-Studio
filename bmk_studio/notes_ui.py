@@ -1,27 +1,37 @@
-"""노트 트리·문서 탭·자동저장·이력·가져오기·필드 편집 UI 믹스인."""
+"""노트 트리·문서 탭·자동저장·이력·가져오기·필드 편집·본문 찾기/바꾸기 UI 믹스인."""
 from __future__ import annotations
 
 import json
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSignalBlocker, QTimer, Qt
-from PySide6.QtGui import QColor, QIcon
+from PySide6.QtCore import QEvent, QSignalBlocker, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QTextCursor
 from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QFrame,
+    QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
+    QPushButton,
+    QTextEdit,
+    QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
+    QWidget,
 )
 
 from . import shell_actions
-from .appearance import icon, tokens
+from .appearance import caption, ghost, icon, tokens
 from .core import (
     NOTE_IMPORT_CONFIRM,
     Store,
@@ -32,6 +42,7 @@ from .core import (
     note_json_files,
     validate_note,
 )
+from .note_sync import safe_name
 from .ui_helpers import fit_to_screen
 
 
@@ -60,7 +71,386 @@ def _lazy_attr(name):
     raise AttributeError(name)
 
 
+def find_text_matches(text, needle, case_sensitive=False):
+    """텍스트에서 겹치지 않는 모든 일치 구간 (start, end) 목록을 반환합니다."""
+    if not needle:
+        return []
+    hay = text if case_sensitive else text.casefold()
+    sub = needle if case_sensitive else needle.casefold()
+    if not sub:
+        return []
+    matches = []
+    pos = 0
+    step = len(sub)
+    while True:
+        found = hay.find(sub, pos)
+        if found < 0:
+            break
+        matches.append((found, found + step))
+        pos = found + step
+    return matches
+
+
+class NoteTreeWidget(QTreeWidget):
+    """다중 선택과 드래그앤드롭 폴더 이동을 지원하는 노트 트리 위젯."""
+
+    notesDropped = Signal(list, str)
+    folderDropped = Signal(str, str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+
+    @staticmethod
+    def _item_category(item):
+        if item is None:
+            return ''
+        path = item.data(0, Qt.ItemDataRole.UserRole + 1)
+        if path:
+            return '' if path == '/미분류' else path.lstrip('/')
+        parent = item.parent()
+        if parent is not None:
+            ppath = parent.data(0, Qt.ItemDataRole.UserRole + 1)
+            if ppath:
+                return '' if ppath == '/미분류' else ppath.lstrip('/')
+        return ''
+
+    def dropEvent(self, event):
+        if event.source() is not self:
+            event.ignore()
+            return
+        pos = event.position().toPoint() if hasattr(event, 'position') else event.pos()
+        target_item = self.itemAt(pos)
+        target_category = self._item_category(target_item)
+        selected = self.selectedItems()
+        note_ids = [it.data(0, Qt.ItemDataRole.UserRole) for it in selected if it.data(0, Qt.ItemDataRole.UserRole)]
+        if note_ids:
+            event.ignore()
+            self.notesDropped.emit(note_ids, target_category)
+            return
+        folders = [
+            it.data(0, Qt.ItemDataRole.UserRole + 1)
+            for it in selected
+            if it.data(0, Qt.ItemDataRole.UserRole + 1)
+        ]
+        if len(folders) == 1:
+            src = '' if folders[0] == '/미분류' else folders[0].lstrip('/')
+            if src:
+                event.ignore()
+                self.folderDropped.emit(src, target_category)
+                return
+        event.ignore()
+
+
+class NoteFindReplaceBar(QFrame):
+    """노트·작업 프롬프트 본문 인라인 찾기/바꾸기 바 (Undo 1블록 보존)."""
+
+    def __init__(self, editors, on_status=None, parent=None):
+        super().__init__(parent)
+        self.editors = list(editors)
+        self.target = self.editors[0] if self.editors else None
+        self._on_status = on_status
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 4, 6, 4)
+        outer.setSpacing(4)
+
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(4)
+        self.find_input = QLineEdit()
+        self.find_input.setPlaceholderText('본문에서 찾기… (Enter: 다음 · Shift+Enter: 이전 · Esc: 닫기)')
+        self.find_input.setAccessibleName('본문 찾기')
+        self.count_label = caption('')
+        self.count_label.setMinimumWidth(52)
+        self.prev_button = QPushButton('이전')
+        self.next_button = QPushButton('다음')
+        self.case_check = QCheckBox('Aa')
+        self.case_check.setToolTip('대/소문자 구분')
+        self.all_fields_check = QCheckBox('3칸')
+        self.all_fields_check.setToolTip('프롬프트·네거티브·메모 전체 검색/바꾸기')
+        self.toggle_replace_btn = QPushButton('바꾸기')
+        self.toggle_replace_btn.setCheckable(True)
+        self.close_button = QPushButton('×')
+        ghost(self.close_button)
+        self.close_button.setToolTip('찾기 닫기 (Esc)')
+        self.close_button.setAccessibleName('찾기 닫기')
+        for w in (
+            self.prev_button,
+            self.next_button,
+            self.case_check,
+            self.all_fields_check,
+            self.toggle_replace_btn,
+            self.close_button,
+        ):
+            w.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        row1.addWidget(self.find_input, 1)
+        row1.addWidget(self.count_label)
+        row1.addWidget(self.prev_button)
+        row1.addWidget(self.next_button)
+        row1.addWidget(self.case_check)
+        row1.addWidget(self.all_fields_check)
+        row1.addWidget(self.toggle_replace_btn)
+        row1.addWidget(self.close_button)
+        outer.addLayout(row1)
+
+        self.replace_row = QWidget()
+        row2 = QHBoxLayout(self.replace_row)
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(4)
+        self.replace_input = QLineEdit()
+        self.replace_input.setPlaceholderText('바꿀 텍스트…')
+        self.replace_input.setAccessibleName('바꿀 텍스트')
+        self.find_input.installEventFilter(self)
+        self.replace_input.installEventFilter(self)
+        self.replace_button = QPushButton('바꾸기')
+        self.replace_all_button = QPushButton('모두 바꾸기')
+        row2.addWidget(self.replace_input, 1)
+        row2.addWidget(self.replace_button)
+        row2.addWidget(self.replace_all_button)
+        outer.addWidget(self.replace_row)
+        self.replace_row.hide()
+        self.hide()
+
+        self.find_input.textChanged.connect(lambda *_: self.update_matches())
+        self.case_check.toggled.connect(lambda *_: self.update_matches())
+        self.all_fields_check.toggled.connect(lambda *_: self.update_matches())
+        self.prev_button.clicked.connect(lambda: self.find_next(-1))
+        self.next_button.clicked.connect(lambda: self.find_next(1))
+        self.toggle_replace_btn.toggled.connect(self.replace_row.setVisible)
+        self.replace_button.clicked.connect(self.replace_one)
+        self.replace_all_button.clicked.connect(self.replace_all)
+        self.close_button.clicked.connect(self.close_bar)
+        for ed in self.editors:
+            ed.textChanged.connect(self._on_editor_text_changed)
+
+    def _on_editor_text_changed(self):
+        if self.isVisible() and self.find_input.text():
+            self.update_matches()
+
+    def active_editors(self):
+        if self.all_fields_check.isChecked():
+            return list(self.editors)
+        return [self.target] if self.target in self.editors else (self.editors[:1] if self.editors else [])
+
+    def open_bar(self, target_editor=None, show_replace=False):
+        if target_editor in self.editors:
+            self.target = target_editor
+        elif self.target not in self.editors and self.editors:
+            self.target = self.editors[0]
+        if self.target is not None:
+            selected = self.target.textCursor().selectedText().replace('\u2029', '\n')
+            if selected and '\n' not in selected:
+                self.find_input.setText(selected)
+        self.toggle_replace_btn.setChecked(bool(show_replace))
+        self.replace_row.setVisible(bool(show_replace))
+        self.show()
+        self.find_input.setFocus()
+        self.find_input.selectAll()
+        self.update_matches()
+
+    def close_bar(self):
+        self.clear_highlights()
+        self.hide()
+        if self.target is not None:
+            self.target.setFocus()
+
+    def clear_highlights(self):
+        for ed in self.editors:
+            ed.setExtraSelections([])
+
+    def eventFilter(self, watched, event):
+        if watched in (getattr(self, 'find_input', None), getattr(self, 'replace_input', None)) and event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                self.close_bar()
+                return True
+            if watched is self.find_input and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                step = -1 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1
+                self.find_next(step)
+                return True
+            if watched is self.replace_input and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self.replace_one()
+                return True
+        return super().eventFilter(watched, event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.close_bar()
+            return
+        super().keyPressEvent(event)
+
+    def update_matches(self):
+        needle = self.find_input.text()
+        case_sensitive = self.case_check.isChecked()
+        if not needle:
+            self.clear_highlights()
+            self.count_label.setText('')
+            return 0
+        dark = QColor(tokens()['surface']).lightness() < 128
+        hit_bg = QColor('#6b5314') if dark else QColor('#fde68a')
+        cur_bg = QColor('#b45309') if dark else QColor('#f59e0b')
+        active_set = set(self.active_editors())
+        total = 0
+        current_index = 0
+        for ed in self.editors:
+            if ed not in active_set:
+                ed.setExtraSelections([])
+                continue
+            matches = find_text_matches(ed.toPlainText(), needle, case_sensitive)
+            cur = ed.textCursor()
+            sel_range = (cur.selectionStart(), cur.selectionEnd()) if cur.hasSelection() else None
+            selections = []
+            for start, end in matches:
+                total += 1
+                is_current = ed is self.target and sel_range == (start, end)
+                if is_current:
+                    current_index = total
+                extra = QTextEdit.ExtraSelection()
+                extra.format.setBackground(cur_bg if is_current else hit_bg)
+                cursor = ed.textCursor()
+                cursor.setPosition(start)
+                cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+                extra.cursor = cursor
+                selections.append(extra)
+            ed.setExtraSelections(selections)
+        if total == 0:
+            self.count_label.setText('일치 없음')
+        elif current_index:
+            self.count_label.setText(f'{current_index} / {total}')
+        else:
+            self.count_label.setText(f'{total}건')
+        return total
+
+    def _select_range(self, editor, start, end):
+        self.target = editor
+        cursor = editor.textCursor()
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        editor.setTextCursor(cursor)
+        editor.ensureCursorVisible()
+        self.update_matches()
+
+    def find_next(self, step=1):
+        needle = self.find_input.text()
+        if not needle:
+            return False
+        case_sensitive = self.case_check.isChecked()
+        editors = self.active_editors()
+        if not editors:
+            return False
+        if self.target not in editors:
+            self.target = editors[0]
+        cur_idx = editors.index(self.target)
+        # 현재 에디터에서 먼저 탐색
+        cur_ed = editors[cur_idx]
+        cur_matches = find_text_matches(cur_ed.toPlainText(), needle, case_sensitive)
+        cursor = cur_ed.textCursor()
+        if step >= 0:
+            anchor = cursor.selectionEnd() if cursor.hasSelection() else cursor.position()
+            for start, end in cur_matches:
+                if start >= anchor:
+                    self._select_range(cur_ed, start, end)
+                    return True
+            # 다음 에디터들 순회 후 래핑
+            for offset in range(1, len(editors) + 1):
+                ed = editors[(cur_idx + offset) % len(editors)]
+                matches = find_text_matches(ed.toPlainText(), needle, case_sensitive)
+                if matches:
+                    self._select_range(ed, matches[0][0], matches[0][1])
+                    return True
+        else:
+            anchor = cursor.selectionStart() if cursor.hasSelection() else cursor.position()
+            for start, end in reversed(cur_matches):
+                if end <= anchor:
+                    self._select_range(cur_ed, start, end)
+                    return True
+            for offset in range(1, len(editors) + 1):
+                ed = editors[(cur_idx - offset) % len(editors)]
+                matches = find_text_matches(ed.toPlainText(), needle, case_sensitive)
+                if matches:
+                    self._select_range(ed, matches[-1][0], matches[-1][1])
+                    return True
+        self.update_matches()
+        return False
+
+    def replace_one(self):
+        needle = self.find_input.text()
+        if not needle or self.target is None:
+            return False
+        case_sensitive = self.case_check.isChecked()
+        cursor = self.target.textCursor()
+        selected = cursor.selectedText().replace('\u2029', '\n')
+        matches_selected = (selected == needle) if case_sensitive else (selected.casefold() == needle.casefold())
+        if not matches_selected:
+            return self.find_next(1)
+        replacement = self.replace_input.text()
+        cursor.beginEditBlock()
+        cursor.insertText(replacement)
+        cursor.endEditBlock()
+        self.target.setTextCursor(cursor)
+        self.find_next(1)
+        return True
+
+    def replace_all(self):
+        needle = self.find_input.text()
+        if not needle:
+            return 0
+        case_sensitive = self.case_check.isChecked()
+        replacement = self.replace_input.text()
+        total = 0
+        for ed in self.active_editors():
+            matches = find_text_matches(ed.toPlainText(), needle, case_sensitive)
+            if not matches:
+                continue
+            cursor = ed.textCursor()
+            cursor.beginEditBlock()
+            for start, end in reversed(matches):
+                cursor.setPosition(start)
+                cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+                cursor.insertText(replacement)
+            cursor.endEditBlock()
+            total += len(matches)
+        self.update_matches()
+        if self._on_status:
+            self._on_status(f'{total}곳을 바꿨습니다. Ctrl+Z로 되돌릴 수 있습니다.' if total else '바꿀 일치 항목이 없습니다.')
+        return total
+
+
 class NotesMixin:
+    def note_sort_mode(self):
+        combo = getattr(self, 'note_sort', None)
+        if combo is None:
+            return 'updated'
+        return combo.currentData() or 'updated'
+
+    def restore_note_sort(self):
+        combo = getattr(self, 'note_sort', None)
+        if combo is None:
+            return
+        saved = self.store.state('note_sort')
+        if not isinstance(saved, str):
+            return
+        idx = combo.findData(saved)
+        if idx >= 0:
+            with QSignalBlocker(combo):
+                combo.setCurrentIndex(idx)
+
+    def change_note_sort(self, *_):
+        self.store.state('note_sort', self.note_sort_mode())
+        self.refresh_notes()
+
+    def selected_tree_note_ids(self):
+        return [
+            item.data(0, Qt.ItemDataRole.UserRole)
+            for item in self.notes.selectedItems()
+            if item.data(0, Qt.ItemDataRole.UserRole)
+        ]
+
     def refresh_notes(self, *args):
         scroll = self.notes.verticalScrollBar().value()
         selected = self.notes.currentItem()
@@ -76,7 +466,8 @@ class NotesMixin:
         )
         query = self.note_search.text()
         archived_only = self.show_archived.isChecked()
-        searching = bool(query)
+        searching = bool(query.strip())
+        sort_mode = self.note_sort_mode()
         blocker = QSignalBlocker(self.notes)
         # Re-selecting the current note must not auto-scroll: Qt would re-expand its collapsed folders, also later on show.
         autoscroll = self.notes.hasAutoScroll()
@@ -103,7 +494,12 @@ class NotesMixin:
                 parent = folders[path]
             return parent
 
-        headers = self.store.note_headers(query, archived_only)
+        headers = self.store.note_headers(query, archived_only, sort=sort_mode)
+        if sort_mode in ('name', 'name_desc'):
+            # 이름순일 때는 폴더 순서도 일관되게 정렬합니다.
+            all_cats = sorted({r[2] for r in headers if r[2]} | (set() if searching else set(empty_folders)), key=lambda s: s.casefold(), reverse=(sort_mode == 'name_desc'))
+            for cat in all_cats:
+                folder_for(cat, 0)
         for nid, title, category, archived in headers:
             parent = folder_for(category, 1)
             item = QTreeWidgetItem([title, ''])
@@ -224,6 +620,141 @@ class NotesMixin:
         self.refresh_notes()
         self.statusBar().showMessage(f'빈 "{category}" 폴더를 목록에서 지웠습니다.')
 
+    def _apply_folder_rename(self, old_category, new_category):
+        old = normalize_category(old_category)
+        new = normalize_category(new_category)
+        if not old or not new or old == new:
+            return False
+        if new.split('/')[0] == '미분류':
+            self.statusBar().showMessage('"미분류"는 최상위 폴더 이름으로 쓸 수 없습니다.')
+            return False
+        if new.startswith(old + '/'):
+            self.statusBar().showMessage('자기 자신의 하위 폴더로는 옮길 수 없습니다.')
+            return False
+        self.save_draft()
+        archived_only = self.show_archived.isChecked()
+        changed = self.store.rename_note_category(old, new, archived=archived_only)
+        prefix = old + '/'
+        old_folders = self.note_folders()
+        new_folders = []
+        for folder in old_folders:
+            if folder == old:
+                new_folders.append(new)
+            elif folder.startswith(prefix):
+                new_folders.append(new + folder[len(old):])
+            else:
+                new_folders.append(folder)
+        old_collapsed = self.collapsed_note_folders()
+        old_key = '/' + old
+        old_key_prefix = old_key + '/'
+        new_key = '/' + new
+        new_collapsed = set()
+        for key in old_collapsed:
+            if key == old_key:
+                new_collapsed.add(new_key)
+            elif key.startswith(old_key_prefix):
+                new_collapsed.add(new_key + key[len(old_key):])
+            else:
+                new_collapsed.add(key)
+        self.store_note_tree(collapsed=new_collapsed, folders=list(dict.fromkeys(new_folders)))
+        if self.note_mode and self.note_id in changed:
+            record = self.store.note(self.note_id)
+            if record:
+                self.loading = True
+                try:
+                    self.note_category.setCurrentText(record[3])
+                    self.note_loaded = (self.note_id, self.note_state())
+                finally:
+                    self.loading = False
+        self.refresh_notes()
+        item = self.note_folder_item('/' + new)
+        if item:
+            self.notes.setCurrentItem(item)
+            self.notes.scrollToItem(item)
+        if changed:
+            self.note_sync_soon(None)
+        self.statusBar().showMessage(
+            f'"{old}" 폴더를 "{new}"(으)로 바꿨습니다 (노트 {len(changed)}개 이동).'
+            if changed
+            else f'"{old}" 폴더 이름을 "{new}"(으)로 바꿨습니다.'
+        )
+        return True
+
+    def rename_tree_folder(self, category):
+        old = normalize_category(category)
+        if not old:
+            return False
+        input_cls = _app_attr('QInputDialog', QInputDialog)
+        name, ok = input_cls.getText(self, '폴더 이름 바꾸기', f'"{old}" 폴더의 새 이름 (하위 폴더 포함)', text=old)
+        if not ok:
+            return False
+        return self._apply_folder_rename(old, name)
+
+    def drop_tree_folder(self, source_category, target_parent_category):
+        src = normalize_category(source_category)
+        parent = normalize_category(target_parent_category)
+        if not src:
+            return
+        leaf = src.rpartition('/')[2] or src
+        target = normalize_category(f'{parent}/{leaf}' if parent else leaf)
+        self._apply_folder_rename(src, target)
+
+    def move_tree_notes(self, note_ids, target_category=None):
+        nids = list(dict.fromkeys(nid for nid in note_ids if isinstance(nid, str) and nid))
+        if not nids:
+            return []
+        if target_category is None:
+            input_cls = _app_attr('QInputDialog', QInputDialog)
+            choices = ['(미분류)'] + sorted(set(self.store.note_categories()) | set(self.note_folders()))
+            chosen, ok = input_cls.getItem(
+                self,
+                '노트 폴더 이동',
+                f'선택한 노트 {len(nids)}개를 옮길 폴더 (새 이름 입력 가능):',
+                choices,
+                0,
+                True,
+            )
+            if not ok:
+                return []
+            target_category = '' if chosen.strip() == '(미분류)' else chosen
+        target = normalize_category(target_category)
+        if target and target.split('/')[0] == '미분류':
+            self.statusBar().showMessage('"미분류"는 최상위 폴더 이름으로 쓸 수 없습니다.')
+            return []
+        self.save_draft()
+        changed = self.store.move_notes_category(nids, target)
+        if self.note_mode and self.note_id in changed:
+            self.loading = True
+            try:
+                self.note_category.setCurrentText(target)
+                self.note_loaded = (self.note_id, self.note_state())
+            finally:
+                self.loading = False
+        self.refresh_notes()
+        if changed:
+            self.note_sync_soon(None)
+            dest = target or '미분류'
+            self.statusBar().showMessage(f'노트 {len(changed)}개를 "{dest}" 폴더로 옮겼습니다.')
+        return changed
+
+    def archive_tree_notes(self, note_ids, archived=True):
+        nids = list(dict.fromkeys(nid for nid in note_ids if isinstance(nid, str) and nid))
+        if not nids:
+            return []
+        self.save_draft()
+        changed = self.store.archive_notes(nids, archived)
+        if self.note_mode and self.note_id in changed:
+            self.show_archive_action(self.store.note(self.note_id))
+        self.refresh_notes()
+        if changed:
+            self.note_sync_soon(None)
+            self.statusBar().showMessage(
+                f'노트 {len(changed)}개를 보관함으로 옮겼습니다. 내용과 이력은 유지됩니다.'
+                if archived
+                else f'노트 {len(changed)}개를 보관함에서 복구했습니다.'
+            )
+        return changed
+
     def expand_note_folders(self, expanded):
         def visit(parent):
             for i in range(parent.childCount()):
@@ -237,6 +768,15 @@ class NotesMixin:
     def make_note_tree_menu(self, item):
         menu = _app_attr('QMenu', QMenu)(self.notes)
         nid = item.data(0, Qt.ItemDataRole.UserRole) if item else None
+        selected_nids = self.selected_tree_note_ids()
+        if nid and len(selected_nids) > 1 and nid in selected_nids:
+            archived_view = self.show_archived.isChecked()
+            menu.addAction(f'선택한 {len(selected_nids)}개 노트 폴더 이동…', lambda: self.move_tree_notes(selected_nids))
+            menu.addAction(
+                f'선택한 {len(selected_nids)}개 노트 보관함에서 복구' if archived_view else f'선택한 {len(selected_nids)}개 노트 보관함으로 옮기기',
+                lambda: self.archive_tree_notes(selected_nids, not archived_view),
+            )
+            return menu
         if nid:
             record = self.store.note(nid)
             menu.addAction('열기', lambda: self.open_note_id(nid))
@@ -253,6 +793,7 @@ class NotesMixin:
                 category = '' if path == '/미분류' else path.lstrip('/')
                 if category:
                     menu.addAction('하위 폴더 만들기…', lambda: self.new_note_folder(category))
+                    menu.addAction('폴더 이름 바꾸기…', lambda: self.rename_tree_folder(category))
                     if category in self.note_folders() and not self.note_folder_used(category):
                         menu.addAction('빈 폴더 지우기', lambda: self.remove_note_folder(category))
                 menu.addSeparator()
@@ -272,8 +813,14 @@ class NotesMixin:
 
     def rename_tree_note(self):
         item = self.notes.currentItem()
-        nid = item.data(0, Qt.ItemDataRole.UserRole) if item else None
+        if not item:
+            return
+        nid = item.data(0, Qt.ItemDataRole.UserRole)
         if not nid:
+            path = item.data(0, Qt.ItemDataRole.UserRole + 1)
+            category = '' if not path or path == '/미분류' else path.lstrip('/')
+            if category:
+                self.rename_tree_folder(category)
             return
         self.save_draft()
         record = self.store.note(nid)
@@ -609,6 +1156,16 @@ class NotesMixin:
             self.open_note_id(nid)
         self.update_note_shortcuts()
 
+    def open_find_replace(self, replace=False):
+        bar = getattr(self, 'find_bar', None)
+        if bar is None:
+            return
+        if hasattr(self, 'main_tabs') and self.main_tabs.currentIndex() == 1:
+            self.tabs.setCurrentIndex(1)
+        focus = QApplication.focusWidget()
+        target = focus if focus in (self.draft, self.draft_negative, self.memo) else None
+        bar.open_bar(target_editor=target, show_replace=replace)
+
     def eventFilter(self, watched, event):
         # The note list gets its filter before the tab bar exists, so both lookups tolerate a missing widget.
         if watched is getattr(self, 'note_tabs', None) and event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.MiddleButton:
@@ -618,6 +1175,10 @@ class NotesMixin:
             # The tree moves after this filter returns; Enter keeps the note through itemActivated.
             before = self.notes.currentItem()
             QTimer.singleShot(0, lambda: self.after_tree_key(before))
+        lora_view = getattr(self, 'lora_view', None)
+        if lora_view is not None and watched is lora_view.viewport() and event.type() == QEvent.Type.MouseButtonDblClick:
+            self.edit_note_fields(tab=0)
+            return True
         return super().eventFilter(watched, event)
 
     def after_tree_key(self, before):
@@ -737,6 +1298,8 @@ class NotesMixin:
         self.attach_note_tab(nid, record[1], preview)
         if hasattr(self, 'main_tabs') and not self.main_switching:
             self.main_tabs.setCurrentIndex(2)
+        if hasattr(self, 'find_bar') and self.find_bar.isVisible():
+            self.find_bar.update_matches()
 
     def new_note(self):
         self.save_draft()
@@ -876,11 +1439,11 @@ class NotesMixin:
         fit_to_screen(dialog, 720, 480)
         dialog.exec()
 
-    def edit_note_fields(self):
+    def edit_note_fields(self, tab=0):
         if not self.note_mode:
             self.statusBar().showMessage('추가 필드는 노트를 열거나 새 노트를 만든 뒤 편집하세요.')
             return
-        dialog = _lazy_attr('NoteFieldsDialog')(self.note_body(), self)
+        dialog = _lazy_attr('NoteFieldsDialog')(self.note_body(), self, initial_tab=tab)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.note_extra = dialog.result
             self.save_draft()
@@ -917,7 +1480,8 @@ class NotesMixin:
         dialog.exec()
 
     def export_note(self):
-        target = self._export_dir(self.store.root) / 'note.json'
+        stem = safe_name(self.note_title.text().strip(), 'note')
+        target = self._export_dir(self.store.root) / f'{stem}.json'
         path, _ = _app_attr('QFileDialog', QFileDialog).getSaveFileName(self, '노트 내보내기', str(target), 'JSON (*.json)')
         if path:
             def work():

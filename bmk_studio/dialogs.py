@@ -1,4 +1,5 @@
 """Focused editors, independent of the main application window."""
+import json
 import math
 from pathlib import Path
 import numpy as np
@@ -202,16 +203,75 @@ class ToneDialog(QDialog):
 
 class RevisionDialog(QDialog):
     def __init__(self,revisions,parent=None):
-        super().__init__(parent);self.setWindowTitle('노트 버전 이력 · 복원 시 새 버전으로 기록');fit_to_screen(self,1000,720);self.revision_id=None
+        super().__init__(parent);self.setWindowTitle('노트 버전 이력 · 복원 시 새 버전으로 기록');fit_to_screen(self,1040,720);self.revision_id=None
+        self._revisions=list(revisions)
         layout=QVBoxLayout(self);split=QSplitter();layout.addWidget(split,1)
-        self.list=QListWidget();self.preview=QPlainTextEdit();self.preview.setReadOnly(True);split.addWidget(self.list);split.addWidget(self.preview);split.setSizes([300,700])
-        for rev in revisions:
+        self.list=QListWidget()
+        right=QWidget();rl=QVBoxLayout(right);rl.setContentsMargins(0,0,0,0)
+        self.view_mode=QComboBox();self.view_mode.addItem('변경점 비교 (Diff)','diff');self.view_mode.addItem('전체 본문 (JSON)','raw')
+        self.compare_base=QComboBox();self.compare_base.addItem('직전 버전과 비교','prev');self.compare_base.addItem('최신 버전과 비교','latest')
+        self.diff_summary=QLabel('');self.diff_summary.setWordWrap(True)
+        controls=QHBoxLayout();controls.setContentsMargins(0,0,0,0)
+        controls.addWidget(self.view_mode);controls.addWidget(self.compare_base);controls.addStretch(1)
+        rl.addLayout(controls);rl.addWidget(self.diff_summary)
+        self.preview=QPlainTextEdit();self.preview.setReadOnly(True);self.preview.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        rl.addWidget(self.preview,1)
+        split.addWidget(self.list);split.addWidget(right);split.setSizes([300,740])
+        for rev in self._revisions:
             item=QListWidgetItem(f'#{rev[0]} · {rev[1]}\n{rev[3]}');item.setData(Qt.ItemDataRole.UserRole,rev);self.list.addItem(item)
         self.list.currentItemChanged.connect(self.select)
+        self.view_mode.currentIndexChanged.connect(lambda *_:self._refresh_preview())
+        self.compare_base.currentIndexChanged.connect(lambda *_:self._refresh_preview())
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.RestoreDefaults|QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.RestoreDefaults).setText('선택 버전 복원');buttons.button(QDialogButtonBox.StandardButton.RestoreDefaults).clicked.connect(self.accept);buttons.rejected.connect(self.reject);layout.addWidget(buttons)
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText('취소')
         if self.list.count():self.list.setCurrentRow(0)
     def select(self,item,*args):
         if item:
-            rev=item.data(Qt.ItemDataRole.UserRole);self.revision_id=rev[0];self.preview.setPlainText(rev[2])
+            rev=item.data(Qt.ItemDataRole.UserRole);self.revision_id=rev[0];self._refresh_preview()
+    @staticmethod
+    def _parse_doc(raw):
+        try:
+            parsed=json.loads(raw)
+            return parsed if isinstance(parsed,dict) else None
+        except ValueError:
+            return None
+    def _refresh_preview(self):
+        row=self.list.currentRow()
+        if row<0 or row>=len(self._revisions):return
+        rev=self._revisions[row]
+        mode=self.view_mode.currentData()
+        self.compare_base.setEnabled(mode=='diff')
+        if mode=='raw':
+            self.diff_summary.setText(f'#{rev[0]} 전체 JSON')
+            self.preview.setPlainText(rev[2])
+            self.preview.setExtraSelections([])
+            return
+        from .note_sync import compute_unified_diff,describe_diff_summary,format_note_for_diff
+        from .note_sync_ui import apply_unified_diff_highlights
+        cur_doc=self._parse_doc(rev[2])
+        cur_text=format_note_for_diff(rev[3],rev[4],cur_doc) if cur_doc is not None else rev[2]
+        base_mode=self.compare_base.currentData()
+        base=None
+        if base_mode=='prev' and row+1<len(self._revisions):
+            base=self._revisions[row+1]
+        elif base_mode=='latest' and row>0:
+            base=self._revisions[0]
+        if base is None:
+            label='최초 버전 (비교할 이전 버전 없음)' if base_mode=='prev' else '현재 최신 버전'
+            self.diff_summary.setText(label)
+            self.preview.setPlainText(cur_text)
+            self.preview.setExtraSelections([])
+            return
+        base_doc=self._parse_doc(base[2])
+        base_text=format_note_for_diff(base[3],base[4],base_doc) if base_doc is not None else base[2]
+        if base_mode=='prev':
+            summary=describe_diff_summary(base[3],base[4],base_doc,rev[3],rev[4],cur_doc)
+            diff_text=compute_unified_diff(base_text,cur_text,f'이전 #{base[0]} ({base[1]})',f'선택 #{rev[0]} ({rev[1]})')
+            self.diff_summary.setText(f'#{base[0]} → #{rev[0]} · {summary}')
+        else:
+            summary=describe_diff_summary(rev[3],rev[4],cur_doc,base[3],base[4],base_doc)
+            diff_text=compute_unified_diff(cur_text,base_text,f'선택 #{rev[0]} ({rev[1]})',f'최신 #{base[0]} ({base[1]})')
+            self.diff_summary.setText(f'#{rev[0]} ↔ 최신 #{base[0]} · {summary}')
+        self.preview.setPlainText(diff_text)
+        apply_unified_diff_highlights(self.preview)

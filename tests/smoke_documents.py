@@ -251,7 +251,7 @@ w.show_archived.setChecked(False)
 for label,method in [('버전 이력','note_history'),('JSON 내보내기','export_note')]:
     with patch.object(w,method) as callback:
         menu=w.make_note_tree_menu(tree_item(second));next(a for a in menu.actions() if a.text()==label).trigger();assert w.note_id==second;callback.assert_called_once();menu.deleteLater()
-menu=w.make_note_tree_menu(tree_item(folder='/Characters/Clothes'));assert [a.text() for a in menu.actions()]==['이 폴더에 새 노트 만들기','하위 폴더 만들기…','','새 폴더 만들기…','','모두 펼치기','모두 접기'];menu.actions()[0].trigger();menu.deleteLater()
+menu=w.make_note_tree_menu(tree_item(folder='/Characters/Clothes'));assert [a.text() for a in menu.actions()]==['이 폴더에 새 노트 만들기','하위 폴더 만들기…','폴더 이름 바꾸기…','','새 폴더 만들기…','','모두 펼치기','모두 접기'];menu.actions()[0].trigger();menu.deleteLater()
 assert w.note_category.currentText()=='Characters/Clothes';count=len(w.store.note_entries());w.save_draft();assert w.note_id is None and len(w.store.note_entries())==count
 w.new_folder_note('/미분류');assert not w.note_category.currentText()
 menu=w.make_note_tree_menu(None);assert [a.text() for a in menu.actions()]==['새 노트','새 폴더 만들기…','','모두 펼치기','모두 접기'];menu.actions()[-1].trigger();menu.deleteLater()
@@ -270,7 +270,7 @@ def pick(item,label,name='',ok=True):
 collapsed=w.store.state('note_tree')['collapsed'];pick(None,'새 폴더 만들기…',' Poses ')
 assert w.store.state('note_tree')=={'collapsed':collapsed,'folders':['Poses']} and tree_item(folder='/Poses').text(1)=='0'
 assert w.notes.currentItem().data(0,Qt.ItemDataRole.UserRole+1)=='/Poses' and w.note_category.findText('Poses')>=0 and '만들었습니다' in w.statusBar().currentMessage()
-assert menu_texts(tree_item(folder='/Poses'))==['이 폴더에 새 노트 만들기','하위 폴더 만들기…','빈 폴더 지우기','','새 폴더 만들기…','','모두 펼치기','모두 접기']
+assert menu_texts(tree_item(folder='/Poses'))==['이 폴더에 새 노트 만들기','하위 폴더 만들기…','폴더 이름 바꾸기…','빈 폴더 지우기','','새 폴더 만들기…','','모두 펼치기','모두 접기']
 assert menu_texts(tree_item(folder='/미분류') or tree_item(folder='/Other'))[1]!='빈 폴더 지우기'
 pick(tree_item(folder='/Poses'),'하위 폴더 만들기…','Standing\\Arms')
 assert w.store.state('note_tree')['folders']==['Poses','Poses/Standing/Arms'] and tree_item(folder='/Poses/Standing/Arms').parent().data(0,Qt.ItemDataRole.UserRole+1)=='/Poses/Standing'

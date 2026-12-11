@@ -168,28 +168,110 @@ class Store:
     def notes(self, query=''):
         return [(r[0],r[1],r[2]) for r in self.note_entries(query)]
 
-    def note_entries(self,query='',archived=False):
-        if not query:
-            return self.db.execute('SELECT n.id,n.title,n.body,COALESCE(m.category,\'\'),COALESCE(m.archived,0) '
-                'FROM notes n LEFT JOIN note_meta m ON m.note_id=n.id '
-                'WHERE COALESCE(m.archived,0)=? '
-                'ORDER BY n.updated DESC,n.rowid DESC',(int(archived),)).fetchall()
-        return self.db.execute('SELECT n.id,n.title,n.body,COALESCE(m.category,\'\'),COALESCE(m.archived,0) '
-            'FROM notes n LEFT JOIN note_meta m ON m.note_id=n.id '
-            'WHERE COALESCE(m.archived,0)=? AND (n.title LIKE ? OR n.body LIKE ? OR COALESCE(m.category,\'\') LIKE ?) '
-            'ORDER BY n.updated DESC,n.rowid DESC',(int(archived),*(['%'+query+'%']*3))).fetchall()
+    @staticmethod
+    def _note_order_clause(sort='updated'):
+        if sort == 'name':
+            return 'ORDER BY LOWER(n.title) ASC, n.title ASC, n.rowid DESC'
+        if sort == 'name_desc':
+            return 'ORDER BY LOWER(n.title) DESC, n.title DESC, n.rowid DESC'
+        return 'ORDER BY n.updated DESC, n.rowid DESC'
 
-    def note_headers(self,query='',archived=False):
+    def note_entries(self, query='', archived=False, sort='updated'):
+        order = self._note_order_clause(sort)
+        rows = self.db.execute(
+            "SELECT n.id,n.title,n.body,COALESCE(m.category,''),COALESCE(m.archived,0) "
+            "FROM notes n LEFT JOIN note_meta m ON m.note_id=n.id "
+            f"WHERE COALESCE(m.archived,0)=? {order}",
+            (int(archived),),
+        ).fetchall()
+        tokens = [tok.casefold() for tok in str(query or '').split() if tok]
+        if not tokens:
+            return rows
+        matched = []
+        for row in rows:
+            haystack = note_searchable_text(row[1], row[2], row[3])
+            if all(tok in haystack for tok in tokens):
+                matched.append(row)
+        return matched
+
+    def note_headers(self, query='', archived=False, sort='updated'):
         """노트 트리 표시용 경량 헤더(id, title, category, archived)만 조회합니다."""
-        if not query:
-            return self.db.execute('SELECT n.id,n.title,COALESCE(m.category,\'\'),COALESCE(m.archived,0) '
-                'FROM notes n LEFT JOIN note_meta m ON m.note_id=n.id '
-                'WHERE COALESCE(m.archived,0)=? '
-                'ORDER BY n.updated DESC,n.rowid DESC',(int(archived),)).fetchall()
-        return self.db.execute('SELECT n.id,n.title,COALESCE(m.category,\'\'),COALESCE(m.archived,0) '
-            'FROM notes n LEFT JOIN note_meta m ON m.note_id=n.id '
-            'WHERE COALESCE(m.archived,0)=? AND (n.title LIKE ? OR n.body LIKE ? OR COALESCE(m.category,\'\') LIKE ?) '
-            'ORDER BY n.updated DESC,n.rowid DESC',(int(archived),*(['%'+query+'%']*3))).fetchall()
+        order = self._note_order_clause(sort)
+        tokens = [tok.casefold() for tok in str(query or '').split() if tok]
+        if not tokens:
+            return self.db.execute(
+                "SELECT n.id,n.title,COALESCE(m.category,''),COALESCE(m.archived,0) "
+                "FROM notes n LEFT JOIN note_meta m ON m.note_id=n.id "
+                f"WHERE COALESCE(m.archived,0)=? {order}",
+                (int(archived),),
+            ).fetchall()
+        return [(r[0], r[1], r[3], r[4]) for r in self.note_entries(query, archived, sort=sort)]
+
+    def move_notes_category(self, note_ids, category):
+        """여러 노트의 분류(폴더)를 본문·이력·보관 상태를 보존한 채 일괄 변경합니다."""
+        target = normalize_category(category)
+        if target and target.split('/')[0] == '미분류':
+            raise ValueError('"미분류"는 최상위 폴더 이름으로 쓸 수 없습니다.')
+        changed = []
+        ids = list(dict.fromkeys(nid for nid in note_ids if isinstance(nid, str) and nid))
+        if not ids:
+            return changed
+        with self.db:
+            for nid in ids:
+                row = self.db.execute(
+                    "SELECT COALESCE(m.category,''), COALESCE(m.archived,0) "
+                    "FROM notes n LEFT JOIN note_meta m ON m.note_id=n.id WHERE n.id=?",
+                    (nid,),
+                ).fetchone()
+                if row is None or row[0] == target:
+                    continue
+                self.db.execute('INSERT OR REPLACE INTO note_meta VALUES(?,?,?)', (nid, target, row[1]))
+                changed.append(nid)
+        return changed
+
+    def rename_note_category(self, old_category, new_category, archived=False):
+        """지정한 폴더와 모든 하위 폴더의 노트 분류를 새 접두사로 일괄 변경합니다."""
+        old = normalize_category(old_category)
+        new = normalize_category(new_category)
+        if not old or not new or old == new:
+            return []
+        if new.split('/')[0] == '미분류':
+            raise ValueError('"미분류"는 최상위 폴더 이름으로 쓸 수 없습니다.')
+        prefix = old + '/'
+        rows = self.db.execute(
+            "SELECT n.id, COALESCE(m.category,''), COALESCE(m.archived,0) "
+            "FROM notes n LEFT JOIN note_meta m ON m.note_id=n.id "
+            "WHERE COALESCE(m.archived,0)=? AND (COALESCE(m.category,'')=? OR COALESCE(m.category,'') LIKE ?)",
+            (int(archived), old, prefix + '%'),
+        ).fetchall()
+        changed = []
+        with self.db:
+            for nid, cat, arch in rows:
+                updated = new if cat == old else new + cat[len(old):]
+                if updated != cat:
+                    self.db.execute('INSERT OR REPLACE INTO note_meta VALUES(?,?,?)', (nid, updated, arch))
+                    changed.append(nid)
+        return changed
+
+    def archive_notes(self, note_ids, archived=True):
+        """여러 노트의 보관 상태를 본문·분류를 보존한 채 일괄 변경합니다."""
+        ids = list(dict.fromkeys(nid for nid in note_ids if isinstance(nid, str) and nid))
+        changed = []
+        if not ids:
+            return changed
+        flag = int(bool(archived))
+        with self.db:
+            for nid in ids:
+                row = self.db.execute(
+                    "SELECT COALESCE(m.category,''), COALESCE(m.archived,0) "
+                    "FROM notes n LEFT JOIN note_meta m ON m.note_id=n.id WHERE n.id=?",
+                    (nid,),
+                ).fetchone()
+                if row is None or row[1] == flag:
+                    continue
+                self.db.execute('INSERT OR REPLACE INTO note_meta VALUES(?,?,?)', (nid, row[0], flag))
+                changed.append(nid)
+        return changed
 
     def note_categories(self):
         """보관되지 않은 노트에 사용 중인 분류 목록만 중복 없이 조회합니다."""
@@ -354,6 +436,55 @@ def searchable_tags(result):
 
 def normalize_category(category):
     return '/'.join(p.strip() for p in str(category).replace('\\','/').split('/') if p.strip() and p.strip() not in ('.','..'))
+
+_NOTE_SEARCH_SKIP_KEYS = frozenset({'schema', 'ui', 'source', '_studio_category', '_studio_image_transfers'})
+
+def note_searchable_text(title, body, category=''):
+    """노트 검색용 텍스트를 생성합니다. JSON 키·내부 메타 키를 제외하고 사용자 본문·필드 값만 수집합니다."""
+    parts = [str(title or ''), str(category or '')]
+    doc = body
+    if isinstance(body, str):
+        try:
+            doc = json.loads(body)
+        except ValueError:
+            parts.append(body)
+            doc = None
+
+    def collect(value):
+        if isinstance(value, str):
+            if value:
+                parts.append(value)
+        elif isinstance(value, bool) or value is None:
+            return
+        elif isinstance(value, (int, float)):
+            parts.append(str(value))
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+        elif isinstance(value, dict):
+            for v in value.values():
+                collect(v)
+
+    if isinstance(doc, dict):
+        for key, value in doc.items():
+            if key in _NOTE_SEARCH_SKIP_KEYS:
+                continue
+            if key == 'loras' and isinstance(value, list):
+                for item in value:
+                    if isinstance(item, dict) and isinstance(item.get('name'), str) and item['name']:
+                        parts.append(item['name'])
+                continue
+            if key == 'params' and isinstance(value, list):
+                for item in value:
+                    if isinstance(item, dict):
+                        for field in ('label', 'hint', 'widget', 'node', 'value'):
+                            if field in item:
+                                collect(item[field])
+                continue
+            collect(value)
+    elif doc is not None:
+        collect(doc)
+    return '\n'.join(parts).casefold()
 
 def validate_note(doc):
     if not isinstance(doc,dict):raise ValueError('노트는 JSON 객체여야 합니다.')
