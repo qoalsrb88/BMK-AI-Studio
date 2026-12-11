@@ -43,6 +43,6 @@ NVIDIA판은 CUDA torch 환경에서 별도 BMK_BUILD_FOLDER를 지정하고 파
 
 ## 이전 개발 코드
 
-0.9.11까지의 비공개 로그인·서명 설치 흐름과 설치/서명 빌더는 개발 참고용으로 보존합니다. legacy_update_dialog.py와 관련 검사에서만 이전 화면을 사용하며, 공개 앱은 이 화면과 설치 작업자를 호출하지 않습니다. 이 코드가 남아 있다는 사실은 실제 서명·자동 설치 검증 완료를 뜻하지 않습니다. 기록은 DISTRIBUTION_PROGRESS.md와 UPDATE_LOGIN_SETUP.md에 있습니다.
+0.9.11까지의 비공개 로그인·서명 설치 흐름과 설치/서명 빌더 코드는 0.9.18 이후 소스에서 제거했습니다(과거 코드는 Git 이력과 `archive/checkpoint-20260914-141509` 태그에 보관). 관련 이력은 `DISTRIBUTION_PROGRESS.md`에 남아 있으며, 공개 앱은 로그인 없는 Release 조회와 수동 ZIP 실행만 사용합니다.
 
 Qt 가상 키보드·PDF 플러그인과 ONNX Runtime 예제 모델은 빌드 hook에서 제외합니다. 외부 라이브러리는 자체 라이선스를 유지합니다. DEPENDENCY_SOURCES.md의 런타임 버전과 소스 해시를 실제 빌드와 맞추세요.

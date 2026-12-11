@@ -9,7 +9,6 @@ from PySide6.QtCore import QTimer
 from PySide6.QtNetwork import QTcpServer,QHostAddress
 from PySide6.QtWidgets import QApplication
 from bmk_studio import update_dialog
-from bmk_studio.update_credentials import LoginStore
 app=QApplication([])
 server=QTcpServer();assert server.listen(QHostAddress.SpecialAddress.LocalHost,0)
 update_dialog.API_URL=f'http://127.0.0.1:{server.serverPort()}/releases'
@@ -29,8 +28,7 @@ def wait(test):
     end=time.monotonic()+5
     while not test() and time.monotonic()<end:app.processEvents();time.sleep(.005)
     assert test()
-with patch.object(LoginStore,'load',side_effect=AssertionError('Public updates must not load credentials')):
-    dialog=update_dialog.UpdateDialog()
+dialog=update_dialog.UpdateDialog()
 dialog.show()
 responses.append((404,b'{}'));dialog.check.click();wait(lambda:dialog.reply is None)
 assert '확인하지 못했습니다' in dialog.status.text() and dialog.check.isEnabled()
