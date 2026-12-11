@@ -86,9 +86,10 @@ def main():
         shutil.copy2(ROOT/source,bundle/target)
     shutil.copytree(ROOT/'docs/licenses',bundle/'licenses')
     import torch
+    import PySide6
     from PySide6.QtCore import qVersion
     info={'version':__version__,'source_commit':revision,'source_dirty':dirty,'python':sys.version.split()[0],
-          'qt':qVersion(),'torch':torch.__version__,'cuda':torch.version.cuda,'signed':False,
+          'qt':qVersion(),'pyside':PySide6.__version__,'torch':torch.__version__,'cuda':torch.version.cuda,'signed':False,
           'model_weights_included':False,'repository':'https://github.com/qoalsrb88/BMK-AI-Studio','distribution':'public-zip'}
     (bundle/'build-info.json').write_text(json.dumps(info,indent=2),encoding='utf-8')
     print(bundle/'BMK-AI-Studio.exe',flush=True)

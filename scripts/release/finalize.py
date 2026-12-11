@@ -24,16 +24,31 @@ from release.common import (  # noqa: E402
 )
 
 
-def _detect_qt_versions(qt_version: str | None, pyside_version: str | None) -> tuple[str, str]:
-    if qt_version and pyside_version:
-        return qt_version, pyside_version
-    try:
-        import PySide6
-        from PySide6.QtCore import qVersion
+def _resolve_runtime_versions(
+    manifests: dict[str, dict],
+    qt_version: str | None,
+    pyside_version: str | None,
+) -> tuple[str, str]:
+    """배포 후보 manifest의 build.qt / build.pyside를 기준으로 소스 아카이브 버전을 확정·대조합니다."""
+    build_qts = {m.get('build', {}).get('qt') for m in manifests.values() if m.get('build', {}).get('qt')}
+    build_pysides = {m.get('build', {}).get('pyside') for m in manifests.values() if m.get('build', {}).get('pyside')}
+    if len(build_qts) > 1:
+        raise RuntimeError(f'CPU/NVIDIA 배포 후보의 Qt 버전이 서로 다릅니다: {sorted(build_qts)}')
+    if len(build_pysides) > 1:
+        raise RuntimeError(f'CPU/NVIDIA 배포 후보의 PySide6 버전이 서로 다릅니다: {sorted(build_pysides)}')
 
-        return qt_version or qVersion(), pyside_version or PySide6.__version__
-    except ImportError as exc:
-        raise ValueError('PySide6가 설치되지 않은 환경에서는 --qt-version과 --pyside-version을 지정하세요.') from exc
+    manifest_qt = next(iter(build_qts), None)
+    manifest_pyside = next(iter(build_pysides), None)
+    if qt_version and manifest_qt and qt_version != manifest_qt:
+        raise RuntimeError(f'지정한 --qt-version({qt_version})이 배포 빌드({manifest_qt})와 다릅니다.')
+    if pyside_version and manifest_pyside and pyside_version != manifest_pyside:
+        raise RuntimeError(f'지정한 --pyside-version({pyside_version})이 배포 빌드({manifest_pyside})와 다릅니다.')
+
+    resolved_qt = qt_version or manifest_qt
+    resolved_pyside = pyside_version or manifest_pyside
+    if not resolved_qt or not resolved_pyside:
+        raise ValueError('manifest에 qt/pyside 버전이 없으면 --qt-version과 --pyside-version을 지정하세요.')
+    return resolved_qt, resolved_pyside
 
 
 def finalize_release(
@@ -80,18 +95,25 @@ def finalize_release(
     if ci.get('head_sha') != revision or ci.get('conclusion') != 'success':
         raise RuntimeError(f'CI 검증 결과가 일치하지 않습니다: {ci}')
 
-    qt_ver, pyside_ver = _detect_qt_versions(qt_version, pyside_version)
-
-    # 파일 쓰기 전에 릴리스 폴더의 정확한 공개 자산 집합(불명 파일·로그 혼입 차단, 필수 소스 누락 차단)을 검증합니다.
+    # 파일 쓰기 전에 두 후보의 manifest를 먼저 읽어 배포 런타임의 Qt/PySide 버전과 파일 집합을 검증합니다.
     validation_file = folder / 'RELEASE_VALIDATION.json'
     sums_file = folder / 'SHA256SUMS.txt'
     if validation_file.exists() or sums_file.exists():
         raise FileExistsError('기존 RELEASE_VALIDATION.json 또는 SHA256SUMS.txt를 보존합니다.')
 
     expected_core = set()
+    manifests = {}
     for flavor in FLAVORS:
-        expected_core.add(f'BMK-AI-Studio-{ver}-Windows-x64-{flavor}.zip')
-        expected_core.add(f'BMK-AI-Studio-{ver}-Windows-x64-{flavor}.manifest.json')
+        zip_name = f'BMK-AI-Studio-{ver}-Windows-x64-{flavor}.zip'
+        manifest_name = f'BMK-AI-Studio-{ver}-Windows-x64-{flavor}.manifest.json'
+        expected_core.add(zip_name)
+        expected_core.add(manifest_name)
+        manifest_path = folder / manifest_name
+        if not manifest_path.is_file():
+            raise RuntimeError(f'필수 manifest 파일이 누락되었습니다: {manifest_name}')
+        manifests[flavor] = json.loads(manifest_path.read_text(encoding='utf-8'))
+
+    qt_ver, pyside_ver = _resolve_runtime_versions(manifests, qt_version, pyside_version)
     expected_sources = {
         f'qt-everywhere-src-{qt_ver}.tar.xz',
         f'pyside-setup-everywhere-src-{pyside_ver}.tar.xz',
@@ -113,12 +135,13 @@ def finalize_release(
 
     # 후보 result.json, manifest.json, 실제 디스크 ZIP의 커밋·크기·SHA256·CUDA 구성을 3자 대조합니다.
     candidates = {}
+    manifest_exe_hashes = {}
     for flavor in FLAVORS:
         item = json.loads((evidence / flavor / 'result.json').read_text(encoding='utf-8'))
         expected_archive = f'BMK-AI-Studio-{ver}-Windows-x64-{flavor}.zip'
         archive_path = folder / expected_archive
         manifest_path = folder / f'BMK-AI-Studio-{ver}-Windows-x64-{flavor}.manifest.json'
-        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        manifest = manifests[flavor]
         build = manifest.get('build', {})
         if (
             not item.get('passed')
@@ -135,29 +158,37 @@ def finalize_release(
             raise RuntimeError(f'NVIDIA 배포 manifest에 CUDA 정보가 없습니다: {build!r}')
         actual_size = archive_path.stat().st_size
         actual_sha = sha256_file(archive_path)
+        actual_manifest_sha = sha256_file(manifest_path)
+        exe_entry = next((entry for entry in manifest.get('files', []) if entry.get('path') == 'BMK-AI-Studio.exe'), None)
+        if not exe_entry or not exe_entry.get('sha256'):
+            raise RuntimeError(f'{flavor} manifest에 BMK-AI-Studio.exe 해시가 없습니다.')
+        manifest_exe_hashes[flavor.lower()] = exe_entry['sha256']
         if (
             actual_size != item.get('archive_bytes')
             or actual_size != manifest.get('archive_bytes')
             or actual_sha != item.get('archive_sha256')
             or actual_sha != manifest.get('archive_sha256')
+            or item.get('manifest_sha256') != actual_manifest_sha
+            or item.get('exe_sha256') != exe_entry['sha256']
         ):
-            raise RuntimeError(f'{flavor} ZIP 파일이 검증 시점의 크기/SHA256과 일치하지 않습니다: {expected_archive}')
+            raise RuntimeError(f'{flavor} ZIP/manifest/EXE가 검증 시점 해시와 일치하지 않습니다: {expected_archive}')
         candidates[flavor] = item
 
     scan = json.loads((evidence / 'compiled-scan.json').read_text(encoding='utf-8'))
     expected_scan_keys = {flavor.lower() for flavor in FLAVORS}
     if set(scan) != expected_scan_keys:
         raise RuntimeError(f'compiled-scan.json에 모든 배포 구성({sorted(expected_scan_keys)})이 필요합니다: 실제 {sorted(scan)}')
-    if not all(
-        isinstance(item, dict)
-        and isinstance(item.get('app_modules_scanned'), int)
-        and item['app_modules_scanned'] > 0
-        and item.get('private_marker_findings') == 0
-        and item.get('legacy_ui_bundled') is False
-        and item.get('installer_worker_bundled') is False
-        for item in scan.values()
-    ):
-        raise RuntimeError(f'컴파일된 EXE 검사에서 위반 또는 미검사 항목이 발견되었습니다: {scan}')
+    for key, item in scan.items():
+        if not (
+            isinstance(item, dict)
+            and isinstance(item.get('app_modules_scanned'), int)
+            and item['app_modules_scanned'] > 0
+            and item.get('private_marker_findings') == 0
+            and item.get('legacy_ui_bundled') is False
+            and item.get('installer_worker_bundled') is False
+            and item.get('exe_sha256') == manifest_exe_hashes[key]
+        ):
+            raise RuntimeError(f'컴파일된 EXE 검사({key}) 위반 또는 현재 배포 EXE와 해시 불일치: {item}')
 
     report = {
         'version': ver,

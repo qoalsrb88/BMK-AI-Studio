@@ -12,7 +12,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from check_repository import PATTERNS  # noqa: E402
-from release.common import REPO_ROOT, flavor_paths, release_paths  # noqa: E402
+from release.common import REPO_ROOT, flavor_paths, release_paths, sha256_file  # noqa: E402
 
 FORBIDDEN_LEGACY_MODULES = frozenset({
     'bmk_studio.legacy_update_dialog',
@@ -70,6 +70,7 @@ def scan_executable(exe_path: Path) -> dict:
         'private_marker_findings': 0,
         'legacy_ui_bundled': legacy,
         'installer_worker_bundled': installer,
+        'exe_sha256': sha256_file(exe_path),
     }
 
 

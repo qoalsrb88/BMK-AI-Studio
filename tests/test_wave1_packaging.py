@@ -158,11 +158,12 @@ class Wave1ReleaseScriptsTests(unittest.TestCase):
         evidence.mkdir()
         (evidence / 'commit.txt').write_text(head + '\n', encoding='utf-8')
 
+        exe_hashes = {}
         for flavor in ('CPU', 'NVIDIA'):
             bundle = root / f'package-{version}-{flavor.lower()}' / 'BMK-AI-Studio'
             bundle.mkdir(parents=True)
             for req in package_release.REQUIRED:
-                (bundle / req).write_text('ok', encoding='utf-8')
+                (bundle / req).write_text(f'ok-{flavor}', encoding='utf-8')
             (bundle / '_internal').mkdir()
             (bundle / '_internal' / 'runtime.dll').write_bytes(b'bin')
             (bundle / 'licenses').mkdir()
@@ -172,14 +173,21 @@ class Wave1ReleaseScriptsTests(unittest.TestCase):
                     'version': version,
                     'source_commit': head,
                     'source_dirty': False,
+                    'qt': '6.11.2',
+                    'pyside': '6.11.2',
                     'cuda': None if flavor == 'CPU' else '13.0',
                 }),
                 encoding='utf-8',
             )
             summary = package_verify.verify_package(version, flavor, root=root)
             self.assertTrue(summary['passed'])
+            portable_exe = root / 'portable' / f'BMK-AI-Studio-{version}-{flavor}' / 'BMK-AI-Studio.exe'
+            self.assertTrue(portable_exe.is_file(), f'포터블 EXE 누락: {portable_exe}')
+
             archive = root / f'release-{version}' / f'BMK-AI-Studio-{version}-Windows-x64-{flavor}.zip'
-            manifest = json.loads(archive.with_suffix('.manifest.json').read_text(encoding='utf-8'))
+            manifest_path = archive.with_suffix('.manifest.json')
+            manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+            exe_hashes[flavor.lower()] = summary['exe_sha256']
             (evidence / flavor / 'result.json').write_text(
                 json.dumps({
                     'passed': True,
@@ -188,6 +196,8 @@ class Wave1ReleaseScriptsTests(unittest.TestCase):
                     'archive': archive.name,
                     'archive_bytes': manifest['archive_bytes'],
                     'archive_sha256': manifest['archive_sha256'],
+                    'manifest_sha256': summary['manifest_sha256'],
+                    'exe_sha256': summary['exe_sha256'],
                 }),
                 encoding='utf-8',
             )
@@ -198,8 +208,8 @@ class Wave1ReleaseScriptsTests(unittest.TestCase):
         )
         (evidence / 'compiled-scan.json').write_text(
             json.dumps({
-                'cpu': {'app_modules_scanned': 10, 'private_marker_findings': 0, 'legacy_ui_bundled': False, 'installer_worker_bundled': False},
-                'nvidia': {'app_modules_scanned': 10, 'private_marker_findings': 0, 'legacy_ui_bundled': False, 'installer_worker_bundled': False},
+                'cpu': {'app_modules_scanned': 10, 'private_marker_findings': 0, 'legacy_ui_bundled': False, 'installer_worker_bundled': False, 'exe_sha256': exe_hashes['cpu']},
+                'nvidia': {'app_modules_scanned': 10, 'private_marker_findings': 0, 'legacy_ui_bundled': False, 'installer_worker_bundled': False, 'exe_sha256': exe_hashes['nvidia']},
             }),
             encoding='utf-8',
         )
@@ -255,17 +265,32 @@ class Wave1ReleaseScriptsTests(unittest.TestCase):
             (bundle / 'licenses').mkdir()
             (bundle / 'licenses' / 'MIT.txt').write_text('MIT', encoding='utf-8')
             (bundle / 'build-info.json').write_text(
-                json.dumps({'version': ver, 'source_commit': sha, 'source_dirty': False, 'cuda': None}),
+                json.dumps({'version': ver, 'source_commit': sha, 'source_dirty': False, 'qt': '6.11.2', 'pyside': '6.11.2', 'cuda': None}),
                 encoding='utf-8',
             )
             # 1차 --package-only → ZIP만 생성
             r1 = package_verify.verify_package(ver, 'CPU', package_only=True, root=root)
             self.assertTrue(r1['package_only'])
             self.assertFalse((root / 'portable' / f'BMK-AI-Studio-{ver}-CPU').exists())
-            # 2차 전체 검증 재실행 → 기존 ZIP·manifest 검증 후 압축 해제 완료
+
+            # 외부 manifest의 build.source_commit만 바뀐 위조 상태는 재개 시 내부 build-info.json 대조에서 거부되어야 함
+            manifest_path = root / f'release-{ver}' / f'BMK-AI-Studio-{ver}-Windows-x64-CPU.manifest.json'
+            orig_manifest = manifest_path.read_text(encoding='utf-8')
+            forged = json.loads(orig_manifest)
+            forged['build']['source_commit'] = '2' * 40
+            manifest_path.write_text(json.dumps(forged), encoding='utf-8')
+            with self.assertRaises(ValueError):
+                package_verify.verify_package(ver, 'CPU', commit='2' * 40, package_only=False, root=root)
+            manifest_path.write_text(orig_manifest, encoding='utf-8')
+            # 직전 실패에서 생성된 포터블 폴더가 있으면 정리 후 정상 재개 검증
+            import shutil
+            shutil.rmtree(root / 'portable' / f'BMK-AI-Studio-{ver}-CPU', ignore_errors=True)
+
+            # 2차 전체 검증 재실행 → 기존 ZIP·manifest 검증 후 압축 해제 완료 + 해시 체인 기록
             r2 = package_verify.verify_package(ver, 'CPU', package_only=False, root=root)
             self.assertTrue(r2['passed'])
-            self.assertTrue((ev / 'CPU' / 'extraction.json').is_file())
+            extraction = json.loads((ev / 'CPU' / 'extraction.json').read_text(encoding='utf-8'))
+            self.assertTrue(extraction['archive_sha256'] and extraction['manifest_sha256'] and extraction['exe_sha256'])
 
     def test_finalize_end_to_end_and_rejects_tampering_or_stray_files(self):
         finalize_mod = _load_module('release_finalize', RELEASE_DIR / 'finalize.py')
@@ -294,17 +319,27 @@ class Wave1ReleaseScriptsTests(unittest.TestCase):
                 )
             scan_file.write_text(json.dumps(full_scan), encoding='utf-8')
 
-            # 3. ZIP이 검증 이후 다른 내용으로 교체되면(SHA256 불일치) 거부
+            # 3. compiled-scan.json의 exe_sha256이 현재 배포 EXE와 다르면(재빌드 후 미재스캔) 거부
+            stale_scan = json.loads(json.dumps(full_scan))
+            stale_scan['nvidia']['exe_sha256'] = '0' * 64
+            scan_file.write_text(json.dumps(stale_scan), encoding='utf-8')
+            with self.assertRaises(RuntimeError):
+                finalize_mod.finalize_release(version, 180, 26, 'review', '리뷰', root=root)
+            scan_file.write_text(json.dumps(full_scan), encoding='utf-8')
+
+            # 4. 지정한 --qt-version이 배포 manifest build.qt와 다르면 거부
+            with self.assertRaises(RuntimeError):
+                finalize_mod.finalize_release(version, 180, 26, 'review', '리뷰', qt_version='6.10.0', root=root)
+
+            # 5. ZIP이 검증 이후 다른 내용으로 교체되면(SHA256 불일치) 거부
             cpu_zip = rel_dir / f'BMK-AI-Studio-{version}-Windows-x64-CPU.zip'
             orig_bytes = cpu_zip.read_bytes()
             cpu_zip.write_bytes(orig_bytes + b'tampered')
             with self.assertRaises(RuntimeError):
-                finalize_mod.finalize_release(
-                    version, 180, 26, 'review', '리뷰', qt_version='6.11.2', pyside_version='6.11.2', root=root,
-                )
+                finalize_mod.finalize_release(version, 180, 26, 'review', '리뷰', root=root)
             cpu_zip.write_bytes(orig_bytes)
 
-            # 4. 정상 상태에서는 8종 자산 확정 및 릴리스 노트 생성 성공
+            # 6. 정상 상태에서는 manifest의 qt/pyside 자동 확정 + 8종 자산·asset-index.json 생성 성공
             out = finalize_mod.finalize_release(
                 version,
                 unit_tests=180,
@@ -314,8 +349,6 @@ class Wave1ReleaseScriptsTests(unittest.TestCase):
                 previous_version='0.9.18',
                 summary_line='테스트 릴리스입니다.',
                 changes_markdown='- 패키징 슬림화 검증',
-                qt_version='6.11.2',
-                pyside_version='6.11.2',
                 root=root,
             )
             self.assertTrue(out['ready'])
@@ -323,6 +356,22 @@ class Wave1ReleaseScriptsTests(unittest.TestCase):
             self.assertEqual(out['assets'], 8)
             self.assertTrue((rel_dir / 'RELEASE_VALIDATION.json').is_file())
             self.assertTrue((rel_dir / 'SHA256SUMS.txt').is_file())
+            index_file = evidence / 'asset-index.json'
+            self.assertTrue(index_file.is_file())
+            indexed_names = {entry['name'] for entry in json.loads(index_file.read_text(encoding='utf-8'))}
+            self.assertEqual(
+                indexed_names,
+                {
+                    f'BMK-AI-Studio-{version}-Windows-x64-CPU.zip',
+                    f'BMK-AI-Studio-{version}-Windows-x64-CPU.manifest.json',
+                    f'BMK-AI-Studio-{version}-Windows-x64-NVIDIA.zip',
+                    f'BMK-AI-Studio-{version}-Windows-x64-NVIDIA.manifest.json',
+                    'qt-everywhere-src-6.11.2.tar.xz',
+                    'pyside-setup-everywhere-src-6.11.2.tar.xz',
+                    'RELEASE_VALIDATION.json',
+                    'SHA256SUMS.txt',
+                },
+            )
             notes = (evidence / 'release-notes.md').read_text(encoding='utf-8')
             self.assertIn('0.9.99 베타', notes)
             self.assertIn('100%·125%·150%', notes)
@@ -332,19 +381,52 @@ class Wave1ReleaseScriptsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='bmk-probe-req-') as tmp:
             root = Path(tmp).resolve()
             ver = '0.9.99'
-            (root / f'release-{ver}').mkdir()
-            manifest_path = root / f'release-{ver}' / f'BMK-AI-Studio-{ver}-Windows-x64-CPU.manifest.json'
+            rel_dir = root / f'release-{ver}'
+            rel_dir.mkdir()
+            zip_path = rel_dir / f'BMK-AI-Studio-{ver}-Windows-x64-CPU.zip'
+            zip_path.write_bytes(b'zip-v1')
+            manifest_path = rel_dir / f'BMK-AI-Studio-{ver}-Windows-x64-CPU.manifest.json'
+            portable_dir = root / 'portable' / f'BMK-AI-Studio-{ver}-CPU'
+            portable_dir.mkdir(parents=True)
+            exe_path = portable_dir / 'BMK-AI-Studio.exe'
+            exe_path.write_bytes(b'exe-v1')
             ev = root / f'validation-{ver}' / 'CPU'
             ev.mkdir(parents=True)
-            (ev / 'extraction.json').write_text('{"passed": true}', encoding='utf-8')
+
+            zip_sha = hashlib.sha256(b'zip-v1').hexdigest()
+            exe_sha = hashlib.sha256(b'exe-v1').hexdigest()
+
+            def write_meta(cuda_val, zip_bytes=b'zip-v1', ext_zip_sha=None):
+                zip_path.write_bytes(zip_bytes)
+                cur_zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+                manifest_path.write_text(
+                    json.dumps({'build': {'cuda': cuda_val}, 'archive_bytes': len(zip_bytes), 'archive_sha256': cur_zip_sha}),
+                    encoding='utf-8',
+                )
+                manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+                (ev / 'extraction.json').write_text(
+                    json.dumps({
+                        'passed': True,
+                        'archive_bytes': len(b'zip-v1'),
+                        'archive_sha256': ext_zip_sha or zip_sha,
+                        'manifest_sha256': manifest_sha,
+                        'exe_sha256': exe_sha,
+                    }),
+                    encoding='utf-8',
+                )
+
+            # 압축 해제 이후 ZIP이 후보 B로 교체된 경우 진단 전에 즉시 거부
+            write_meta(None, zip_bytes=b'zip-v2-replaced', ext_zip_sha=zip_sha)
+            with self.assertRaises(RuntimeError):
+                probe_mod.probe_release(ver, 'CPU', model_dir=root, root=root)
 
             # CPU 후보인데 CUDA 빌드가 기록되어 있으면 즉시 거부
-            manifest_path.write_text(json.dumps({'build': {'cuda': '13.0'}}), encoding='utf-8')
+            write_meta('13.0')
             with self.assertRaises(RuntimeError):
                 probe_mod.probe_release(ver, 'CPU', model_dir=root, root=root)
 
             # 정상 CPU 빌드 manifest에서는 --model 미지정 시 ValueError
-            manifest_path.write_text(json.dumps({'build': {'cuda': None}}), encoding='utf-8')
+            write_meta(None)
             with patch.dict(os.environ, {'BMK_TAGGER_MODEL': ''}, clear=False):
                 with self.assertRaises(ValueError):
                     probe_mod.probe_release(ver, 'CPU', model_dir=None, root=root)

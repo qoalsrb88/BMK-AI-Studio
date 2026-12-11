@@ -13,7 +13,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from probe_bundle import probe  # noqa: E402
-from release.common import REPO_ROOT, flavor_paths  # noqa: E402
+from release.common import REPO_ROOT, flavor_paths, sha256_file  # noqa: E402
 
 
 def probe_release(
@@ -26,11 +26,28 @@ def probe_release(
     paths = flavor_paths(version, flavor, root)
     evidence = paths['flavor_evidence']
     archive = paths['archive_path']
-    report = json.loads(archive.with_suffix('.manifest.json').read_text(encoding='utf-8'))
+    manifest_path = archive.with_suffix('.manifest.json')
+    report = json.loads(manifest_path.read_text(encoding='utf-8'))
 
     extraction = json.loads((evidence / 'extraction.json').read_text(encoding='utf-8'))
     if not extraction.get('passed'):
         raise RuntimeError('ZIP 압축 해제 해시 검증이 먼저 통과해야 합니다.')
+
+    # 압축 해제 시점의 ZIP·manifest·포터블 EXE 해시가 현재 후보와 동일한지 진단 전에 대조합니다.
+    dest = paths['portable_dir']
+    actual_archive_bytes = archive.stat().st_size
+    actual_archive_sha = sha256_file(archive)
+    actual_manifest_sha = sha256_file(manifest_path)
+    actual_exe_sha = sha256_file(dest / 'BMK-AI-Studio.exe')
+    if (
+        actual_archive_bytes != extraction.get('archive_bytes')
+        or actual_archive_bytes != report.get('archive_bytes')
+        or actual_archive_sha != extraction.get('archive_sha256')
+        or actual_archive_sha != report.get('archive_sha256')
+        or actual_manifest_sha != extraction.get('manifest_sha256')
+        or actual_exe_sha != extraction.get('exe_sha256')
+    ):
+        raise RuntimeError('압축 해제 검증 이후 ZIP·manifest 또는 포터블 EXE가 변경되었습니다.')
 
     build = report.get('build', {})
     build_cuda = build.get('cuda')
@@ -46,7 +63,6 @@ def probe_release(
     if not model_path.is_dir():
         raise ValueError(f'WD v3 모델 폴더가 존재하지 않습니다: {model_path}')
 
-    dest = paths['portable_dir']
     probe(dest, evidence / 'isolated')
 
     native = subprocess.run(
@@ -97,8 +113,10 @@ def probe_release(
         'flavor': paths['flavor'],
         'source_commit': report['build']['source_commit'],
         'archive': archive.name,
-        'archive_bytes': report['archive_bytes'],
-        'archive_sha256': report['archive_sha256'],
+        'archive_bytes': actual_archive_bytes,
+        'archive_sha256': actual_archive_sha,
+        'manifest_sha256': actual_manifest_sha,
+        'exe_sha256': actual_exe_sha,
         'extracted_files_verified': report['file_count'],
         'native_passed': True,
         'frozen': True,

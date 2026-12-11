@@ -90,7 +90,23 @@ def verify_package(
         if extracted.stat().st_size != item['bytes'] or digest(extracted) != item['sha256']:
             raise ValueError(f'압축 해제 파일 해시 불일치: {item["path"]}')
 
-    summary = {'passed': True, 'flavor': paths['flavor'], 'files': report['file_count']}
+    # 압축 해제된 build-info.json도 출처 검증하고 외부 manifest의 build 메타데이터와 대조합니다.
+    extracted_build = json.loads((resolved_dest / 'build-info.json').read_text(encoding='utf-8-sig'))
+    _validate_build_info(extracted_build, paths['version'], expected_commit)
+    manifest_build = report.get('build', {})
+    for key in ('version', 'source_commit', 'source_dirty', 'cuda', 'qt', 'pyside'):
+        if extracted_build.get(key) != manifest_build.get(key):
+            raise ValueError(f'압축 해제 build-info.json과 외부 manifest 불일치({key}): {extracted_build.get(key)!r} != {manifest_build.get(key)!r}')
+
+    summary = {
+        'passed': True,
+        'flavor': paths['flavor'],
+        'files': report['file_count'],
+        'archive_bytes': report['archive_bytes'],
+        'archive_sha256': report['archive_sha256'],
+        'manifest_sha256': digest(manifest_path),
+        'exe_sha256': digest(resolved_dest / 'BMK-AI-Studio.exe'),
+    }
     (evidence / 'extraction.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
     print('Extracted hashes passed:', paths['flavor'], report['file_count'], flush=True)
     return summary
