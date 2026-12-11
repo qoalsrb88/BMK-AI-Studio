@@ -69,6 +69,26 @@ class LibraryModel(QAbstractListModel):
         start=len(self.rows);self.beginInsertRows(QModelIndex(),start,start+len(items)-1)
         for offset,item in enumerate(items):item.position=start+offset
         self.rows.extend(items);self.endInsertRows()
+    def set_transient_scope(self,paths,ordered=False):
+        """유사/의미 검색 결과를 갤러리 필터로 적용하고, 필요 시 유사도 순서를 유지합니다."""
+        ordered_list=list(dict.fromkeys(paths))
+        self.transient_paths=set(ordered_list)
+        self.transient_order={p:idx for idx,p in enumerate(ordered_list)} if ordered else None
+        self.proxy.beginFilterChange();self.proxy.endFilterChange()
+        if self.transient_order is not None:
+            if self.proxy.sortColumn()==0:
+                self.proxy.invalidate()
+            else:
+                self.proxy.sort(0,Qt.SortOrder.AscendingOrder)
+        else:
+            self.proxy.set_sort_key(self.proxy.sort_key)
+
+    def clear_transient_scope(self):
+        self.transient_paths=None
+        self.transient_order=None
+        self.proxy.beginFilterChange();self.proxy.endFilterChange()
+        self.proxy.set_sort_key(self.proxy.sort_key)
+
     def remove_paths(self,paths):
         self.beginResetModel();self.rows=[item for item in self.rows if item.path not in paths]
         for i,item in enumerate(self.rows):item.position=i
@@ -100,6 +120,9 @@ class SearchProxy(QSortFilterProxyModel):
         super().__init__(parent);self.words=[];self.accepted=None;self.sort_key='added'
     def set_sort_key(self,key):
         self.sort_key=key or 'added'
+        view=self.parent()
+        if view is not None:
+            view.transient_order=None
         if self.sort_key=='added':
             self.sort(-1)
             return
@@ -110,13 +133,20 @@ class SearchProxy(QSortFilterProxyModel):
     def lessThan(self,left,right):
         rows=self.sourceModel().rows
         a=rows[left.row()];b=rows[right.row()]
+        view=self.parent()
+        order=getattr(view,'transient_order',None)
+        if order is not None:
+            ra=order.get(a.path);rb=order.get(b.path)
+            if ra!=rb:
+                if ra is None:return False
+                if rb is None:return True
+                return ra<rb
         key=self.sort_key
         ta=a.title.casefold();tb=b.title.casefold()
         if key=='name_asc':
             return ta<tb
         if key=='name_desc':
             return ta>tb
-        view=self.parent()
         if key=='rating_desc':
             ra=view.favorite_ratings.get(a.path);rb=view.favorite_ratings.get(b.path)
             ka=(0 if ra is not None else 1,-(ra or 0),ta)
@@ -159,6 +189,7 @@ class LibraryView(QListView):
         self.query='';self.generation=0;self.search_job=None;self.search_jobs=[];self.stopped=False
         self.filters={}
         self.transient_paths=None
+        self.transient_order=None
         from .large_thumbnails import LargeThumbnails
         self.large=LargeThumbnails(self) if database else None
         self.setDragEnabled(True)
@@ -318,6 +349,26 @@ class LibraryView(QListView):
     def resume_search(self):
         self.stopped=False;self.set_query(self.query)
         if self.large:self.large.resume()
+    def set_transient_scope(self,paths,ordered=False):
+        """유사/의미 검색 결과를 갤러리 필터로 적용하고, 필요 시 유사도 순서를 유지합니다."""
+        ordered_list=list(dict.fromkeys(paths))
+        self.transient_paths=set(ordered_list)
+        self.transient_order={p:idx for idx,p in enumerate(ordered_list)} if ordered else None
+        self.proxy.beginFilterChange();self.proxy.endFilterChange()
+        if self.transient_order is not None:
+            if self.proxy.sortColumn()==0:
+                self.proxy.invalidate()
+            else:
+                self.proxy.sort(0,Qt.SortOrder.AscendingOrder)
+        else:
+            self.proxy.set_sort_key(self.proxy.sort_key)
+
+    def clear_transient_scope(self):
+        self.transient_paths=None
+        self.transient_order=None
+        self.proxy.beginFilterChange();self.proxy.endFilterChange()
+        self.proxy.set_sort_key(self.proxy.sort_key)
+
     def remove_paths(self,paths):
         drop=set(paths)
         for p in drop:self.sort_meta.pop(p,None)

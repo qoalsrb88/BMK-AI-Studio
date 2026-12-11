@@ -1162,25 +1162,53 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.tag_busy=True;self.tag_button.setEnabled(False);self.batch_button.setEnabled(False);self.cancel_button.setEnabled(True);self.tag_progress_row.show()
         self.tagger.precision=self.precision.currentData();self.precision.setEnabled(False)
         self.model_path.setEnabled(False);self.batch_size.setEnabled(False)
-        self.tag_progress.setRange(0,len(paths));self.tag_progress.setValue(0);self.job_log.clear()
+        self.tag_progress.setRange(0,max(1,len(paths)));self.tag_progress.setValue(0);self.job_log.clear()
         self.tag_status.setText(f'{len(paths)}개 이미지 · 모델 로딩 / 캐시 확인 중…')
-        job=batch_cls(paths,model,self.tagger,self.store.root,self.batch_size.value());self.batch_job=job;self.jobs.append(job)
+        job=batch_cls(paths,model,self.tagger,self.store.root,self.batch_size.value(),pull_batches=queued);self.batch_job=job;self.jobs.append(job)
         processed=set()
+        def _is_processed(path):
+            if path in processed:return True
+            try:return str(Path(path).resolve()) in processed
+            except OSError:return False
         if queued:
             job.item_ready.connect(lambda payload:processed.add(payload['path']))
             job.item_failed.connect(lambda path,error:processed.add(path))
+            def pull_next_batch(_done_paths,box):
+                try:
+                    remaining=[path for path in self.queue_active if not _is_processed(path)]
+                    processed.clear()
+                    if remaining:
+                        self.tag_queue=remaining+[path for path in self.tag_queue if path not in remaining]
+                    self.queue_active=[]
+                    if (self.closing_requested or not self.queue_running or not self.tag_queue
+                            or not self.model_path.text().strip() or job.isInterruptionRequested()):
+                        if not self.tag_queue or not self.model_path.text().strip():
+                            self.queue_running=False
+                        self.save_queue()
+                        box['paths']=[]
+                    else:
+                        self.queue_active=self.tag_queue[:self.batch_size.value()]
+                        del self.tag_queue[:len(self.queue_active)]
+                        self.save_queue()
+                        box['paths']=list(self.queue_active)
+                finally:
+                    box['event'].set()
+            job.batch_pull.connect(pull_next_batch)
         job.item_ready.connect(self.tags_ready)
         job.item_failed.connect(lambda path,error:self.job_log.appendPlainText(f'실패 · {Path(path).name}: {error}'))
-        job.progress.connect(lambda done,total:self.tag_progress.setValue(done))
+        def on_progress(done,total):
+            self.tag_progress.setMaximum(max(1,total));self.tag_progress.setValue(done)
+        job.progress.connect(on_progress)
         job.summary.connect(self.tags_summary)
         def finished():
             self.jobs.remove(job);self.batch_job=None;self.tag_finished()
             if queued:
-                remaining=[path for path in self.queue_active if path not in processed]
+                remaining=[path for path in self.queue_active if not _is_processed(path)]
                 self.tag_queue=remaining+[path for path in self.tag_queue if path not in remaining];self.queue_active=[]
                 if job.stats.get('cancelled') or job.stats.get('fatal'):self.queue_running=False
+                if not self.tag_queue:self.queue_running=False
                 self.save_queue()
-                if self.queue_running:QTimer.singleShot(0,self.process_queue)
+                if self.queue_running and self.tag_queue:QTimer.singleShot(0,self.process_queue)
             self.schedule_workspace_status()
         job.finished.connect(finished);job.start();self.schedule_workspace_status()
     def tags_ready(self,payload):
@@ -1225,7 +1253,9 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.model_path.setEnabled(True);self.batch_size.setEnabled(True)
     def unload_tagger(self):
         if self.tag_busy:self.statusBar().showMessage('태깅이 끝난 뒤 해제할 수 있습니다.');return
-        if self.tagger.loaded:
+        if hasattr(self.tagger,'unload'):
+            self.tagger.unload()
+        elif self.tagger.loaded:
             import torch
             self.tagger.model.to('cpu');del self.tagger.model;self.tagger.loaded=None
             if torch.cuda.is_available():torch.cuda.empty_cache()

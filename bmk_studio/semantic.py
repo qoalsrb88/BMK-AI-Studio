@@ -1,14 +1,56 @@
 """Local multilingual text embeddings. No image/prompt upload or remote code."""
-import json,hashlib,re
+import json,hashlib,re,threading
+from collections import OrderedDict
 from pathlib import Path
 from contextlib import closing
 import numpy as np
-from .core import connect_db
+from .core import connect_db,has_image_index_meta
 from .model_download import download_file,verify_file,DownloadCancelled
 from .organize import field
 
 REPO='sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2'
 FILES={'onnx/model_quint8_avx2.onnx','tokenizer.json','tokenizer_config.json','config.json'}
+_ENCODER_CACHE=OrderedDict()
+_ENCODER_CACHE_LOCK=threading.Lock()
+_ENCODER_CACHE_MAX=2
+_SQL_CHUNK=400
+
+def _model_stamp(folder):
+    folder=Path(folder).resolve()
+    parts=[]
+    for name in ('install_manifest.json',*sorted(FILES)):
+        st=(folder/name).stat()
+        parts.append((name,st.st_mtime_ns,st.st_size))
+    return str(folder),tuple(parts)
+
+def clear_encoder_cache():
+    """캐시된 의미 검색 ONNX 세션을 모두 해제합니다."""
+    with _ENCODER_CACHE_LOCK:
+        _ENCODER_CACHE.clear()
+
+def get_encoder(folder):
+    """동일 모델 폴더의 ONNX Encoder 세션을 스탬프 검증 후 재사용합니다."""
+    try:
+        cache_key,stamp=_model_stamp(folder)
+    except OSError:
+        return Encoder(folder)
+    with _ENCODER_CACHE_LOCK:
+        entry=_ENCODER_CACHE.get(cache_key)
+        if entry is not None and entry[0]==stamp:
+            _ENCODER_CACHE.move_to_end(cache_key)
+            return entry[1]
+    encoder=Encoder(folder)
+    try:
+        _,stamp_after=_model_stamp(folder)
+    except OSError:
+        return encoder
+    if stamp_after==stamp:
+        with _ENCODER_CACHE_LOCK:
+            _ENCODER_CACHE[cache_key]=(stamp,encoder)
+            _ENCODER_CACHE.move_to_end(cache_key)
+            while len(_ENCODER_CACHE)>_ENCODER_CACHE_MAX:
+                _ENCODER_CACHE.popitem(last=False)
+    return encoder
 
 def manifest():
     from huggingface_hub import HfApi
@@ -51,39 +93,124 @@ class Encoder:
         self.tokenizer=Tokenizer.from_file(str(folder/'tokenizer.json'));self.tokenizer.enable_truncation(max_length=128);self.tokenizer.enable_padding(pad_id=0,pad_token='[PAD]')
         options=ort.SessionOptions();options.intra_op_num_threads=2;options.inter_op_num_threads=1
         self.session=ort.InferenceSession(str(folder/'onnx/model_quint8_avx2.onnx'),sess_options=options,providers=['CPUExecutionProvider'])
+        self._lock=threading.Lock()
     def encode(self,texts):
-        tokens=self.tokenizer.encode_batch(texts);values={'input_ids':np.asarray([t.ids for t in tokens],dtype=np.int64),'attention_mask':np.asarray([t.attention_mask for t in tokens],dtype=np.int64),'token_type_ids':np.asarray([t.type_ids for t in tokens],dtype=np.int64)}
-        embeddings=self.session.run(None,{item.name:values[item.name] for item in self.session.get_inputs()})[0]
+        with self._lock:
+            tokens=self.tokenizer.encode_batch(texts);values={'input_ids':np.asarray([t.ids for t in tokens],dtype=np.int64),'attention_mask':np.asarray([t.attention_mask for t in tokens],dtype=np.int64),'token_type_ids':np.asarray([t.type_ids for t in tokens],dtype=np.int64)}
+            embeddings=self.session.run(None,{item.name:values[item.name] for item in self.session.get_inputs()})[0]
         mask=values['attention_mask'][...,None].astype(np.float32);vectors=(embeddings*mask).sum(axis=1)/np.maximum(mask.sum(axis=1),1)
         return (vectors/np.maximum(np.linalg.norm(vectors,axis=1,keepdims=True),1e-9)).astype(np.float32)
 
+def _bulk_source_texts(db,chunk,source,use_meta):
+    placeholders=','.join('?' for _ in chunk)
+    texts={}
+    if source=='positive':
+        if use_meta:
+            for path,pos,searchable,has_m in db.execute(
+                f'SELECT i.path,m.positive,CASE WHEN m.path IS NULL THEN i.searchable END,m.path IS NOT NULL '
+                f'FROM image_index i '
+                f'LEFT JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                f'WHERE i.path IN ({placeholders})',
+                chunk,
+            ):
+                texts[path]=(pos if has_m else field(searchable,'positive')) or ''
+        else:
+            for path,searchable in db.execute(
+                f'SELECT path,searchable FROM image_index WHERE path IN ({placeholders})',
+                chunk,
+            ):
+                texts[path]=field(searchable,'positive') or ''
+    elif source=='work':
+        for path,draft in db.execute(
+            f'SELECT i.path,a.draft FROM image_index i LEFT JOIN assets a ON a.path=i.path WHERE i.path IN ({placeholders})',
+            chunk,
+        ):
+            texts[path]=draft or ''
+    else:
+        for path,tags in db.execute(
+            f'SELECT i.path,t.text FROM image_index i LEFT JOIN tag_search t ON t.path=i.path AND t.stamp=i.stamp WHERE i.path IN ({placeholders})',
+            chunk,
+        ):
+            texts[path]=tags or ''
+    return texts
+
 def search(database,paths,query,folder,source='positive',limit=100,cancelled=lambda:False,progress=lambda value:None,encoder_factory=Encoder):
     if source not in ('positive','work','tags'):raise ValueError('검색할 텍스트 출처를 선택하세요.')
-    encoder=encoder_factory(folder);query_vector=encoder.encode([query])[0];results=[];skipped=0;batch=[]
+    if cancelled():return {'matches':[],'skipped':0,'cancelled':True,'source':source}
+    encoder=get_encoder(folder) if encoder_factory is Encoder else encoder_factory(folder)
+    query_vector=np.asarray(encoder.encode([query])[0],dtype=np.float32)
+    matched_paths=[];matched_vectors=[];skipped=0;batch=[];pending_by_key={}
+    total=len(paths);done=0
     with closing(connect_db(database,wal=False)) as db:
+        use_meta=has_image_index_meta(db)
         def consume():
             nonlocal batch
             if not batch:return
-            vectors=encoder.encode([item[2] for item in batch])
-            with db:
-                for (path,signature,text),vector in zip(batch,vectors):
+            unique_order=[];unique_texts=[]
+            seen_keys=set()
+            for item in batch:
+                key=(item[0],item[1])
+                if key not in seen_keys and key not in pending_by_key:
+                    seen_keys.add(key);unique_order.append(item);unique_texts.append(item[2])
+            if unique_texts:
+                vectors=np.asarray(encoder.encode(unique_texts),dtype=np.float32)
+                rows_to_store=[]
+                for (path,signature,_text),vector in zip(unique_order,vectors):
                     if cancelled():break
-                    db.execute('INSERT OR REPLACE INTO semantic_vectors VALUES(?,?,?,?,?)',(path,source,signature,encoder.key,vector.tobytes()))
-                    results.append((float(vector@query_vector),path))
+                    vec=np.asarray(vector,dtype=np.float32)
+                    rows_to_store.append((path,source,signature,encoder.key,vec.tobytes()))
+                    pending_by_key[(path,signature)]=vec
+                if rows_to_store:
+                    with db:
+                        db.executemany('INSERT OR REPLACE INTO semantic_vectors VALUES(?,?,?,?,?)',rows_to_store)
+            for path,signature,_text in batch:
+                if cancelled():break
+                vec=pending_by_key.get((path,signature))
+                if vec is not None:
+                    matched_paths.append(path);matched_vectors.append(vec)
             batch=[]
-        for n,path in enumerate(paths):
+        for offset in range(0,total,_SQL_CHUNK):
             if cancelled():break
-            row=db.execute('SELECT i.searchable,a.draft,t.text FROM image_index i LEFT JOIN assets a ON a.path=i.path LEFT JOIN tag_search t ON t.path=i.path AND t.stamp=i.stamp WHERE i.path=?',(path,)).fetchone()
-            if not row:skipped+=1;continue
-            text=field(row[0],'positive') if source=='positive' else (row[1] if source=='work' else row[2]);text=(text or '').strip()
-            if not text:skipped+=1;continue
-            signature=hashlib.sha256(text.encode()).hexdigest();cached=db.execute('SELECT vector FROM semantic_vectors WHERE path=? AND source=? AND signature=? AND model=?',(path,source,signature,encoder.key)).fetchone()
-            if cached:
-                vector=np.frombuffer(cached[0],dtype=np.float32)
-                if vector.shape==query_vector.shape and np.isfinite(vector).all():results.append((float(vector@query_vector),path))
-                else:batch.append((path,signature,text))
-            else:batch.append((path,signature,text))
-            if len(batch)>=8:consume()
-            progress((n+1,len(paths),'텍스트 의미 색인 / 검색'))
+            chunk=paths[offset:offset+_SQL_CHUNK]
+            unique_chunk=list(dict.fromkeys(chunk))
+            texts=_bulk_source_texts(db,unique_chunk,source,use_meta)
+            placeholders=','.join('?' for _ in unique_chunk)
+            cached_map={}
+            for c_path,c_sig,c_blob in db.execute(
+                f'SELECT path,signature,vector FROM semantic_vectors WHERE source=? AND model=? AND path IN ({placeholders})',
+                (source,encoder.key,*unique_chunk),
+            ):
+                cached_map[c_path]=(c_sig,c_blob)
+            for path in chunk:
+                if cancelled():break
+                done+=1
+                raw_text=texts.get(path)
+                if raw_text is None:
+                    skipped+=1;progress((done,total,'텍스트 의미 색인 / 검색'));continue
+                text=raw_text.strip()
+                if not text:
+                    skipped+=1;progress((done,total,'텍스트 의미 색인 / 검색'));continue
+                signature=hashlib.sha256(text.encode()).hexdigest()
+                in_mem=pending_by_key.get((path,signature))
+                if in_mem is not None:
+                    matched_paths.append(path);matched_vectors.append(in_mem)
+                else:
+                    cached=cached_map.get(path)
+                    if cached is not None and cached[0]==signature:
+                        vector=np.frombuffer(cached[1],dtype=np.float32)
+                        if vector.shape==query_vector.shape and np.isfinite(vector).all():
+                            matched_paths.append(path);matched_vectors.append(vector)
+                        else:
+                            batch.append((path,signature,text))
+                    else:
+                        batch.append((path,signature,text))
+                if len(batch)>=8:consume()
+                progress((done,total,'텍스트 의미 색인 / 검색'))
         if not cancelled():consume()
-    return {'matches':sorted(results,reverse=True)[:limit],'skipped':skipped,'cancelled':cancelled(),'source':source}
+    if matched_vectors:
+        matrix=np.vstack(matched_vectors).astype(np.float32,copy=False)
+        scores=(matrix@query_vector).tolist()
+        matches=sorted(zip(scores,matched_paths),reverse=True)[:limit]
+    else:
+        matches=[]
+    return {'matches':matches,'skipped':skipped,'cancelled':cancelled(),'source':source}
