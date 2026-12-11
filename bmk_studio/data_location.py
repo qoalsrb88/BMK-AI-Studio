@@ -83,7 +83,7 @@ def rewrite_database(path,remap):
     with closing(sqlite3.connect(path)) as db:
         tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         with db:
-            for table in ('assets','image_index','tag_runs','tag_search','library_hidden','source_identity','favorites','collection_items','visual_signatures','semantic_vectors','large_thumbnails'):
+            for table in ('assets','image_index','image_index_meta','tag_runs','tag_search','library_hidden','source_identity','favorites','collection_items','visual_signatures','semantic_vectors','large_thumbnails'):
                 if table not in tables:continue
                 for old, in db.execute(f'SELECT DISTINCT path FROM {table}').fetchall():
                     new=remap(old)

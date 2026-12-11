@@ -4,7 +4,7 @@
 `library.sqlite3`의 `PRAGMA user_version` 마이그레이션 기반을 제공합니다.
 """
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 ORGANIZE_SCHEMA = '''
 CREATE TABLE IF NOT EXISTS favorites(path TEXT PRIMARY KEY, rating INTEGER NOT NULL DEFAULT 0);
@@ -43,6 +43,70 @@ CREATE INDEX IF NOT EXISTS idx_note_meta_archived_category ON note_meta(archived
 CREATE INDEX IF NOT EXISTS idx_large_thumbnails_used ON large_thumbnails(used);
 CREATE INDEX IF NOT EXISTS idx_collection_items_path ON collection_items(path);
 CREATE INDEX IF NOT EXISTS idx_note_sync_path ON note_sync(path);
+CREATE INDEX IF NOT EXISTS idx_image_index_path_stamp ON image_index(path, stamp);
 '''
 
-ALL_SCHEMA = ORGANIZE_SCHEMA + DISCOVERY_SCHEMA + CORE_SCHEMA + INDEX_SCHEMA
+SEARCH_SCHEMA = '''
+CREATE TABLE IF NOT EXISTS image_index_meta(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL UNIQUE,
+    stamp TEXT,
+    filename TEXT NOT NULL DEFAULT '',
+    positive TEXT NOT NULL DEFAULT '',
+    negative TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    models TEXT NOT NULL DEFAULT '',
+    pixels INTEGER NOT NULL DEFAULT 0,
+    aspect TEXT NOT NULL DEFAULT 'unknown',
+    generated_date TEXT NOT NULL DEFAULT '',
+    mtime_ns INTEGER,
+    has_full_fts INTEGER NOT NULL DEFAULT 1,
+    fts_dirty INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_image_index_meta_generated ON image_index_meta(generated_date);
+CREATE INDEX IF NOT EXISTS idx_image_index_meta_pixels ON image_index_meta(pixels);
+CREATE INDEX IF NOT EXISTS idx_image_index_meta_aspect ON image_index_meta(aspect);
+CREATE INDEX IF NOT EXISTS idx_image_index_meta_mtime ON image_index_meta(mtime_ns);
+CREATE INDEX IF NOT EXISTS idx_image_index_meta_dirty ON image_index_meta(fts_dirty) WHERE fts_dirty <> 0;
+CREATE INDEX IF NOT EXISTS idx_image_index_meta_partial ON image_index_meta(has_full_fts) WHERE has_full_fts = 0;
+CREATE VIRTUAL TABLE IF NOT EXISTS image_fts USING fts5(
+    filename,
+    positive,
+    negative,
+    source,
+    models,
+    work,
+    tags,
+    extra,
+    tokenize='trigram case_sensitive 1'
+);
+CREATE TRIGGER IF NOT EXISTS trg_assets_ai AFTER INSERT ON assets BEGIN
+    UPDATE image_index_meta SET fts_dirty = 1 WHERE path = NEW.path;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_assets_au AFTER UPDATE OF draft, negative, memo ON assets BEGIN
+    UPDATE image_index_meta SET fts_dirty = 1 WHERE path = NEW.path;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_assets_ad AFTER DELETE ON assets BEGIN
+    UPDATE image_index_meta SET fts_dirty = 1 WHERE path = OLD.path;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_tag_search_ai AFTER INSERT ON tag_search BEGIN
+    UPDATE image_index_meta SET fts_dirty = 1 WHERE path = NEW.path;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_tag_search_au AFTER UPDATE OF stamp, text ON tag_search BEGIN
+    UPDATE image_index_meta SET fts_dirty = 1 WHERE path = NEW.path;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_tag_search_ad AFTER DELETE ON tag_search BEGIN
+    UPDATE image_index_meta SET fts_dirty = 1 WHERE path = OLD.path;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_image_index_au AFTER UPDATE OF stamp, searchable ON image_index BEGIN
+    DELETE FROM image_index_meta WHERE path = OLD.path;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_image_index_ad AFTER DELETE ON image_index BEGIN
+    DELETE FROM image_index_meta WHERE path = OLD.path;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_image_index_meta_ad AFTER DELETE ON image_index_meta BEGIN
+    DELETE FROM image_fts WHERE rowid = OLD.id;
+END;
+'''
+
+ALL_SCHEMA = ORGANIZE_SCHEMA + DISCOVERY_SCHEMA + CORE_SCHEMA + INDEX_SCHEMA + SEARCH_SCHEMA

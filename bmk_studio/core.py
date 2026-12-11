@@ -51,10 +51,23 @@ def load_image(path):
     with Image.open(path) as im:
         return ImageOps.exif_transpose(im).convert('RGBA')
 
+def _oriented_size(size, exif):
+    """EXIF Orientation 태그(274)만으로 픽셀 디코딩 없이 회전 후 (width, height)를 계산합니다."""
+    w, h = size
+    orientation = exif.get(274, 1) if exif else 1
+    return (h, w) if orientation in (5, 6, 7, 8) else (w, h)
+
+
 def inspect_image(path):
-    from PIL import Image, ImageOps, ExifTags
+    from PIL import Image, ExifTags, UnidentifiedImageError
     from .metadata import details
-    from .vendor.bmk_prompt_from_image import _read_metadata, extract_prompts, _decode_user_comment
+    from .vendor.bmk_prompt_from_image import (
+        _get_exif_no_decode,
+        _png_has_trailing_metadata,
+        _read_metadata_from_image,
+        extract_prompts,
+        _decode_user_comment,
+    )
     path = Path(path).resolve()
     if path.suffix.lower()=='.exr':
         import OpenEXR
@@ -62,23 +75,27 @@ def inspect_image(path):
             info=file.header();lo,hi=info['dataWindow'];size=[int(hi[0]-lo[0]+1),int(hi[1]-lo[1]+1)]
             raw={key:str(value) for key,value in info.items() if key!='channels'}
         return {'path':str(path),'size':size,'positive':'','negative':'','source':'EXR · 선형 sRGB 가정의 SDR 미리보기. 편집 탭에서 색상 해석을 지정하세요.','raw':raw,'characters':[],'candidates':[],**details({})}
-    raw = _read_metadata(path)
-    with Image.open(path) as im:
-        size = ImageOps.exif_transpose(im).size
-        exif = im.getexif()
-        fields = {ExifTags.TAGS.get(k, str(k)): v for k, v in exif.items()}
-        try:
-            fields.update({ExifTags.TAGS.get(k, str(k)): v for k, v in exif.get_ifd(34665).items()})
-        except (KeyError, TypeError):
-            pass
-        if fields:
-            raw['EXIF'] = fields
-        user_comment = fields.get('UserComment')
-        if isinstance(user_comment, bytes): user_comment = _decode_user_comment(user_comment)
-        if isinstance(user_comment, str) and user_comment.strip(): raw.setdefault('UserComment', user_comment)
-        for key in ('Description', 'Comment', 'XML:com.adobe.xmp', 'xmp'):
-            if key in im.info and key not in raw:
-                raw[key] = im.info[key]
+    try:
+        with Image.open(path) as im:
+            png_trailing = _png_has_trailing_metadata(im) if im.format == 'PNG' else False
+            exif = _get_exif_no_decode(im, png_trailing=png_trailing)
+            size = _oriented_size(im.size, exif)
+            raw = _read_metadata_from_image(im, exif=exif, png_trailing=png_trailing)
+            fields = {ExifTags.TAGS.get(k, str(k)): v for k, v in exif.items()}
+            try:
+                fields.update({ExifTags.TAGS.get(k, str(k)): v for k, v in exif.get_ifd(34665).items()})
+            except (KeyError, TypeError):
+                pass
+            if fields:
+                raw['EXIF'] = fields
+            user_comment = fields.get('UserComment')
+            if isinstance(user_comment, bytes): user_comment = _decode_user_comment(user_comment)
+            if isinstance(user_comment, str) and user_comment.strip(): raw.setdefault('UserComment', user_comment)
+            for key in ('Description', 'Comment', 'XML:com.adobe.xmp', 'xmp'):
+                if key in im.info and key not in raw:
+                    raw[key] = im.info[key]
+    except UnidentifiedImageError as exc:
+        raise ValueError(f'읽을 수 없는 이미지 형식: {path}') from exc
     parsed = details(raw)
     positive, negative, source = extract_prompts(raw, include_char_captions=False, apply_prefix_suffix=False)
     if not positive:
@@ -131,12 +148,14 @@ class Store:
         self.db.executescript(ALL_SCHEMA)
         version = self.db.execute('PRAGMA user_version').fetchone()[0]
         if version < SCHEMA_VERSION:
+            self.backfill_image_index_meta()
             self.db.execute(f'PRAGMA user_version = {int(SCHEMA_VERSION)}')
         self._note_search_cache = {}
 
     def save_asset(self, path, metadata, draft, negative, memo):
-        self.db.execute('INSERT OR REPLACE INTO assets VALUES(?,?,?,?,?)', (str(path), json_text(metadata), draft, negative, memo))
-        self.db.commit()
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO assets VALUES(?,?,?,?,?)', (str(path), json_text(metadata), draft, negative, memo))
+            sync_image_fts_extras(self.db, path)
 
     def state(self,key,value=None):
         if value is not None:
@@ -389,8 +408,41 @@ class Store:
         return json.loads(row[0]) if row else None
 
     def index_image(self, path, stamp, searchable, thumbnail):
-        self.db.execute('INSERT OR REPLACE INTO image_index VALUES(?,?,?,?)', (str(path), stamp, searchable, thumbnail))
-        self.db.commit()
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO image_index VALUES(?,?,?,?)', (str(path), stamp, searchable, thumbnail))
+            sync_image_index_meta(self.db, path, stamp, searchable)
+
+    def backfill_image_index_meta(self):
+        """기존 image_index 행의 파생 검색 컬럼(image_index_meta)과 FTS5(image_fts)를 백필·정합화합니다."""
+        if not has_image_index_meta(self.db):
+            return 0
+        rows = self.db.execute(
+            'SELECT i.path, i.stamp, i.searchable '
+            'FROM image_index i '
+            'LEFT JOIN image_index_meta m ON m.path = i.path AND m.stamp IS i.stamp '
+            'WHERE m.path IS NULL OR m.fts_dirty <> 0'
+        ).fetchall()
+        has_orphans = self.db.execute(
+            'SELECT 1 FROM image_index_meta WHERE path NOT IN (SELECT path FROM image_index) LIMIT 1'
+        ).fetchone() is not None
+        if not rows and not has_orphans:
+            return 0
+        assets_map = {}
+        tags_map = {}
+        if rows:
+            for p, draft, neg, memo in self.db.execute('SELECT path, draft, negative, memo FROM assets'):
+                assets_map[p] = '\n'.join(v or '' for v in (draft, neg, memo)).casefold()
+            for p, st, txt in self.db.execute('SELECT path, stamp, text FROM tag_search'):
+                tags_map[p] = (st, (txt or '').casefold())
+        with self.db:
+            if has_orphans:
+                self.db.execute('DELETE FROM image_index_meta WHERE path NOT IN (SELECT path FROM image_index)')
+            for p, stamp, searchable in rows:
+                work = assets_map.get(p, '')
+                t_entry = tags_map.get(p)
+                tags = t_entry[1] if (t_entry is not None and t_entry[0] == stamp) else ''
+                sync_image_index_meta(self.db, p, stamp, searchable, work=work, tags=tags)
+        return len(rows)
 
     def indexed_images(self):
         return self.db.execute('SELECT path,stamp,searchable,thumbnail FROM image_index WHERE path NOT IN (SELECT path FROM library_hidden) ORDER BY rowid DESC').fetchall()
@@ -423,6 +475,7 @@ class Store:
                 try:text=searchable_tags(json.loads(scores))
                 except (ValueError,TypeError,AttributeError):continue
                 self.db.execute('INSERT OR IGNORE INTO tag_search VALUES(?,?,?)',(path,stamp,text))
+                sync_image_fts_extras(self.db, path)
         return len(seen)
 
     def record_tag_run(self, path, model_signature, stamp, key, result):
@@ -430,6 +483,7 @@ class Store:
             self.db.execute('INSERT OR REPLACE INTO tags VALUES(?,?)', (key,json_text(result)))
             self.db.execute('INSERT OR REPLACE INTO tag_runs VALUES(?,?,?,?)', (str(path),model_signature,stamp,key))
             self.db.execute('INSERT OR REPLACE INTO tag_search VALUES(?,?,?)',(str(path),stamp,searchable_tags(result)))
+            sync_image_fts_extras(self.db, path)
 
     def saved_tags(self, path, model_signature, stamp):
         row=self.db.execute('SELECT t.scores FROM tag_runs r JOIN tags t ON t.cache_key=r.cache_key '
@@ -440,6 +494,166 @@ class Store:
 def file_stamp(path):
     st=Path(path).stat()
     return f'{st.st_mtime_ns}:{st.st_size}'
+
+FTS_MAX_EXTRA_CHARS = 16384
+_FTS_COLUMNS = frozenset({'filename', 'positive', 'negative', 'source', 'models', 'work', 'tags', 'extra'})
+
+
+def parse_stamp_mtime_ns(stamp):
+    """stamp 문자열('mtime_ns:size')에서 mtime_ns 정수를 추출하고, 파싱 불가 시 None을 반환합니다."""
+    if not isinstance(stamp, str) or ':' not in stamp:
+        return None
+    try:
+        return int(stamp.split(':', 1)[0])
+    except ValueError:
+        return None
+
+
+def has_image_index_meta(db):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='image_index_meta'"
+    ).fetchone() is not None
+
+
+def has_image_fts(db):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='image_fts'"
+    ).fetchone() is not None
+
+
+def fts_match_query(words, column=None):
+    """FTS5 trigram용 안전 MATCH 쿼리를 생성합니다(3글자 이상 토큰만 사용, NUL 문자 제외)."""
+    col_expr = None
+    if isinstance(column, (tuple, list, set, frozenset)):
+        cols = [c for c in column if c in _FTS_COLUMNS]
+        if len(cols) != len(column) or not cols:
+            raise ValueError(f'알 수 없는 FTS 컬럼: {column}')
+        col_expr = '{' + ' '.join(cols) + '}'
+    elif column is not None:
+        if column not in _FTS_COLUMNS:
+            raise ValueError(f'알 수 없는 FTS 컬럼: {column}')
+        col_expr = column
+    terms = []
+    for word in words:
+        if not isinstance(word, str) or len(word) < 3 or '\x00' in word:
+            continue
+        escaped = '"' + word.replace('"', '""') + '"'
+        terms.append(f'{col_expr} : {escaped}' if col_expr else escaped)
+    return ' AND '.join(terms)
+
+
+def extract_index_meta(path, stamp, searchable):
+    """image_index 행에서 JSON 1회 파싱으로 파생 검색 컬럼·FTS5 필드를 추출합니다."""
+    from .discovery import generated_date
+    from .organize import field, metadata_record
+
+    record = metadata_record(searchable)
+    filename = str(path).replace('\\', '/').rsplit('/', 1)[-1].casefold()
+    positive = field(record, 'positive')
+    negative = field(record, 'negative')
+    source = field(record, 'source')
+    models = field(record, 'models')
+    raw_pixels = field(record, 'pixels')
+    pixels = int(raw_pixels) if isinstance(raw_pixels, (int, float)) and raw_pixels > 0 else 0
+    aspect = field(record, 'aspect')
+    gen_date = generated_date(record) or ''
+    mtime_ns = parse_stamp_mtime_ns(stamp)
+    searchable_cf = (searchable or '').casefold() if isinstance(searchable, str) else ''
+    has_full_fts = 1 if len(searchable_cf) <= FTS_MAX_EXTRA_CHARS else 0
+    extra = searchable_cf if has_full_fts else ''
+    return {
+        'filename': filename,
+        'positive': positive,
+        'negative': negative,
+        'source': source,
+        'models': models,
+        'pixels': pixels,
+        'aspect': aspect,
+        'generated_date': gen_date,
+        'mtime_ns': mtime_ns,
+        'has_full_fts': has_full_fts,
+        'extra': extra,
+    }
+
+
+def _load_fts_extras(db, path, stamp):
+    asset_row = db.execute(
+        'SELECT draft, negative, memo FROM assets WHERE path=?', (path,)
+    ).fetchone()
+    work = '\n'.join(v or '' for v in asset_row).casefold() if asset_row else ''
+    if stamp is None:
+        tag_row = None
+    else:
+        tag_row = db.execute(
+            'SELECT text FROM tag_search WHERE path=? AND stamp=?', (path, stamp)
+        ).fetchone()
+    tags = (tag_row[0] or '').casefold() if tag_row else ''
+    return work, tags
+
+
+def sync_image_index_meta(db, path, stamp, searchable, *, work=None, tags=None):
+    """image_index 행의 파생 메타(image_index_meta)와 FTS5(image_fts)를 동기화합니다."""
+    if not has_image_index_meta(db):
+        return
+    path_str = str(path)
+    meta = extract_index_meta(path_str, stamp, searchable)
+    if work is None or tags is None:
+        loaded_work, loaded_tags = _load_fts_extras(db, path_str, stamp)
+        if work is None:
+            work = loaded_work
+        if tags is None:
+            tags = loaded_tags
+    db.execute(
+        'INSERT INTO image_index_meta('
+        'path, stamp, filename, positive, negative, source, models, '
+        'pixels, aspect, generated_date, mtime_ns, has_full_fts, fts_dirty'
+        ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0) '
+        'ON CONFLICT(path) DO UPDATE SET '
+        'stamp=excluded.stamp, filename=excluded.filename, positive=excluded.positive, '
+        'negative=excluded.negative, source=excluded.source, models=excluded.models, '
+        'pixels=excluded.pixels, aspect=excluded.aspect, generated_date=excluded.generated_date, '
+        'mtime_ns=excluded.mtime_ns, has_full_fts=excluded.has_full_fts, fts_dirty=0',
+        (
+            path_str, stamp, meta['filename'], meta['positive'], meta['negative'],
+            meta['source'], meta['models'], meta['pixels'], meta['aspect'],
+            meta['generated_date'], meta['mtime_ns'], meta['has_full_fts'],
+        ),
+    )
+    if not has_image_fts(db):
+        return
+    row = db.execute('SELECT id FROM image_index_meta WHERE path=?', (path_str,)).fetchone()
+    if row is None:
+        return
+    row_id = row[0]
+    db.execute('DELETE FROM image_fts WHERE rowid=?', (row_id,))
+    db.execute(
+        'INSERT INTO image_fts(rowid, filename, positive, negative, source, models, work, tags, extra) '
+        'VALUES(?,?,?,?,?,?,?,?,?)',
+        (
+            row_id, meta['filename'], meta['positive'], meta['negative'],
+            meta['source'], meta['models'], work, tags, meta['extra'],
+        ),
+    )
+
+
+def sync_image_fts_extras(db, path):
+    """assets 또는 tag_search 변경을 image_fts에 반영합니다(image_index_meta 최신 행만)."""
+    if not has_image_index_meta(db) or not has_image_fts(db):
+        return False
+    path_str = str(path)
+    row = db.execute(
+        'SELECT m.id, m.stamp, i.stamp '
+        'FROM image_index_meta m JOIN image_index i ON i.path = m.path '
+        'WHERE m.path = ?',
+        (path_str,),
+    ).fetchone()
+    if row is None or row[1] != row[2]:
+        return False
+    row_id, stamp = row[0], row[1]
+    work, tags = _load_fts_extras(db, path_str, stamp)
+    db.execute('UPDATE image_fts SET work=?, tags=? WHERE rowid=?', (work, tags, row_id))
+    db.execute('UPDATE image_index_meta SET fts_dirty=0 WHERE id=?', (row_id,))
+    return True
 
 def searchable_tags(result):
     names=[]

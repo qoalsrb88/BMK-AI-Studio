@@ -1,11 +1,14 @@
 """Read-only discovery helpers: dates, completion and visual candidate groups."""
-import json,re,hashlib,math
+import json,re,hashlib,math,sqlite3
 from datetime import datetime
 from collections import Counter
 from contextlib import closing
 from .organize import metadata_record,field
-from .core import connect_db,file_stamp,load_image
+from .core import connect_db,file_stamp,load_image,has_image_index_meta,has_image_fts,fts_match_query
 from .schema import DISCOVERY_SCHEMA as SCHEMA
+
+_WORD_RE=re.compile(r'[\w-]{2,80}')
+_COMPLETION_ALL_FTS_COLS=('filename','positive','negative','work','tags')
 
 def generated_date(searchable):
     """Only explicit creation fields; no filename, seed or file-time guessing."""
@@ -33,27 +36,226 @@ def date_value(searchable,stamp,kind):
 def timeline(database,kind,cancelled=lambda:False):
     counts=Counter();missing=0
     with closing(connect_db(database,wal=False)) as db:
-        for searchable,stamp in db.execute('SELECT searchable,stamp FROM image_index WHERE path NOT IN (SELECT path FROM library_hidden)'):
-            if cancelled():break
-            value=date_value(searchable,stamp,kind)
-            if value:counts[value[:7]]+=1
-            else:missing+=1
+        db.set_progress_handler(lambda:int(cancelled()),1000)
+        try:
+            if has_image_index_meta(db):
+                if kind=='generated':
+                    for month,cnt in db.execute(
+                        'SELECT substr(m.generated_date,1,7),COUNT(*) '
+                        'FROM image_index i '
+                        'JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                        'WHERE i.path NOT IN (SELECT path FROM library_hidden) '
+                        'GROUP BY substr(m.generated_date,1,7)'
+                    ):
+                        if cancelled():break
+                        if month:counts[month]+=cnt
+                        else:missing+=cnt
+                else:
+                    for (mtime_ns,) in db.execute(
+                        'SELECT m.mtime_ns '
+                        'FROM image_index i '
+                        'JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                        'WHERE i.path NOT IN (SELECT path FROM library_hidden)'
+                    ):
+                        if cancelled():break
+                        if mtime_ns is None:
+                            missing+=1
+                            continue
+                        try:counts[datetime.fromtimestamp(mtime_ns/1e9).strftime('%Y-%m')]+=1
+                        except (ValueError,TypeError,OverflowError,OSError):missing+=1
+                if not cancelled():
+                    for searchable,stamp in db.execute(
+                        'SELECT i.searchable,i.stamp '
+                        'FROM image_index i '
+                        'LEFT JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                        'WHERE m.path IS NULL AND i.path NOT IN (SELECT path FROM library_hidden)'
+                    ):
+                        if cancelled():break
+                        value=date_value(searchable,stamp,kind)
+                        if value:counts[value[:7]]+=1
+                        else:missing+=1
+            else:
+                for searchable,stamp in db.execute('SELECT searchable,stamp FROM image_index WHERE path NOT IN (SELECT path FROM library_hidden)'):
+                    if cancelled():break
+                    value=date_value(searchable,stamp,kind)
+                    if value:counts[value[:7]]+=1
+                    else:missing+=1
+        except sqlite3.OperationalError:
+            if not cancelled():raise
     return sorted(counts.items(),reverse=True),missing
+
+def _collect_completion_words(counts,text,needle):
+    words={word for word in _WORD_RE.findall(text) if word.startswith(needle)}
+    # Per-file frequency, bounded candidate memory even for huge libraries.
+    for word in words:
+        if word in counts or len(counts)<5000:counts[word]+=1
 
 def completions(database,prefix,scope='all',cancelled=lambda:False):
     tokens=prefix.rsplit(' ',1);head=tokens[0]+' ' if len(tokens)==2 else '';needle=tokens[-1].casefold()
     if not needle:return []
     counts=Counter()
     with closing(connect_db(database,wal=False)) as db:
-        rows=db.execute("SELECT i.path,i.searchable,a.draft,a.negative,t.text FROM image_index i LEFT JOIN assets a ON a.path=i.path LEFT JOIN tag_search t ON t.path=i.path AND t.stamp=i.stamp WHERE i.path NOT IN (SELECT path FROM library_hidden)")
-        for path,metadata,draft,negative,tags in rows:
+        db.set_progress_handler(lambda:int(cancelled()),1000)
+        try:
+            if has_image_index_meta(db):
+                use_fts=has_image_fts(db) and len(needle)>=3 and '\x00' not in needle
+                if scope in ('filename','positive','negative'):
+                    col=scope
+                    if use_fts:
+                        fts_q=fts_match_query([needle],col)
+                        rows=db.execute(
+                            f'SELECT m.{col} FROM image_fts f '
+                            'JOIN image_index_meta m ON m.id=f.rowid '
+                            'JOIN image_index i ON i.path=m.path AND i.stamp IS m.stamp '
+                            'WHERE image_fts MATCH ? '
+                            'AND i.path NOT IN (SELECT path FROM library_hidden)',
+                            (fts_q,),
+                        )
+                    else:
+                        rows=db.execute(
+                            f'SELECT m.{col} FROM image_index i '
+                            'JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                            f'WHERE instr(m.{col},?)>0 '
+                            'AND i.path NOT IN (SELECT path FROM library_hidden)',
+                            (needle,),
+                        )
+                    for (text,) in rows:
+                        if cancelled():return []
+                        _collect_completion_words(counts,text or '',needle)
+                elif scope=='work':
+                    if use_fts:
+                        fts_q=fts_match_query([needle],'work')
+                        queries=(
+                            (
+                                'SELECT a.draft,a.negative FROM image_fts f '
+                                'JOIN image_index_meta m ON m.id=f.rowid '
+                                'JOIN image_index i ON i.path=m.path AND i.stamp IS m.stamp '
+                                'JOIN assets a ON a.path=i.path '
+                                'WHERE image_fts MATCH ? AND m.fts_dirty=0 '
+                                'AND i.path NOT IN (SELECT path FROM library_hidden)',
+                                (fts_q,),
+                            ),
+                            (
+                                'SELECT a.draft,a.negative FROM image_index i '
+                                'JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                                'JOIN assets a ON a.path=i.path '
+                                'WHERE m.fts_dirty<>0 '
+                                'AND i.path NOT IN (SELECT path FROM library_hidden)',
+                                (),
+                            ),
+                        )
+                    else:
+                        queries=((
+                            'SELECT a.draft,a.negative FROM image_index i '
+                            'JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                            'JOIN assets a ON a.path=i.path '
+                            'WHERE i.path NOT IN (SELECT path FROM library_hidden)',
+                            (),
+                        ),)
+                    for sql,params in queries:
+                        for draft,negative in db.execute(sql,params):
+                            if cancelled():return []
+                            _collect_completion_words(counts,((draft or '')+' '+(negative or '')).casefold(),needle)
+                elif scope=='tags':
+                    if use_fts:
+                        fts_q=fts_match_query([needle],'tags')
+                        queries=(
+                            (
+                                'SELECT t.text FROM image_fts f '
+                                'JOIN image_index_meta m ON m.id=f.rowid '
+                                'JOIN image_index i ON i.path=m.path AND i.stamp IS m.stamp '
+                                'JOIN tag_search t ON t.path=i.path AND t.stamp=i.stamp '
+                                'WHERE image_fts MATCH ? AND m.fts_dirty=0 '
+                                'AND i.path NOT IN (SELECT path FROM library_hidden)',
+                                (fts_q,),
+                            ),
+                            (
+                                'SELECT t.text FROM image_index i '
+                                'JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                                'JOIN tag_search t ON t.path=i.path AND t.stamp=i.stamp '
+                                'WHERE m.fts_dirty<>0 '
+                                'AND i.path NOT IN (SELECT path FROM library_hidden)',
+                                (),
+                            ),
+                        )
+                    else:
+                        queries=((
+                            'SELECT t.text FROM image_index i '
+                            'JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                            'JOIN tag_search t ON t.path=i.path AND t.stamp=i.stamp '
+                            'WHERE i.path NOT IN (SELECT path FROM library_hidden)',
+                            (),
+                        ),)
+                    for sql,params in queries:
+                        for (tags,) in db.execute(sql,params):
+                            if cancelled():return []
+                            _collect_completion_words(counts,(tags or '').casefold(),needle)
+                else:
+                    if use_fts:
+                        fts_q=fts_match_query([needle],_COMPLETION_ALL_FTS_COLS)
+                        queries=(
+                            (
+                                'SELECT m.filename,m.positive,m.negative,a.draft,a.negative,t.text '
+                                'FROM image_fts f '
+                                'JOIN image_index_meta m ON m.id=f.rowid '
+                                'JOIN image_index i ON i.path=m.path AND i.stamp IS m.stamp '
+                                'LEFT JOIN assets a ON a.path=i.path '
+                                'LEFT JOIN tag_search t ON t.path=i.path AND t.stamp=i.stamp '
+                                'WHERE image_fts MATCH ? AND m.fts_dirty=0 '
+                                'AND i.path NOT IN (SELECT path FROM library_hidden)',
+                                (fts_q,),
+                            ),
+                            (
+                                'SELECT m.filename,m.positive,m.negative,a.draft,a.negative,t.text '
+                                'FROM image_index i '
+                                'JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                                'LEFT JOIN assets a ON a.path=i.path '
+                                'LEFT JOIN tag_search t ON t.path=i.path AND t.stamp=i.stamp '
+                                'WHERE m.fts_dirty<>0 '
+                                'AND i.path NOT IN (SELECT path FROM library_hidden)',
+                                (),
+                            ),
+                        )
+                    else:
+                        queries=((
+                            'SELECT m.filename,m.positive,m.negative,a.draft,a.negative,t.text '
+                            'FROM image_index i '
+                            'JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                            'LEFT JOIN assets a ON a.path=i.path '
+                            'LEFT JOIN tag_search t ON t.path=i.path AND t.stamp=i.stamp '
+                            'WHERE i.path NOT IN (SELECT path FROM library_hidden)',
+                            (),
+                        ),)
+                    for sql,params in queries:
+                        for fname,pos,neg,draft,aneg,tags in db.execute(sql,params):
+                            if cancelled():return []
+                            text=' '.join((fname or '',pos or '',neg or '',((draft or '')+' '+(aneg or '')).casefold(),(tags or '').casefold()))
+                            _collect_completion_words(counts,text,needle)
+
+                # 미동기화 행(raw SQL INSERT 등)만 기존 JSON 파싱 폴백으로 처리
+                fallback_rows=db.execute(
+                    'SELECT i.path,i.searchable,a.draft,a.negative,t.text '
+                    'FROM image_index i '
+                    'LEFT JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                    'LEFT JOIN assets a ON a.path=i.path '
+                    'LEFT JOIN tag_search t ON t.path=i.path AND t.stamp=i.stamp '
+                    'WHERE m.path IS NULL AND i.path NOT IN (SELECT path FROM library_hidden)'
+                )
+                for path,metadata,draft,negative,tags in fallback_rows:
+                    if cancelled():return []
+                    source={'filename':path.replace('\\','/').rsplit('/',1)[-1],'positive':field(metadata,'positive'),'negative':field(metadata,'negative'),'work':(draft or '')+' '+(negative or ''),'tags':tags or ''}
+                    text=source.get(scope,' '.join(source.values())).casefold()
+                    _collect_completion_words(counts,text,needle)
+            else:
+                rows=db.execute("SELECT i.path,i.searchable,a.draft,a.negative,t.text FROM image_index i LEFT JOIN assets a ON a.path=i.path LEFT JOIN tag_search t ON t.path=i.path AND t.stamp=i.stamp WHERE i.path NOT IN (SELECT path FROM library_hidden)")
+                for path,metadata,draft,negative,tags in rows:
+                    if cancelled():return []
+                    source={'filename':path.replace('\\','/').rsplit('/',1)[-1],'positive':field(metadata,'positive'),'negative':field(metadata,'negative'),'work':(draft or '')+' '+(negative or ''),'tags':tags or ''}
+                    text=source.get(scope,' '.join(source.values())).casefold()
+                    _collect_completion_words(counts,text,needle)
+        except sqlite3.OperationalError:
             if cancelled():return []
-            source={'filename':path.replace('\\','/').rsplit('/',1)[-1],'positive':field(metadata,'positive'),'negative':field(metadata,'negative'),'work':(draft or '')+' '+(negative or ''),'tags':tags or ''}
-            text=source.get(scope,' '.join(source.values()))
-            words={word for word in re.findall(r'[\w-]{2,80}',text.casefold()) if word.startswith(needle)}
-            # Per-file frequency, bounded candidate memory even for huge libraries.
-            for word in words:
-                if word in counts or len(counts)<5000:counts[word]+=1
+            raise
     return [head+word for word,count in sorted(counts.items(),key=lambda item:(-item[1],item[0]))[:20]]
 
 def visual_signature(image):

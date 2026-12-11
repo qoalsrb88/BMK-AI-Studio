@@ -3,7 +3,16 @@ import sqlite3
 from contextlib import closing
 from collections import OrderedDict
 from PySide6.QtCore import QThread,Signal
-from .core import connect_db
+from .core import connect_db, fts_match_query, has_image_fts, has_image_index_meta
+
+def _mtime_date_from_ns(mtime_ns):
+    if mtime_ns is None:
+        return ''
+    from datetime import datetime
+    try:
+        return datetime.fromtimestamp(mtime_ns / 1e9).strftime('%Y-%m-%d')
+    except (ValueError, TypeError, OverflowError, OSError):
+        return ''
 
 class ThumbnailPages:
     def __init__(self,database,page_size=64,max_pages=8):
@@ -52,31 +61,155 @@ class SearchJob(QThread):
             db.create_function('metadata_field',2,field)
             from .discovery import date_value
             db.create_function('image_date',3,date_value)
+            db.create_function('mtime_date',1,_mtime_date_from_ns)
             db.execute('CREATE TEMP TABLE refs(path TEXT PRIMARY KEY,title TEXT)')
             db.executemany('INSERT OR IGNORE INTO refs VALUES(?,?)',self.references)
-            # SQL streams disk pages. Python receives only matching references, never all blobs/text.
-            text="casefold(r.title||char(10)||coalesce(i.searchable,'')||char(10)||coalesce(a.draft,'')||char(10)||coalesce(a.negative,'')||char(10)||coalesce(a.memo,'')||char(10)||coalesce(t.text,''))"
+
+            has_meta=has_image_index_meta(db)
+            has_any_meta=has_meta and db.execute('SELECT 1 FROM image_index_meta LIMIT 1').fetchone() is not None
+            all_synced=False
+            if has_meta:
+                all_synced=db.execute(
+                    'SELECT 1 FROM image_index i '
+                    'LEFT JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                    'WHERE m.path IS NULL LIMIT 1'
+                ).fetchone() is None
+
             scope=self.filters.get('scope','all')
-            text={'filename':'casefold(r.title)','positive':"metadata_field(i.searchable,'positive')",'negative':"metadata_field(i.searchable,'negative')",'work':"casefold(coalesce(a.draft,'')||char(10)||coalesce(a.negative,'')||char(10)||coalesce(a.memo,''))",'tags':"casefold(t.text)"}.get(scope,text)
-            words=self.query.casefold().split();clauses=[f'instr({text},?)>0' for word in words];params=list(words)
-            if self.filters.get('source'):
-                clauses.append("instr(metadata_field(i.searchable,'source'),?)>0");params.append(self.filters['source'].casefold())
-            if self.filters.get('models'):
-                clauses.append("instr(metadata_field(i.searchable,'models'),?)>0");params.append(self.filters['models'].casefold())
+            words=self.query.casefold().split()
+            source_filter=(self.filters.get('source') or '').casefold()
+            models_filter=(self.filters.get('models') or '').casefold()
+
+            # FTS5 trigram 후보 사전 필터링: 3글자 이상 토큰이 있을 때 후보 집합을 수 ms 만에 축소
+            use_candidates=False
+            if has_any_meta and has_image_fts(db):
+                fts_parts=[]
+                if words:
+                    if scope=='all':
+                        q=fts_match_query(words)
+                        if q:fts_parts.append(q)
+                    elif scope in ('positive','negative','work','tags'):
+                        q=fts_match_query(words,scope)
+                        if q:fts_parts.append(q)
+                if source_filter:
+                    q=fts_match_query([source_filter],'source')
+                    if q:fts_parts.append(q)
+                if models_filter:
+                    q=fts_match_query([models_filter],'models')
+                    if q:fts_parts.append(q)
+                if fts_parts:
+                    fts_query=' AND '.join(fts_parts)
+                    db.execute('CREATE TEMP TABLE fts_candidates(path TEXT PRIMARY KEY)')
+                    db.execute(
+                        'INSERT OR IGNORE INTO fts_candidates(path) '
+                        'SELECT m.path FROM image_fts f '
+                        'JOIN image_index_meta m ON m.id=f.rowid '
+                        'JOIN refs r ON r.path=m.path '
+                        'WHERE image_fts MATCH ?',
+                        (fts_query,),
+                    )
+                    # 미동기화/외부변경/초대형(has_full_fts=0)/커스텀타이틀 행은 폴백 후보로 포함해 재현율 100% 보장
+                    db.execute(
+                        'INSERT OR IGNORE INTO fts_candidates(path) '
+                        'SELECT r.path FROM refs r '
+                        'LEFT JOIN image_index_meta m ON m.path=r.path '
+                        'WHERE m.path IS NULL'
+                    )
+                    if not all_synced:
+                        db.execute(
+                            'INSERT OR IGNORE INTO fts_candidates(path) '
+                            'SELECT i.path FROM image_index i '
+                            'LEFT JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                            'WHERE m.path IS NULL'
+                        )
+                    if words and scope in ('all','work','tags'):
+                        db.execute(
+                            'INSERT OR IGNORE INTO fts_candidates(path) '
+                            'SELECT path FROM image_index_meta WHERE fts_dirty<>0'
+                        )
+                    if words and scope=='all':
+                        db.execute(
+                            'INSERT OR IGNORE INTO fts_candidates(path) '
+                            'SELECT path FROM image_index_meta WHERE has_full_fts=0'
+                        )
+                        custom_titles=[
+                            (p,) for p,t in self.references
+                            if str(p).replace('\\','/').rsplit('/',1)[-1].casefold()!=(t or '').casefold()
+                        ]
+                        if custom_titles:
+                            db.executemany('INSERT OR IGNORE INTO fts_candidates(path) VALUES(?)',custom_titles)
+                    use_candidates=True
+
+            # 모든 image_index가 동기화되어 있고 scope != 'all'이면 거대한 image_index 본문 조인 자체를 생략
+            skip_index_join=all_synced and scope!='all'
+            if skip_index_join:
+                pos_expr="coalesce(m.positive,'')"
+                neg_expr="coalesce(m.negative,'')"
+                src_expr="coalesce(m.source,'')"
+                mod_expr="coalesce(m.models,'')"
+                pix_expr="coalesce(m.pixels,0)"
+                asp_expr="coalesce(m.aspect,'unknown')"
+                gen_expr="coalesce(m.generated_date,'')"
+                mod_date_expr='mtime_date(m.mtime_ns)'
+                mtime_expr='m.mtime_ns'
+            elif has_any_meta:
+                pos_expr="CASE WHEN m.path IS NOT NULL THEN m.positive ELSE metadata_field(i.searchable,'positive') END"
+                neg_expr="CASE WHEN m.path IS NOT NULL THEN m.negative ELSE metadata_field(i.searchable,'negative') END"
+                src_expr="CASE WHEN m.path IS NOT NULL THEN m.source ELSE metadata_field(i.searchable,'source') END"
+                mod_expr="CASE WHEN m.path IS NOT NULL THEN m.models ELSE metadata_field(i.searchable,'models') END"
+                pix_expr="CASE WHEN m.path IS NOT NULL THEN m.pixels ELSE metadata_field(i.searchable,'pixels') END"
+                asp_expr="CASE WHEN m.path IS NOT NULL THEN m.aspect ELSE metadata_field(i.searchable,'aspect') END"
+                gen_expr="CASE WHEN m.path IS NOT NULL THEN m.generated_date ELSE image_date(i.searchable,i.stamp,'generated') END"
+                mod_date_expr="CASE WHEN m.path IS NOT NULL THEN mtime_date(m.mtime_ns) ELSE image_date(i.searchable,i.stamp,'modified') END"
+                mtime_expr=None
+            else:
+                pos_expr="metadata_field(i.searchable,'positive')"
+                neg_expr="metadata_field(i.searchable,'negative')"
+                src_expr="metadata_field(i.searchable,'source')"
+                mod_expr="metadata_field(i.searchable,'models')"
+                pix_expr="metadata_field(i.searchable,'pixels')"
+                asp_expr="metadata_field(i.searchable,'aspect')"
+                gen_expr="image_date(i.searchable,i.stamp,'generated')"
+                mod_date_expr="image_date(i.searchable,i.stamp,'modified')"
+                mtime_expr=None
+
+            # SQL streams disk pages. Python receives only matching references, never all blobs/text.
+            all_text="casefold(r.title||char(10)||coalesce(i.searchable,'')||char(10)||coalesce(a.draft,'')||char(10)||coalesce(a.negative,'')||char(10)||coalesce(a.memo,'')||char(10)||coalesce(t.text,''))"
+            text={
+                'filename':'casefold(r.title)',
+                'positive':pos_expr,
+                'negative':neg_expr,
+                'work':"casefold(coalesce(a.draft,'')||char(10)||coalesce(a.negative,'')||char(10)||coalesce(a.memo,''))",
+                'tags':'casefold(t.text)',
+            }.get(scope,all_text)
+            clauses=[f'instr({text},?)>0' for word in words];params=list(words)
+            if source_filter:
+                clauses.append(f'instr({src_expr},?)>0');params.append(source_filter)
+            if models_filter:
+                clauses.append(f'instr({mod_expr},?)>0');params.append(models_filter)
             if self.filters.get('pixels'):
-                clauses.append("metadata_field(i.searchable,'pixels')>=?");params.append(int(self.filters['pixels']))
+                clauses.append(f'{pix_expr}>=?');params.append(int(self.filters['pixels']))
             if self.filters.get('days'):
                 import time
-                clauses.append("CAST(substr(i.stamp,1,instr(i.stamp,':')-1) AS INTEGER)>=?");params.append(int((time.time()-int(self.filters['days'])*86400)*1e9))
+                cutoff_ns=int((time.time()-int(self.filters['days'])*86400)*1e9)
+                if mtime_expr is not None:
+                    clauses.append(f'{mtime_expr} IS NOT NULL AND {mtime_expr}>=?');params.append(cutoff_ns)
+                elif has_any_meta:
+                    clauses.append("(CASE WHEN m.path IS NOT NULL THEN coalesce(m.mtime_ns,-1) ELSE CAST(substr(i.stamp,1,instr(i.stamp,':')-1) AS INTEGER) END)>=?")
+                    params.append(cutoff_ns)
+                else:
+                    clauses.append("CAST(substr(i.stamp,1,instr(i.stamp,':')-1) AS INTEGER)>=?");params.append(cutoff_ns)
             if self.filters.get('aspect'):
-                clauses.append("metadata_field(i.searchable,'aspect')=?");params.append(self.filters['aspect'])
+                clauses.append(f'{asp_expr}=?');params.append(self.filters['aspect'])
+            date_kind=self.filters.get('date_kind','modified')
+            date_expr=gen_expr if date_kind=='generated' else mod_date_expr
             if self.filters.get('date_unknown'):
-                clauses.append("image_date(i.searchable,i.stamp,?)=''");params.append(self.filters.get('date_kind','modified'))
+                clauses.append(f"{date_expr}=''")
             else:
                 for key,operator in [('date_from','>='),('date_to','<=')]:
                     if self.filters.get(key):
-                        clauses.append(f"image_date(i.searchable,i.stamp,?)<>'' AND image_date(i.searchable,i.stamp,?){operator}?")
-                        params.extend([self.filters.get('date_kind','modified')]*2+[self.filters[key]])
+                        clauses.append(f"{date_expr}<>'' AND {date_expr}{operator}?")
+                        params.append(self.filters[key])
             if self.filters.get('favorite'):clauses.append('EXISTS (SELECT 1 FROM favorites f WHERE f.path=r.path)')
             if self.filters.get('rating'):
                 clauses.append('EXISTS (SELECT 1 FROM favorites f WHERE f.path=r.path AND f.rating>=?)');params.append(int(self.filters['rating']))
@@ -84,7 +217,28 @@ class SearchJob(QThread):
                 clauses.append('EXISTS (SELECT 1 FROM collection_items c WHERE c.path=r.path AND c.name=?)');params.append(self.filters['collection'])
             if self.filters.get('tagged'):clauses.append('t.path IS '+('NULL' if self.filters['tagged']=='no' else 'NOT NULL'))
             where=' AND '.join(clauses) or '1'
-            matches={path for (path,) in db.execute('SELECT r.path FROM refs r LEFT JOIN image_index i ON i.path=r.path LEFT JOIN assets a ON a.path=r.path LEFT JOIN tag_search t ON t.path=r.path AND t.stamp=i.stamp WHERE '+where,params)}
+
+            base_from='fts_candidates fc JOIN refs r ON r.path=fc.path' if use_candidates else 'refs r'
+            if skip_index_join:
+                joins=(
+                    ' LEFT JOIN image_index_meta m ON m.path=r.path'
+                    ' LEFT JOIN assets a ON a.path=r.path'
+                    ' LEFT JOIN tag_search t ON t.path=r.path AND t.stamp=m.stamp'
+                )
+            elif has_any_meta:
+                joins=(
+                    ' LEFT JOIN image_index i ON i.path=r.path'
+                    ' LEFT JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp'
+                    ' LEFT JOIN assets a ON a.path=r.path'
+                    ' LEFT JOIN tag_search t ON t.path=r.path AND t.stamp=i.stamp'
+                )
+            else:
+                joins=(
+                    ' LEFT JOIN image_index i ON i.path=r.path'
+                    ' LEFT JOIN assets a ON a.path=r.path'
+                    ' LEFT JOIN tag_search t ON t.path=r.path AND t.stamp=i.stamp'
+                )
+            matches={path for (path,) in db.execute(f'SELECT r.path FROM {base_from}{joins} WHERE {where}',params)}
             if not self.isInterruptionRequested():self.result.emit((self.generation,matches))
         except sqlite3.OperationalError as exc:
             if not self.isInterruptionRequested():self.failed.emit(str(exc))

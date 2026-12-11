@@ -340,14 +340,32 @@ class LibraryView(QListView):
         database=self.database
         def read(job):
             from contextlib import closing
-            from .core import connect_db
+            from .core import connect_db, has_image_index_meta
             loaded={}
             with closing(connect_db(database,wal=False)) as db:
-                for path,stamp,searchable in db.execute(
-                    'SELECT path,stamp,searchable FROM image_index WHERE path NOT IN (SELECT path FROM library_hidden)'
-                ):
-                    if job.isInterruptionRequested():return None
-                    loaded[path]=_parse_sort_meta(stamp,searchable)
+                if has_image_index_meta(db):
+                    for path,mtime_ns,gen_date,pixels in db.execute(
+                        'SELECT m.path,m.mtime_ns,m.generated_date,m.pixels '
+                        'FROM image_index i '
+                        'JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                        'WHERE i.path NOT IN (SELECT path FROM library_hidden)'
+                    ):
+                        if job.isInterruptionRequested():return None
+                        loaded[path]=(mtime_ns if mtime_ns is not None else 0,gen_date or '',int(pixels or 0))
+                    for path,stamp,searchable in db.execute(
+                        'SELECT i.path,i.stamp,i.searchable '
+                        'FROM image_index i '
+                        'LEFT JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                        'WHERE m.path IS NULL AND i.path NOT IN (SELECT path FROM library_hidden)'
+                    ):
+                        if job.isInterruptionRequested():return None
+                        loaded[path]=_parse_sort_meta(stamp,searchable)
+                else:
+                    for path,stamp,searchable in db.execute(
+                        'SELECT path,stamp,searchable FROM image_index WHERE path NOT IN (SELECT path FROM library_hidden)'
+                    ):
+                        if job.isInterruptionRequested():return None
+                        loaded[path]=_parse_sort_meta(stamp,searchable)
             return loaded
         def ready(loaded):
             if gen!=self._sort_meta_gen or self.stopped or loaded is None:return

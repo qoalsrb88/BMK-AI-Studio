@@ -2,7 +2,7 @@
 import json,uuid,shutil
 from pathlib import Path
 from contextlib import closing
-from .core import Store,connect_db,fingerprint,file_stamp,json_text
+from .core import Store,connect_db,fingerprint,file_stamp,json_text,sync_image_index_meta
 from .sessions import Sessions
 
 def relink_source(root,old,new):
@@ -43,6 +43,9 @@ def relink_source(root,old,new):
             db.execute('INSERT INTO image_index SELECT ?,?,searchable,thumbnail FROM image_index WHERE path=?',(new,stamp,old))
             db.execute('INSERT INTO tag_runs SELECT ?,model_signature,?,cache_key FROM tag_runs WHERE path=?',(new,stamp,old))
             db.execute('INSERT INTO tag_search SELECT ?,?,text FROM tag_search WHERE path=?',(new,stamp,old))
+            copied_index=db.execute('SELECT searchable FROM image_index WHERE path=?',(new,)).fetchone()
+            if copied_index is not None:
+                sync_image_index_meta(db,new,stamp,copied_index[0])
             db.execute('INSERT INTO source_identity VALUES(?,?)',(new,digest))
             for table in ('favorites','collection_items'):
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone():
