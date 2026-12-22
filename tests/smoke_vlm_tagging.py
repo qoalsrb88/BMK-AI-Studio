@@ -39,9 +39,10 @@ def main() -> int:
     configure_app(app)
 
     with tempfile.TemporaryDirectory() as tmp:
-        data_root = Path(tmp) / 'data'
-        img1 = Path(tmp) / 'girl_01.png'
-        img2 = Path(tmp) / 'girl_02.png'
+        base = Path(tmp).resolve()
+        data_root = base / 'data'
+        img1 = base / 'girl_01.png'
+        img2 = base / 'girl_02.png'
         Image.new('RGB', (512, 768), (40, 80, 120)).save(img1)
         Image.new('RGB', (512, 512), (120, 60, 40)).save(img2)
 
