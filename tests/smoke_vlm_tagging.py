@@ -1,0 +1,183 @@
+"""Qt 오프스크린 스모크 테스트: 시맨틱 태그 프리셋/칩/문법 전환 + VLM 단일·일괄·폴백·노트 연동."""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from PIL import Image
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QDialog
+
+from bmk_studio.app import Studio, configure_app
+from bmk_studio.tagging_ui import VlmSettingsDialog
+from bmk_studio.vlm import VlmError
+from bmk_studio.vlm_secrets import save_vlm_secrets
+
+
+def pump(app: QApplication, predicate, timeout_ms: int = 8000):
+    import time
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.02)
+    app.processEvents()
+    return predicate()
+
+
+def main() -> int:
+    app = QApplication.instance() or QApplication([])
+    configure_app(app)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        data_root = Path(tmp) / 'data'
+        img1 = Path(tmp) / 'girl_01.png'
+        img2 = Path(tmp) / 'girl_02.png'
+        Image.new('RGB', (512, 768), (40, 80, 120)).save(img1)
+        Image.new('RGB', (512, 512), (120, 60, 40)).save(img2)
+
+        w = Studio(root=data_root)
+        try:
+            w.show()
+            app.processEvents()
+
+            # 1. 이미지 로드 및 합성 WD 점수 주입 -> 프리셋/문법/칩/예외포함 검증
+            assert w.load(img1)
+            w.scores = {
+                'device': 'cpu',
+                'model': 'wd-test',
+                'precision': 'fp32',
+                'scores': [
+                    {'tag': '1girl', 'category': 0, 'score': 0.99},
+                    {'tag': 'long_hair', 'category': 0, 'score': 0.96},
+                    {'tag': 'pleated_skirt', 'category': 0, 'score': 0.89},
+                    {'tag': 'hatsune_miku_(append)', 'category': 4, 'score': 0.91},
+                    {'tag': '^_^', 'category': 0, 'score': 0.80},
+                    {'tag': 'general', 'category': 9, 'score': 0.98},
+                ],
+            }
+            w.render_tags()
+            assert w.tag_list.count() >= 4
+            assert '^_^' in w.tag_preview.toPlainText()
+
+            # 문법 전환: 로컬 \( \)
+            w.syntax_combo.setCurrentIndex(w.syntax_combo.findData('local'))
+            app.processEvents()
+            assert r'hatsune miku \(append\)' in w.tag_preview.toPlainText()
+
+            # 칩 개별 토글 OFF -> 미리보기에서 즉시 제외
+            w._toggle_tag_chip('long_hair')
+            assert 'long hair' not in w.tag_preview.toPlainText()
+            w._reset_tag_toggles()
+            assert 'long hair' in w.tag_preview.toPlainText()
+
+            # 영구 블랙리스트 추가
+            w._add_tag_to_blacklist('pleated_skirt')
+            assert 'pleated skirt' not in w.tag_preview.toPlainText()
+
+            # 2. VLM 설정 대화상자 프로바이더 전환·저장 확인
+            dlg = VlmSettingsDialog(w)
+            dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData('ollama'))
+            dlg.model_edit.setText('gemma4:26b')
+            dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData('gemini'))
+            dlg.api_key_edit.setText('test-gemini-key-xyz')
+            dlg._save_and_accept()
+            assert w.vlm_settings['active_provider'] == 'gemini'
+            assert w.vlm_settings['profiles']['ollama']['model'] == 'gemma4:26b'
+
+            # 3. 클라우드 VLM 거절(refusal) -> 로컬 폴백 배너 노출 검증
+            def fake_refusal(**kwargs):
+                raise VlmError('refusal', 'blocked by safety filter', provider=kwargs.get('provider_override') or 'gemini')
+
+            with patch('bmk_studio.vlm_batch.enrich_image_with_vlm', side_effect=fake_refusal):
+                w.run_vlm()
+                assert pump(app, lambda: not w.vlm_busy)
+            assert not w.vlm_refusal_banner.isHidden()
+            assert w.vlm_fallback_btn.property('fallback_provider') == 'ollama'
+
+            # 4. 로컬 폴백 재시도 -> 성공 + VLM 카드·가중치 슬라이더·캐시 복원 검증
+            call_count = [0]
+
+            def fake_ok(**kwargs):
+                call_count[0] += 1
+                return {
+                    'items': [
+                        {'id': 'vlm-0-a1', 'category': 'lighting', 'text': 'warm rim lighting along hair strands'},
+                        {'id': 'vlm-1-b2', 'category': 'outfit', 'text': 'delicate lace collar trim'},
+                    ],
+                    'provider': kwargs.get('provider_override') or 'ollama',
+                    'model': 'gemma4:26b',
+                    'style': 'phrases',
+                    'depth': 'standard',
+                    'extraction_preset': kwargs.get('extraction_preset', 'raw-all'),
+                    'include_design_props': False,
+                    'source_scope': kwargs.get('source_scope', 'source'),
+                    'elapsed_ms': 420,
+                    'from_cache': False,
+                }
+
+            with patch('bmk_studio.vlm_batch.enrich_image_with_vlm', side_effect=fake_ok):
+                w._retry_vlm_with_local_fallback()
+                assert pump(app, lambda: not w.vlm_busy)
+            assert call_count[0] == 1
+            assert not w.vlm_card.isHidden()
+            assert 'warm rim lighting along hair strands' in w.tag_preview.toPlainText()
+
+            # 가중치 슬라이더(0.7) -> 로컬 문법 (…:0.7) 자동 적용
+            w.vlm_weight_slider.setValue(7)
+            app.processEvents()
+            assert ':0.7)' in w.vlm_only_text()
+
+            # VLM 칩 개별 토글
+            w._toggle_vlm_chip('vlm-0-a1')
+            assert 'warm rim lighting' not in w.vlm_only_text()
+            assert 'delicate lace collar trim' in w.vlm_only_text()
+
+            # 이미지 전환 후 복귀 -> SQLite에서 VLM 결과 자동 복원
+            assert w.load(img2)
+            assert w.vlm_result is None
+            assert w.load(img1)
+            assert w.vlm_result is not None and len(w.vlm_result['items']) == 2
+
+            # 5. 일괄 VLM 보강 (로컬 ollama로 2장 실행 -> img1은 캐시 히트, img2는 신규)
+            w.vlm_settings['active_provider'] = 'ollama'
+            w.store.state('vlm_settings', w.vlm_settings)
+            w.add_paths([img1, img2], open_first=False)
+            assert pump(app, lambda: w.index_job is None)
+            with patch.object(w, '_selected_library_paths', return_value=[str(img1), str(img2)]), \
+                    patch('bmk_studio.vlm_batch.enrich_image_with_vlm', side_effect=fake_ok):
+                w.run_selected_vlm()
+                assert pump(app, lambda: not w.vlm_busy)
+            assert w.store.saved_vlm_run(img2, 'source', os.stat(img2).st_mtime_ns and f'{os.stat(img2).st_mtime_ns}:{os.stat(img2).st_size}') is not None
+
+            # 6. 노트 저장 다이얼로그에 'VLM 보강' 섹션 노출 확인
+            captured_sections = []
+            def fake_transfer(owner, source, sections):
+                captured_sections.extend(sections)
+                class _Dummy(QDialog):
+                    def exec(self): return QDialog.DialogCode.Rejected
+                return _Dummy(owner)
+            with patch('bmk_studio.note_transfer.NoteTransferDialog', side_effect=fake_transfer):
+                w.save_image_to_note()
+            assert any(label == 'VLM 보강' for label, _, _, _ in captured_sections)
+        finally:
+            w.close()
+            pump(app, lambda: not w.jobs)
+            w.deleteLater()
+            app.processEvents()
+
+    print('smoke_vlm_tagging PASS')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

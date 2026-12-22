@@ -21,6 +21,7 @@ from .main_tabs import MainTabsMixin
 from .note_sync_ui import NoteSyncMixin
 from .notes_ui import NotesMixin, NoteTreeWidget, NoteFindReplaceBar
 from .image_edit_ui import ImageEditMixin
+from .tagging_ui import TaggingMixin
 from .ui_helpers import button, row, replace_text, fit_to_screen
 from .viewer import Viewer
 from .appearance import apply_theme, decorate, icon, ghost, caption, tokens, on_grid, ElidedLabel, CANVAS, CANVAS_TEXT, CONTROL
@@ -173,7 +174,7 @@ class CheckpointWait(QDialog):
     def reject(self):pass
     def closeEvent(self,event):event.ignore()
 
-class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixin,ImageEditMixin,QMainWindow):
+class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixin,ImageEditMixin,TaggingMixin,QMainWindow):
     def __init__(self, root=None, location_config=None, legacy_settings=False):
         super().__init__()
         self.setWindowTitle(f'BMK AI Studio {__version__} · 이미지와 프롬프트 작업실')
@@ -281,7 +282,9 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
     def apply_appearance(self,refresh_notes=True):
         changed=apply_theme(QApplication.instance(),self.appearance.get('theme','light'))
         self.viewer.setBackgroundBrush(QColor(CANVAS))
-        if changed:refresh_highlighting()
+        if changed:
+            refresh_highlighting()
+            if hasattr(self,'tag_chips_host'):self.render_tags()
         for key,section in getattr(self,'sections',{}).items():section.set_expanded((self.appearance.get('sections') or {}).get(key,section.default))
         if refresh_notes and changed and hasattr(self,'notes'):self.refresh_notes()
         if hasattr(self,'note_tabs') and self.preview_index():self.set_tab_preview(self.preview_index(),True)  # recolor the icon for the theme
@@ -353,6 +356,9 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         export_lossless.toggled.connect(_sync_export_fmt)
         _sync_export_fmt()
         layout.addRow(note('{source} {date} {time} {width} {height} {note} · 금지 문자는 자동 정리'))
+        layout.addRow(caption('AI 태깅과 VLM','section'))
+        layout.addRow('VLM 심층 보강',bar(button('VLM 백엔드·API 키 설정…',lambda:self.open_vlm_settings(dialog)),None))
+        layout.addRow(note('Gemini·OpenAI·OpenRouter(클라우드)와 Ollama·LM Studio·Custom(로컬)을 지원합니다. API 키는 DB와 분리된 로컬 비밀 파일에 보관됩니다.'))
         layout.addRow(caption('데이터와 업데이트','section'))
         current_data=QLineEdit(str(self.store.root));current_data.setReadOnly(True);layout.addRow('사용자 데이터 폴더',current_data)
         change_data=button('사용자 데이터 폴더 변경…',lambda:dialog.reject() if self.change_data_directory() else None);layout.addRow('',bar(change_data,None))
@@ -741,39 +747,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.note_only_controls=[self.note_tabs,self.note_heading,self.note_title,self.note_category,self.note_save_button,self.note_history_button,self.note_archive_button,self.note_more]
         ol.addWidget(button('노트에 저장…',self.save_image_to_note))
         self.tabs.addTab(work,'작업 프롬프트')
-        tags=QWidget(); tl=QVBoxLayout(tags)
-        self.model_path=QLineEdit(self._initial_model_path()); self.model_path.setPlaceholderText('WD v3 모델 폴더')
-        self.precision=QComboBox();self.precision.addItem('FP32 · 기본 / CPU·CUDA','fp32');self.precision.addItem('FP16 · CUDA 혼합 정밀도','fp16');self.precision.addItem('BF16 · 지원 CUDA GPU','bf16')
-        self.precision.currentIndexChanged.connect(self.refresh_saved_tags)
-        self.batch_size=QSpinBox();self.batch_size.setRange(1,16);self.batch_size.setValue(4)
-        # Rarely changed model settings fold away once a model path is set.
-        model=self.add_section(tl,'tag_model','모델 설정',expanded=not self.model_path.text().strip())
-        self.model_path.setMinimumWidth(80)
-        model.add(bar((self.model_path,1),button('찾기',self.choose_model),button('다운로드',self.download_model)),self.precision,
-                  flow(bar(QLabel('추론 배치 크기'),self.batch_size),button('태깅 모델 메모리 해제',self.unload_tagger)),caption('추정 태그는 원본 프롬프트와 별도로 보관됩니다.'))
-        self.threshold=QDoubleSpinBox(); self.threshold.setRange(0,1);self.threshold.setSingleStep(.05);self.threshold.setValue(.35)
-        self.char_threshold=QDoubleSpinBox();self.char_threshold.setRange(0,1);self.char_threshold.setValue(.75)
-        self.threshold.valueChanged.connect(self.render_tags);self.char_threshold.valueChanged.connect(self.render_tags)
-        tl.addWidget(row(QLabel('일반'),self.threshold,QLabel('캐릭터'),self.char_threshold))
-        self.exclude=QLineEdit();self.exclude.setPlaceholderText('제외 태그 (콤마 구분)');self.exclude.textChanged.connect(self.render_tags);tl.addWidget(self.exclude)
-        self.tag_button=button('현재 원본 태깅',self.run_tags,True)
-        self.batch_button=button('선택 이미지 일괄 태깅',self.run_selected_tags)
-        self.queue_button=QPushButton('대기열');queue=QMenu(self.queue_button);queue.addAction('선택 이미지를 대기열에 추가',self.enqueue_selected);queue.addAction('대기열 관리…',self.open_queue);self.queue_button.setMenu(queue)
-        tl.addWidget(flow(self.tag_button,self.batch_button,self.queue_button))
-        self.cancel_button=button('작업 취소',self.cancel_tags);self.cancel_button.setEnabled(False)
-        self.tag_progress=QProgressBar();self.tag_progress.setRange(0,1);self.tag_progress.setValue(0)
-        # Progress and cancel appear only while tagging runs.
-        self.tag_progress_row=bar((self.tag_progress,1),self.cancel_button);self.tag_progress_row.hide();tl.addWidget(self.tag_progress_row)
-        self.tag_list=HintListWidget('아직 추정 태그가 없습니다.\n모델 폴더를 지정하고 현재 원본 태깅을 누르면 결과가 여기에 표시됩니다.');self.tag_list.setMinimumHeight(110);self.tag_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection);tl.addWidget(self.tag_list,1)
-        tag_more=QPushButton('더 보기');more_tags=QMenu(tag_more);more_tags.addAction('노트에 저장…',self.save_image_to_note);more_tags.addAction('현재 추정 태그 JSON 내보내기…',self.export_tags);tag_more.setMenu(more_tags)
-        append=button('선택 태그 추가',self.append_tags);append.setToolTip('선택한 태그를 작업 프롬프트 끝에 추가')
-        tl.addWidget(flow(button('표시 태그 복사',lambda:self.copy_text(self.tag_text())),append,tag_more))
-        self.tag_status=QLabel('WD v3 · GPU 자동 선택 · 임계값 변경 시 재추론 없음');self.tag_status.setWordWrap(True);tl.addWidget(self.tag_status)
-        self.job_log=QPlainTextEdit();self.job_log.setReadOnly(True);self.job_log.setMaximumBlockCount(200);self.job_log.setMaximumHeight(95);self.job_log.setAccessibleName('일괄 처리 결과 / 오류');tl.addWidget(self.job_log)
-        # The log takes room only while it has something to say.
-        self.job_log.hide();self.job_log.textChanged.connect(lambda:self.job_log.setVisible(bool(self.job_log.toPlainText())))
-        self.model_path.textChanged.connect(self.refresh_saved_tags)
-        tag_scroll=QScrollArea();tag_scroll.setWidgetResizable(True);tag_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff);tag_scroll.setWidget(tags);self.tabs.addTab(tag_scroll,'태깅')
+        self.tabs.addTab(self.build_tagging_tab(),'태깅')
         edit=QWidget(); edit_layout=QVBoxLayout(edit)
         # The five tools are all in view as one segmented row instead of behind a drop-down.
         self.edit_tool=QTabBar();self.edit_tool.setObjectName('segment');self.edit_tool.setProperty('tight',True);self.edit_tool.setDrawBase(False);self.edit_tool.setUsesScrollButtons(False);self.edit_tool.setElideMode(Qt.TextElideMode.ElideRight)
@@ -1062,6 +1036,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.source_hash=source_hash
         self.store.remember_source(self.path,source_hash)
         self.rotation=0;self.box=None;self.crop_context=None;self.history=[];self.redo_history=[];self.showing_original=False;self.operations=[];self.scores=None;self.note_id=None;self.note_extra={};self.note_mode=False
+        self._reset_image_vlm_state()
         self.exported_state=''
         self.checkpoint_state=''
         self.note_category.setCurrentText('')
@@ -1099,6 +1074,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.statusBar().showMessage('메타데이터 읽기 완료 · 작업 프롬프트 자동 저장')
         if restore_error:self.source.setText(restore_error+' · 원본 이미지만 열었습니다.')
         self.refresh_saved_tags()
+        self.refresh_saved_vlm()
         self.refresh_inspector_organize()
         self.update_view_state_badge()
         self.save_window_state()
@@ -1217,7 +1193,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.library.update_item(item,blob=blob);self.update_library_search(path)
         if self.path and path==str(self.path) and stamp!=self.load_stamp:
             self.source.setText('원본 파일이 변경되었습니다. 목록에서 다시 열어 새 내용을 확인하세요.')
-            self.scores=None;self.render_tags()
+            self.scores=None;self._reset_image_vlm_state();self.render_tags()
 
     def open_folder_path(self,path):
         self.watch_toggle.setChecked(False);self.folder=str(Path(path).resolve())
@@ -1257,7 +1233,8 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         if item is None:return
         extra=self.search_extra.get(str(path),{})
         tags=extra.get('tags','') if extra.get('stamp')==self.index_stamps.get(str(path)) else ''
-        self.library.update_item(item,search='\n'.join((self.searchable.get(str(path),item.text()),extra.get('work',''),tags)))
+        vlm_txt=extra.get('vlm','') if extra.get('vlm_stamp')==self.index_stamps.get(str(path)) else ''
+        self.library.update_item(item,search='\n'.join((self.searchable.get(str(path),item.text()),extra.get('work',''),tags,vlm_txt)))
     def remove_library_selection(self):
         self.remove_library_paths([item.path for item in self.library.selectedItems()])
     def remove_library_paths(self,paths):
@@ -1570,16 +1547,22 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             except OSError:pass
         self.render_tags()
     def export_tags(self):
-        if not self.scores:self.statusBar().showMessage('현재 이미지의 태깅 결과가 없습니다.');return
+        if not self.scores and not self.vlm_result:self.statusBar().showMessage('현재 이미지의 태깅 또는 VLM 결과가 없습니다.');return
         target=unique_path(self._export_dir(),self.path.stem+'_tags','.json')
         path,_=QFileDialog.getSaveFileName(self,'추정 태그 내보내기',str(target),'JSON (*.json)')
         if path:
             def work():
-                Path(path).write_text(json_text({'kind':'inferred_tags','source':str(self.path),'model':self.scores['model'],'threshold':self.threshold.value(),'character_threshold':self.char_threshold.value(),'selected_text':self.tag_text(),'prediction':self.scores}),encoding='utf-8')
+                payload={'kind':'inferred_tags','source':str(self.path),'model':self.scores['model'] if self.scores else None,'threshold':self.threshold.value(),'character_threshold':self.char_threshold.value(),'selected_text':self.tag_text(),'combined_text':self.combined_tag_prompt_text(),'prediction':self.scores}
+                if self.vlm_result:
+                    payload['vlm_enrichment']=self.vlm_result
+                    payload['vlm_text']=self.vlm_only_text()
+                Path(path).write_text(json_text(payload),encoding='utf-8')
                 self._remember_export_dir(path)
             self.safe(work)
     def tag_finished(self):
-        self.tag_busy=False;self.tag_button.setEnabled(True);self.batch_button.setEnabled(True);self.cancel_button.setEnabled(False);self.tag_progress_row.hide()
+        self.tag_busy=False;self.tag_button.setEnabled(True);self.batch_button.setEnabled(True)
+        if not getattr(self,'vlm_busy',False):
+            self.cancel_button.setEnabled(False);self.tag_progress_row.hide()
         self.precision.setEnabled(True)
         self.model_path.setEnabled(True);self.batch_size.setEnabled(True)
     def unload_tagger(self):
@@ -1591,20 +1574,6 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             self.tagger.model.to('cpu');del self.tagger.model;self.tagger.loaded=None
             if torch.cuda.is_available():torch.cuda.empty_cache()
         self.tag_status.setText('태깅 모델 메모리를 해제했습니다. 점수 캐시는 유지됩니다.')
-    def render_tags(self,*args):
-        self.tag_list.clear()
-        if not self.scores:return
-        exclude={s.strip().replace('_',' ').casefold() for s in self.exclude.text().split(',')}
-        for item in sorted(self.scores['scores'],key=lambda s:s['score'],reverse=True):
-            tag=item['tag'].replace('_',' ');threshold=self.char_threshold.value() if item['category']==4 else self.threshold.value()
-            if item['category']==9 or item['score']<threshold or tag.casefold() in exclude:continue
-            entry=QListWidgetItem(f"{item['score']:.3f}  {tag}");entry.setData(Qt.ItemDataRole.UserRole,tag);self.tag_list.addItem(entry)
-    def tag_text(self,selected=False):
-        items=self.tag_list.selectedItems() if selected else [self.tag_list.item(i) for i in range(self.tag_list.count())]
-        return ', '.join(i.data(Qt.ItemDataRole.UserRole) for i in items)
-    def append_tags(self):
-        text=self.tag_text(True)
-        if text:self.draft.appendPlainText(text);self.tabs.setCurrentIndex(1)
     def save_window_state(self):
         self.save_browser_state()
         state=self.store.state('window');state=state if isinstance(state,dict) else {}
@@ -1622,11 +1591,18 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             except (ValueError,TypeError):pass
         self.precision.setCurrentIndex(max(0,self.precision.findData(state.get('precision','fp32'))))
         self.tone_backend.setCurrentIndex(max(0,self.tone_backend.findData(state.get('tone_backend','cpu'))))
-        for key,widget in [('strength',self.strength),('levels',self.levels),('feather',self.feather),('threshold',self.threshold),('char_threshold',self.char_threshold),('batch_size',self.batch_size)]:
+        has_tag_format=self.store.state('tag_format') is not None
+        spin_pairs=[('strength',self.strength),('levels',self.levels),('feather',self.feather),('batch_size',self.batch_size)]
+        if not has_tag_format:
+            spin_pairs.extend([('threshold',self.threshold),('char_threshold',self.char_threshold)])
+        for key,widget in spin_pairs:
             value=state.get(key)
             if isinstance(value,(int,float)):
                 widget.setValue(int(value) if isinstance(widget,QSpinBox) else value)
-        for key,widget in [('reference',self.reference),('model',self.model_path),('exclude',self.exclude)]:
+        text_pairs=[('reference',self.reference),('model',self.model_path)]
+        if not has_tag_format:
+            text_pairs.append(('exclude',self.exclude))
+        for key,widget in text_pairs:
             if isinstance(state.get(key),str):widget.setText(state[key])
         self.luminance.setChecked(state.get('luminance') is True)
         if isinstance(state.get('ratio'),str):self.ratio.setCurrentText(state['ratio'])

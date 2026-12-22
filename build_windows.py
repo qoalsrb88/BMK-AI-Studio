@@ -71,6 +71,12 @@ def main():
         '--copy-metadata','huggingface_hub','--copy-metadata','timm',
         '--add-data',str(licenses)+':third_party_licenses',
         '--add-data',str(ROOT/'bmk_studio/vendor/BMK_LICENSE.txt')+':bmk_studio/vendor']
+    tagpack=ROOT/'bmk_studio/data/tagpack.json.gz'
+    if tagpack.is_file():
+        command.extend(['--add-data',str(tagpack)+':bmk_studio/data'])
+    pack_info=ROOT/'bmk_studio/data/pack_info.json'
+    if pack_info.is_file():
+        command.extend(['--add-data',str(pack_info)+':bmk_studio/data'])
     for module in EXCLUDED_MODULES:
         command.extend(['--exclude-module',module])
     command.append(str(ROOT/'package_entry.py'))

@@ -91,6 +91,7 @@ class SearchJob(QThread):
             # 명시적 읽기 트랜잭션으로 백그라운드 백필 도중에도 모든 조회가 동일 스냅샷을 보도록 고정합니다.
             db.execute('BEGIN')
             has_meta=has_image_index_meta(db)
+            has_vlm_search=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vlm_search'").fetchone() is not None
             has_any_meta=has_meta and db.execute('SELECT 1 FROM image_index_meta LIMIT 1').fetchone() is not None
             all_synced=False
             if has_meta:
@@ -156,6 +157,11 @@ class SearchJob(QThread):
                             'INSERT OR IGNORE INTO fts_candidates(path) '
                             'SELECT path FROM image_index_meta WHERE has_full_fts=0'
                         )
+                        if has_vlm_search:
+                            db.execute(
+                                'INSERT OR IGNORE INTO fts_candidates(path) '
+                                'SELECT path FROM vlm_search WHERE text<>\'\''
+                            )
                         custom_titles=[
                             (p,) for p,t in self.references
                             if str(p).replace('\\','/').rsplit('/',1)[-1].casefold()!=(t or '').casefold()
@@ -197,14 +203,16 @@ class SearchJob(QThread):
                 mod_date_expr="image_date(i.searchable,i.stamp,'modified')"
                 mtime_expr=None
 
+            vlm_expr="coalesce(v.text,'')" if has_vlm_search else "''"
             # SQL streams disk pages. Python receives only matching references, never all blobs/text.
-            all_text="casefold(r.title||char(10)||coalesce(i.searchable,'')||char(10)||coalesce(a.draft,'')||char(10)||coalesce(a.negative,'')||char(10)||coalesce(a.memo,'')||char(10)||coalesce(t.text,''))"
+            all_text=f"casefold(r.title||char(10)||coalesce(i.searchable,'')||char(10)||coalesce(a.draft,'')||char(10)||coalesce(a.negative,'')||char(10)||coalesce(a.memo,'')||char(10)||coalesce(t.text,'')||char(10)||({vlm_expr}))"
             text={
                 'filename':'casefold(r.title)',
                 'positive':pos_expr,
                 'negative':neg_expr,
                 'work':"casefold(coalesce(a.draft,'')||char(10)||coalesce(a.negative,'')||char(10)||coalesce(a.memo,''))",
                 'tags':'casefold(t.text)',
+                'vlm':f'casefold({vlm_expr})',
             }.get(scope,all_text)
             clauses=[f'instr({text},?)>0' for word in words];params=list(words)
             if source_filter:
@@ -243,11 +251,14 @@ class SearchJob(QThread):
             where=' AND '.join(clauses) or '1'
 
             base_from='fts_candidates fc JOIN refs r ON r.path=fc.path' if use_candidates else 'refs r'
+            vlm_join_meta=' LEFT JOIN vlm_search v ON v.path=r.path AND v.stamp=m.stamp' if has_vlm_search else ''
+            vlm_join_idx=' LEFT JOIN vlm_search v ON v.path=r.path AND v.stamp=i.stamp' if has_vlm_search else ''
             if skip_index_join:
                 joins=(
                     ' LEFT JOIN image_index_meta m ON m.path=r.path'
                     ' LEFT JOIN assets a ON a.path=r.path'
                     ' LEFT JOIN tag_search t ON t.path=r.path AND t.stamp=m.stamp'
+                    + vlm_join_meta
                 )
             elif has_any_meta:
                 joins=(
@@ -255,12 +266,14 @@ class SearchJob(QThread):
                     ' LEFT JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp'
                     ' LEFT JOIN assets a ON a.path=r.path'
                     ' LEFT JOIN tag_search t ON t.path=r.path AND t.stamp=i.stamp'
+                    + vlm_join_idx
                 )
             else:
                 joins=(
                     ' LEFT JOIN image_index i ON i.path=r.path'
                     ' LEFT JOIN assets a ON a.path=r.path'
                     ' LEFT JOIN tag_search t ON t.path=r.path AND t.stamp=i.stamp'
+                    + vlm_join_idx
                 )
             matches={path for (path,) in db.execute(f'SELECT r.path FROM {base_from}{joins} WHERE {where}',params)}
             if not self.isInterruptionRequested():self.result.emit((self.generation,matches))

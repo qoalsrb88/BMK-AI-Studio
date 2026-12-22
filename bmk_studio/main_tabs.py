@@ -94,11 +94,14 @@ class MainTabsMixin:
         if disk:
             panel=self.disk_browser;path=panel.preview_path
             if not path or panel.viewer.pixmap_item is None:self.statusBar().showMessage('먼저 이미지 미리보기를 완료하세요.');return
-            positive=panel.positive.toPlainText();negative=panel.negative.toPlainText();work=work_negative=tags=''
+            positive=panel.positive.toPlainText();negative=panel.negative.toPlainText();work=work_negative=tags=vlm_text=''
         else:
             if not self.path:self.statusBar().showMessage('먼저 이미지를 선택하세요.');return
-            path=str(self.path);positive=self.info.get('positive','');negative=self.info.get('negative','');work=self.draft.toPlainText();work_negative=self.draft_negative.toPlainText();tags=self.tag_text()
-        dialog=NoteTransferDialog(self,path,[('원본 프롬프트','prompt',positive,True),('원본 네거티브','negative',negative,True),('작업 프롬프트','prompt',work,False),('작업 네거티브','negative',work_negative,False),('추정 태그','prompt',tags,False)])
+            path=str(self.path);positive=self.info.get('positive','');negative=self.info.get('negative','');work=self.draft.toPlainText();work_negative=self.draft_negative.toPlainText();tags=self.tag_text();vlm_text=self.vlm_only_text() if hasattr(self,'vlm_only_text') else ''
+        sections=[('원본 프롬프트','prompt',positive,True),('원본 네거티브','negative',negative,True),('작업 프롬프트','prompt',work,False),('작업 네거티브','negative',work_negative,False),('추정 태그','prompt',tags,False)]
+        if vlm_text:
+            sections.append(('VLM 보강','prompt',vlm_text,False))
+        dialog=NoteTransferDialog(self,path,sections)
         if dialog.exec()==QDialog.DialogCode.Accepted:
             self.transferred_note=dialog.saved_id;self.refresh_notes();self.note_sync_soon(dialog.saved_id)
             self.saved_note_banner.show();self.open_saved_note.show();self.saved_note_timer.start()

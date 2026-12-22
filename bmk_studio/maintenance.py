@@ -33,6 +33,7 @@ MANAGED_RESET_ALWAYS = {
     'masks',
     'note-sync-backups',
     'note_sync_cache.json',
+    'vlm-secrets.private.json',
 }
 MANAGED_RESET_OPTIONAL = {
     'exports': 'keep_exports',

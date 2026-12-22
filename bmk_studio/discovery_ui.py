@@ -239,7 +239,7 @@ class DiscoveryMixin:
         dialog=QDialog(self);dialog.setWindowTitle('로컬 프롬프트 의미 검색');fit_to_screen(dialog,660,420);layout=QVBoxLayout(dialog)
         layout.addWidget(QLabel('이미지 픽셀이 아닌 선택한 텍스트 출처의 의미를 검색합니다.\n한국어·영어 등 다국어 · 첫 128토큰 사용 · 텍스트는 PC 밖으로 전송하지 않습니다.'))
         query=QLineEdit();query.setPlaceholderText('예: 비 오는 밤의 도시 거리');layout.addWidget(query)
-        source=QComboBox();source.addItem('원본에 포함된 긍정 프롬프트','positive');source.addItem('저장된 작업 프롬프트','work');source.addItem('AI 추정 태그','tags');layout.addWidget(source)
+        source=QComboBox();source.addItem('원본에 포함된 긍정 프롬프트','positive');source.addItem('저장된 작업 프롬프트','work');source.addItem('AI 추정 태그','tags');source.addItem('VLM 자연어 보강','vlm');layout.addWidget(source)
         folder=QLineEdit((self.store.state('semantic_settings') or {}).get('model',''));layout.addWidget(folder)
         status=QLabel('공식 multilingual MiniLM ONNX 모델 · 약 128 MB · 설치 후 오프라인 검색');status.setWordWrap(True);layout.addWidget(status)
         def choose():
