@@ -1023,17 +1023,15 @@ class TaggingMixin:
         self.excluded_section.hide()
 
         settings = self._current_tag_format_settings()
-        pack = self._ensure_tag_pack()
-        pack_available = pack is not None
-        if settings['extraction_preset'] != 'raw-all' and not pack_available:
-            self.tag_pack_notice.setText(
-                '시맨틱 태그 팩(tagpack.json.gz)이 없어 일반 태그만 필터됩니다. 전체 시맨틱 분류를 쓰려면 태그 팩을 배치하세요.'
-            )
-            self.tag_pack_notice.show()
-        else:
-            self.tag_pack_notice.hide()
-
+        need_pack = settings['extraction_preset'] != 'raw-all'
         if not self.scores:
+            if need_pack and self._ensure_tag_pack() is None:
+                self.tag_pack_notice.setText(
+                    '시맨틱 태그 팩(tagpack.json.gz)이 없어 일반 태그만 필터됩니다. 전체 시맨틱 분류를 쓰려면 태그 팩을 배치하세요.'
+                )
+                self.tag_pack_notice.show()
+            else:
+                self.tag_pack_notice.hide()
             self._last_partition = None
             hint = caption('아직 추정 태그가 없습니다. 모델 폴더를 지정하고 "현재 원본 태깅"을 누르거나 "V5 보강"을 실행하세요.')
             hint.setWordWrap(True)
@@ -1041,6 +1039,16 @@ class TaggingMixin:
             self._render_vlm_card()
             self._refresh_tag_preview()
             return
+
+        pack = self._ensure_tag_pack() if need_pack else None
+        pack_available = pack is not None
+        if need_pack and not pack_available:
+            self.tag_pack_notice.setText(
+                '시맨틱 태그 팩(tagpack.json.gz)이 없어 일반 태그만 필터됩니다. 전체 시맨틱 분류를 쓰려면 태그 팩을 배치하세요.'
+            )
+            self.tag_pack_notice.show()
+        else:
+            self.tag_pack_notice.hide()
 
         tag_items = wd_scores_to_tag_items(self.scores)
         cls_key = (id(self.scores), id(pack))

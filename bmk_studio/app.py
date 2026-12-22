@@ -1640,13 +1640,14 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             self.finish_close(event);return
         if not self.closing_requested and not self.confirm_image_change():event.ignore();return
         self.save_main_workspace();self.disk_browser.set_active(False);self.disk_browser.save()
+        if hasattr(self,'completion_timer'):self.completion_timer.stop()
         self.library.stop_search();self.flush_note_sync_on_close()
         if self.jobs:
             self.queue_running=False
             self.closing_requested=True;self.pending_index.clear();self.setEnabled(False)
             for job in list(self.jobs):job.requestInterruption()
             self.statusBar().showMessage('진행 중인 배치를 마무리하고 안전하게 종료합니다.')
-            QTimer.singleShot(150,self.close);event.ignore();return
+            QTimer.singleShot(20,self.close);event.ignore();return
         self.workspace_timer.stop();self.save_draft();self.save_documents();self.save_window_state();self.finish_close(event)
 
 def main():
