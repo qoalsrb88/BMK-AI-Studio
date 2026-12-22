@@ -385,7 +385,8 @@ class VlmSecretsAndEngineTests(unittest.TestCase):
 class VlmPersistenceSearchAndMaintenanceTests(unittest.TestCase):
     def test_sqlite_v5_search_semantic_copy_and_reset(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / 'data'
+            base = Path(tmp).resolve()
+            root = base / 'data'
             img_path = root / 'exports' / 'hero.png'
             img_path.parent.mkdir(parents=True, exist_ok=True)
             Image.new('RGB', (128, 128), (120, 80, 60)).save(img_path)
@@ -431,7 +432,7 @@ class VlmPersistenceSearchAndMaintenanceTests(unittest.TestCase):
 
             # 비밀 파일 저장 + 데이터 폴더 복사 경로 재매핑 검증
             save_vlm_secrets(root, {'gemini': 'my-copy-key-9999'})
-            target = Path(tmp) / 'copied'
+            target = base / 'copied'
             copy_data(root, target)
             self.assertEqual(load_vlm_secrets(target), {'gemini': 'my-copy-key-9999'})
             copied_store = Store(target)
@@ -450,9 +451,10 @@ class VlmPersistenceSearchAndMaintenanceTests(unittest.TestCase):
 
     def test_relink_preserves_vlm_and_preflight_blocks_changed_source(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / 'data'
-            old_img = Path(tmp) / 'old.png'
-            new_img = Path(tmp) / 'moved.png'
+            base = Path(tmp).resolve()
+            root = base / 'data'
+            old_img = base / 'old.png'
+            new_img = base / 'moved.png'
             Image.new('RGB', (96, 96), (70, 90, 110)).save(old_img)
             new_img.write_bytes(old_img.read_bytes())
             old_stamp = file_stamp(old_img)
@@ -479,7 +481,7 @@ class VlmPersistenceSearchAndMaintenanceTests(unittest.TestCase):
                 store2.db.close()
 
             # 화면에 열린 원본 해시/스탬프가 디스크에서 교체된 경우 API 호출 자체를 차단
-            replaced_img = Path(tmp) / 'replaced.png'
+            replaced_img = base / 'replaced.png'
             Image.new('RGB', (96, 96), (200, 10, 10)).save(replaced_img)
             orig_stamp = file_stamp(replaced_img)
             orig_hash = fingerprint(replaced_img)
