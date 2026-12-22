@@ -1,7 +1,7 @@
 """원본 누락 처리, 선택 프레임 리페인트·배지, 160px 온디맨드 썸네일, 캐시 정리·데이터 초기화·종료 시 썸네일 초기화 회귀 테스트."""
+import hashlib
 import os
 import shutil
-import sqlite3
 import tempfile
 import time
 import unittest
@@ -17,7 +17,6 @@ from PySide6.QtGui import QColor, QFontMetrics, QImage, QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QDialogButtonBox,
     QMessageBox,
     QPushButton,
     QStyle,
@@ -25,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from bmk_studio import app as studio_app
+from bmk_studio import maintenance
 from bmk_studio.app import Studio, configure_app
 from bmk_studio.appearance import apply_theme, tokens
 from bmk_studio.cards import paint_card
@@ -32,6 +32,7 @@ from bmk_studio.core import Store, connect_db, file_stamp
 from bmk_studio.data_location import LOCK, copy_data, validate_existing
 from bmk_studio.maintenance import (
     RESET_BACKUP_PREFIX,
+    ResetRollbackError,
     cleanup_cache_and_temp,
     clear_thumbnails,
     estimate_cache_bytes,
@@ -107,7 +108,9 @@ class TestMaintenanceUnit(unittest.TestCase):
 
         folder_thumbs = self.root / 'folder-thumbnails'
         folder_thumbs.mkdir(parents=True, exist_ok=True)
-        (folder_thumbs / 'abc123.png').write_bytes(b'PNGDATA12345')
+        self.sha_thumb_name = hashlib.sha256(b'cache-entry').hexdigest() + '.png'
+        (folder_thumbs / self.sha_thumb_name).write_bytes(b'PNGDATA12345')
+        (folder_thumbs / 'result.png').write_bytes(b'USER_IMAGE_MUST_STAY')
         (folder_thumbs / 'keep.txt').write_text('not png', encoding='utf-8')
         (self.root / 'exports').mkdir(exist_ok=True)
         (self.root / 'exports' / 'out.png').write_bytes(b'export-img')
@@ -119,7 +122,7 @@ class TestMaintenanceUnit(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_estimate_and_clear_thumbnails_preserves_user_data(self):
+    def test_estimate_and_clear_thumbnails_only_removes_sha256_cache_pngs(self):
         stats = estimate_cache_bytes(self.root)
         self.assertEqual(stats['folder_files'], 1)
         self.assertGreater(stats['small_bytes'], 0)
@@ -133,8 +136,10 @@ class TestMaintenanceUnit(unittest.TestCase):
         self.assertEqual(res['large_rows'], 1)
         self.assertEqual(res['small_rows'], 1)
         self.assertTrue(res['vacuumed'])
-        self.assertFalse((self.root / 'folder-thumbnails' / 'abc123.png').exists())
-        self.assertTrue((self.root / 'folder-thumbnails' / 'keep.txt').exists())
+        self.assertFalse((self.root / 'folder-thumbnails' / self.sha_thumb_name).exists())
+        # 일반 사용자 PNG와 텍스트 파일은 절대 삭제되지 않습니다.
+        self.assertTrue((self.root / 'folder-thumbnails' / 'result.png').is_file())
+        self.assertTrue((self.root / 'folder-thumbnails' / 'keep.txt').is_file())
 
         # 다시 호출하면 비울 DB 데이터가 없으므로 VACUUM을 건너뜁니다.
         res2 = clear_thumbnails(self.root, include_small=True, vacuum=True)
@@ -149,7 +154,6 @@ class TestMaintenanceUnit(unittest.TestCase):
             self.assertEqual(db.execute('SELECT count(*) FROM large_thumbnails').fetchone()[0], 0)
             row = db.execute('SELECT searchable, length(thumbnail) FROM image_index WHERE path=?', (str(self.img),)).fetchone()
             self.assertEqual(row, ('sample.png', 0))
-            # clear_thumbnails는 유사·의미 캐시를 건드리지 않습니다.
             self.assertEqual(db.execute('SELECT count(*) FROM visual_signatures').fetchone()[0], 1)
             self.assertEqual(db.execute('SELECT count(*) FROM semantic_vectors').fetchone()[0], 1)
 
@@ -167,11 +171,16 @@ class TestMaintenanceUnit(unittest.TestCase):
         self.assertTrue((self.root / 'models' / 'weights.bin').is_file())
         self.assertTrue((self.root / 'wildcards' / 'colors.txt').is_file())
 
-    def test_reset_user_data_moves_to_backup_and_keeps_selected_folders(self):
+    def test_reset_user_data_moves_only_managed_items_and_rolls_back_on_failure(self):
         (self.root / LOCK).write_text('lock', encoding='utf-8')
         prev_backup = self.root / f'{RESET_BACKUP_PREFIX}20260101-000000'
         prev_backup.mkdir()
         (prev_backup / 'old.txt').write_text('old', encoding='utf-8')
+        # 사용자 원본 이미지와 무관한 하위 폴더는 초기화 시 절대 이동하지 않아야 합니다.
+        user_img = _make_image(self.root / 'my_original_art.png', '#112233')
+        user_dir = self.root / 'MyPhotos'
+        user_dir.mkdir()
+        (user_dir / 'family.png').write_bytes(b'precious')
 
         res = reset_user_data(self.root, keep_exports=True, keep_models=True, keep_wildcards=True)
         backup_dir = Path(res['backup_dir'])
@@ -179,22 +188,54 @@ class TestMaintenanceUnit(unittest.TestCase):
         self.assertIn('library.sqlite3', res['moved'])
         self.assertFalse((self.root / 'library.sqlite3').exists())
         self.assertTrue((backup_dir / 'library.sqlite3').is_file())
-        # 유지 항목과 이전 백업, 락 파일 보존 확인
+        self.assertTrue(user_img.is_file())
+        self.assertTrue((user_dir / 'family.png').is_file())
         self.assertTrue((self.root / LOCK).is_file())
         self.assertTrue((self.root / 'exports' / 'out.png').is_file())
         self.assertTrue((self.root / 'models' / 'weights.bin').is_file())
         self.assertTrue((self.root / 'wildcards' / 'colors.txt').is_file())
         self.assertTrue((prev_backup / 'old.txt').is_file())
 
-        # 초기화된 폴더(백업만 남은 경우 exports 등이 있으면 새 DB 생성 전 validate_existing 동작 확인)
+        # 부분 이동 실패 시 역순 롤백으로 기존 DB가 제자리에 돌아와야 합니다.
+        partial_root = self.tmp / 'partial-fail'
+        partial_root.mkdir()
+        Store(partial_root).db.close()
+        (partial_root / 'sessions').mkdir()
+        (partial_root / 'sessions' / 's.png').write_bytes(b's')
+        real_rename = os.rename
+
+        def fail_on_sessions(src, dst):
+            if Path(src).name == 'sessions':
+                raise PermissionError('locked sessions')
+            return real_rename(src, dst)
+
+        with patch.object(maintenance.os, 'rename', side_effect=fail_on_sessions):
+            with self.assertRaises(PermissionError):
+                reset_user_data(partial_root)
+        self.assertTrue((partial_root / 'library.sqlite3').is_file())
+        self.assertFalse(any(p.name.startswith(RESET_BACKUP_PREFIX) for p in partial_root.iterdir()))
+
+        # 롤백마저 실패하면 ResetRollbackError가 발생해 빈 DB 재생성을 차단할 수 있어야 합니다.
+        def fail_move_and_rollback(src, dst):
+            if Path(src).name == 'sessions':
+                raise PermissionError('locked sessions')
+            if Path(src).parent.name.startswith(RESET_BACKUP_PREFIX):
+                raise PermissionError('rollback blocked')
+            return real_rename(src, dst)
+
+        with patch.object(maintenance.os, 'rename', side_effect=fail_move_and_rollback):
+            with self.assertRaises(ResetRollbackError) as ctx:
+                reset_user_data(partial_root)
+        self.assertTrue(ctx.exception.backup_dir.is_dir())
+        self.assertIn('library.sqlite3', ctx.exception.failed_restore)
+
+        # 초기화된 폴더(백업만 남은 경우)에 대한 validate_existing / copy_data 호환성 확인
         empty_reset = self.tmp / 'empty-reset'
         empty_reset.mkdir()
-        s = Store(empty_reset)
-        s.db.close()
+        Store(empty_reset).db.close()
         reset_user_data(empty_reset, keep_exports=False, keep_models=False, keep_wildcards=False)
         self.assertEqual(validate_existing(empty_reset), empty_reset)
 
-        # copy_data 시 .reset-backup-* 는 복사에서 제외됩니다.
         Store(empty_reset).db.close()
         target = self.tmp / 'copied-target'
         target.mkdir()
@@ -239,21 +280,18 @@ class TestLibraryAndMaintenanceUI(unittest.TestCase):
                         return True
             return False
 
-        # 선택된 카드에는 파란 테두리(accent)가 있어야 함
         sel_img = render(selected=True, current=False)
         self.assertTrue(has_color(sel_img, accent_rgb))
         self.assertFalse(has_color(sel_img, teal_rgb))
 
-        # 열려 있지만 선택되지 않은 카드에는 파란 테두리(accent)가 없고 '열림' 배지(teal)가 있어야 함
         cur_img = render(selected=False, current=True)
         self.assertFalse(has_color(cur_img, accent_rgb))
         self.assertTrue(has_color(cur_img, teal_rgb))
 
-        # 좁은 40px 카드 + A 고정 배지 조합에서도 예외 없이 그려짐
         narrow_img = render(selected=False, current=True, secondary_badge='A', width=64, height=96)
         self.assertEqual(narrow_img.width(), 64)
 
-    def test_selection_repaint_and_missing_file_handling_and_bulk_cleanup(self):
+    def test_selection_repaint_missing_file_undo_and_bulk_cleanup(self):
         data = self.tmp / 'data'
         img_a = _make_image(self.tmp / 'imgs' / 'a.png', '#3366cc')
         img_b = _make_image(self.tmp / 'imgs' / 'b.png', '#33aa66')
@@ -277,7 +315,7 @@ class TestLibraryAndMaintenanceUI(unittest.TestCase):
             img_gone.unlink()
             img_gone2.unlink()
 
-            # 삭제된 파일 클릭(load) 시 원시 에러 대신 안내 다이얼로그가 뜨고 '목록에서 제거'로 정리 가능
+            # 삭제된 파일 클릭(load) 시 원시 에러 대신 안내 다이얼로그가 뜨고 '목록에서 제거' → '되돌리기'로 즉시 복원 확인
             errors = []
             w.error = errors.append
 
@@ -293,7 +331,12 @@ class TestLibraryAndMaintenanceUI(unittest.TestCase):
             self.assertNotIn(str(img_gone), w.library_items)
             self.assertTrue(w.restore_removed_button.isEnabled())
 
-            # 남은 삭제 파일 1개를 '원본 없는 항목 정리…'로 백그라운드 스캔 후 일괄 제거
+            # 누락 항목 제거 되돌리기 시 현재 목록에 실제로 복원되어야 함
+            w.undo_library_removal()
+            self.assertIn(str(img_gone), w.library_items)
+            self.assertEqual(w.library.count(), 4)
+
+            # 누락 항목 2개를 '원본 없는 항목 정리…'로 백그라운드 스캔 후 일괄 제거
             def confirm_bulk():
                 modal = self.app.activeModalWidget()
                 if modal is None:
@@ -305,14 +348,15 @@ class TestLibraryAndMaintenanceUI(unittest.TestCase):
             QTimer.singleShot(30, confirm_bulk)
             w.clean_missing_library_items()
             end = time.monotonic() + 10.0
-            while str(img_gone2) in w.library_items and time.monotonic() < end:
+            while (str(img_gone) in w.library_items or str(img_gone2) in w.library_items) and time.monotonic() < end:
                 self.app.processEvents()
                 time.sleep(0.01)
+            self.assertNotIn(str(img_gone), w.library_items)
             self.assertNotIn(str(img_gone2), w.library_items)
             self.assertIn(str(img_a), w.library_items)
             self.assertIn(str(img_b), w.library_items)
 
-            # 이동한 원본 재연결: b를 c로 이동시킨 뒤 handle_missing_source의 재연결 경로로 복구
+            # 이동한 원본 재연결: b를 moved_b로 이동시킨 뒤 handle_missing_source의 재연결 경로로 복구
             img_moved = self.tmp / 'imgs' / 'moved_b.png'
             shutil.move(str(img_b), str(img_moved))
 
@@ -332,24 +376,25 @@ class TestLibraryAndMaintenanceUI(unittest.TestCase):
         finally:
             _close_and_wait(w)
 
-    def test_clear_thumbnails_on_exit_and_ondemand_160px_regeneration(self):
+    def test_clear_thumbnails_on_exit_ondemand_recovery_and_discovery_icons(self):
         data = self.tmp / 'exit-clear'
         img_a = _make_image(self.tmp / 'imgs2' / 'first.png', '#2288aa')
-        img_missing = _make_image(self.tmp / 'imgs2' / 'deleted.png', '#aa2222')
+        img_temp_off = _make_image(self.tmp / 'imgs2' / 'detachable.png', '#aa2222')
+        sha_name = hashlib.sha256(b'disk-thumb').hexdigest() + '.png'
 
         w = Studio(data)
         w.show()
-        w.add_paths([img_a, img_missing])
+        w.add_paths([img_a, img_temp_off])
         _wait_jobs(w)
         w.store.save_note('보존 노트', {'prompt': 'stay'})
         folder_thumbs = data / 'folder-thumbnails'
         folder_thumbs.mkdir(exist_ok=True)
-        (folder_thumbs / 'disk_thumb.png').write_bytes(b'thumb-bytes')
+        (folder_thumbs / sha_name).write_bytes(b'thumb-bytes')
 
         # 기본값은 False이므로 먼저 닫았을 때 썸네일이 유지되어야 함
         self.assertFalse(bool(w.appearance.get('clear_thumbnails_on_exit', False)))
         _close_and_wait(w)
-        self.assertTrue((folder_thumbs / 'disk_thumb.png').exists())
+        self.assertTrue((folder_thumbs / sha_name).exists())
 
         # 다시 열어 종료 시 썸네일 초기화 옵션을 켜고 종료
         w2 = Studio(data)
@@ -359,7 +404,7 @@ class TestLibraryAndMaintenanceUI(unittest.TestCase):
         _close_and_wait(w2)
         self.assertTrue(w2.closed)
 
-        self.assertFalse((folder_thumbs / 'disk_thumb.png').exists())
+        self.assertFalse((folder_thumbs / sha_name).exists())
         with closing(connect_db(data / 'library.sqlite3', wal=False)) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM notes').fetchone()[0], 1)
             self.assertEqual(
@@ -367,37 +412,43 @@ class TestLibraryAndMaintenanceUI(unittest.TestCase):
                 0,
             )
 
-        # 삭제된 파일 1개 만들고, 새 세션에서 썸네일 요청 시 존재하는 원본만 160px 온디맨드 재생성
-        img_missing.unlink()
+        # img_temp_off를 일시 이동(외장 드라이브 분리 시뮬레이션) 후 새 세션에서 요청
+        parked = self.tmp / 'parked_detachable.png'
+        shutil.move(str(img_temp_off), str(parked))
         w3 = Studio(data)
         try:
             w3.show()
             item_a = w3.library_items[str(img_a.resolve())]
-            item_m = w3.library_items[str(img_missing.resolve())]
-            # 초기 조회는 빈 아이콘이지만 SmallThumbnails 워커를 트리거함
-            w3.library.records.thumbnail(item_a)
-            w3.library.records.thumbnail(item_m)
+            item_off = w3.library_items[str(img_temp_off.resolve())]
+            # discovery 벌크 아이콘 조회도 빈 썸네일에 대해 온디맨드 재생성을 요청함
+            w3._discovery_icons_bulk([str(img_a.resolve())])
+            w3.library.records.thumbnail(item_off)
             end = time.monotonic() + 10.0
             while (
                 str(img_a.resolve()) not in w3.library.small.cache
-                or str(img_missing.resolve()) not in w3.library.small.failed
+                or str(img_temp_off.resolve()) not in w3.library.small.failed
             ) and time.monotonic() < end:
                 self.app.processEvents()
                 time.sleep(0.01)
             self.assertIn(str(img_a.resolve()), w3.library.small.cache)
-            self.assertIn(str(img_missing.resolve()), w3.library.small.failed)
-            icon_a = w3.library.records.thumbnail(item_a)
-            self.assertFalse(icon_a.isNull())
-            # DB에도 160px 썸네일이 저장됨
-            size_a = w3.store.db.execute(
-                'SELECT length(thumbnail) FROM image_index WHERE path=?',
-                (str(img_a.resolve()),),
-            ).fetchone()[0]
-            self.assertGreater(size_a, 0)
+            self.assertIn(str(img_temp_off.resolve()), w3.library.small.failed)
+            self.assertFalse(w3.library.records.thumbnail(item_a).isNull())
+
+            # 외장 드라이브 재연결 후 원본을 열면 failed 캐시가 무효화되어 160px 썸네일이 재생성됨
+            shutil.move(str(parked), str(img_temp_off))
+            self.assertTrue(w3.load(img_temp_off))
+            self.assertNotIn(str(img_temp_off.resolve()), w3.library.small.failed)
+            w3.library.records.thumbnail(item_off)
+            end = time.monotonic() + 10.0
+            while str(img_temp_off.resolve()) not in w3.library.small.cache and time.monotonic() < end:
+                self.app.processEvents()
+                time.sleep(0.01)
+            self.assertIn(str(img_temp_off.resolve()), w3.library.small.cache)
+            self.assertFalse(w3.library.records.thumbnail(item_off).isNull())
         finally:
             _close_and_wait(w3)
 
-    def test_settings_cleanup_and_reset_dialogs(self):
+    def test_settings_cleanup_keeps_recovery_timer_and_reset_blocks_db_recreate(self):
         data = self.tmp / 'settings-flow'
         img_a = _make_image(self.tmp / 'imgs3' / 'item.png', '#557799')
         (data / 'exports').mkdir(parents=True, exist_ok=True)
@@ -409,7 +460,7 @@ class TestLibraryAndMaintenanceUI(unittest.TestCase):
         _wait_jobs(w)
         w.store.save_note('테스트 노트', {'prompt': 'hello'})
 
-        # 1) 캐시·임시 데이터 정리 다이얼로그 승인
+        # 1) 캐시·임시 데이터 정리 승인 후 recovery_timer가 반드시 다시 켜져 있어야 함
         def accept_cleanup():
             modal = self.app.activeModalWidget()
             self.assertIsInstance(modal, QMessageBox)
@@ -418,13 +469,14 @@ class TestLibraryAndMaintenanceUI(unittest.TestCase):
 
         QTimer.singleShot(0, accept_cleanup)
         self.assertTrue(w.cleanup_cache_dialog())
+        self.assertTrue(w.recovery_timer.isActive())
         self.assertEqual(w.store.db.execute('SELECT count(*) FROM notes').fetchone()[0], 1)
         self.assertEqual(
             w.store.db.execute('SELECT coalesce(sum(length(thumbnail)),0) FROM image_index').fetchone()[0],
             0,
         )
 
-        # 2) 사용자 데이터 초기화 다이얼로그 승인 → 백업 이동 + 앱 종료 + 새 DB 미생성 확인
+        # 2) 사용자 데이터 초기화 승인 → 백업 이동 + 앱 종료 + 예약 색인/종료 시 새 DB 미생성 확인
         def accept_reset():
             modal = self.app.activeModalWidget()
             checkboxes = modal.findChildren(QCheckBox)
@@ -435,6 +487,9 @@ class TestLibraryAndMaintenanceUI(unittest.TestCase):
             self.assertTrue(reset_btn.isEnabled())
 
             def close_info():
+                # 완료 팝업이 열린 동안 start_index가 불려도 DB를 재생성하지 않아야 함
+                w.pending_index.add(str(img_a.resolve()))
+                w.start_index()
                 info_box = self.app.activeModalWidget()
                 if isinstance(info_box, QMessageBox):
                     info_box.accept()
@@ -447,7 +502,6 @@ class TestLibraryAndMaintenanceUI(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(w.data_reset_ready)
         self.assertTrue(w.closed)
-        # 종료 과정에서 library.sqlite3가 재생성되지 않아야 함
         self.assertFalse((data / 'library.sqlite3').exists())
         self.assertTrue((data / 'exports' / 'saved.png').is_file())
         backups = [p for p in data.iterdir() if p.name.startswith(RESET_BACKUP_PREFIX)]

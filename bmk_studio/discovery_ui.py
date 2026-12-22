@@ -108,7 +108,7 @@ class DiscoveryMixin:
 
     def visible_paths(self):return [self.library.proxy.index(n,0).data(Qt.ItemDataRole.UserRole) for n in range(self.library.proxy.rowCount())]
 
-    def _discovery_icons_bulk(self,paths):
+    def _discovery_icons_bulk(self,paths,*,request_missing=True):
         """갤러리 캐시·큰 썸네일 큐를 오염시키지 않고 전용 벌크 SQL로 썸네일 아이콘을 일괄 로드합니다."""
         icons={}
         missing=[]
@@ -118,6 +118,7 @@ class DiscoveryMixin:
                 icons[path]=cached
             else:
                 missing.append(path)
+        empty_thumbs=[]
         if missing and self.library.database:
             from contextlib import closing
             from .core import connect_db
@@ -126,10 +127,19 @@ class DiscoveryMixin:
                     chunk=missing[offset:offset+400]
                     placeholders=','.join('?' for _ in chunk)
                     for path,blob in db.execute(f'SELECT path,thumbnail FROM image_index WHERE path IN ({placeholders})',chunk):
-                        if not blob:continue
+                        if not blob:
+                            empty_thumbs.append(path)
+                            continue
                         pix=QPixmap()
                         if pix.loadFromData(blob):
                             icons[path]=QIcon(pix)
+        if request_missing and empty_thumbs and getattr(self.library,'small',None):
+            for path in empty_thumbs:
+                blob=self.library.small.get(path)
+                if blob:
+                    pix=QPixmap()
+                    if pix.loadFromData(blob):
+                        icons[path]=QIcon(pix)
         return icons
 
     def show_discovery_paths(self,paths,ordered=False):
@@ -158,6 +168,24 @@ class DiscoveryMixin:
             for path in paths[:200]:
                 child=QTreeWidgetItem([Path(path).name]);child.setToolTip(0,path);child.setData(0,Qt.ItemDataRole.UserRole,[path])
                 parent.addChild(child)
+        waiting_tree_items={}
+        def register_waiting(p,widget_item):
+            waiting_tree_items.setdefault(p,[]).append(widget_item)
+        def on_small_ready(path,blob):
+            targets=waiting_tree_items.pop(path,None)
+            if not targets or not blob:return
+            pix=QPixmap()
+            if not pix.loadFromData(blob):return
+            ic=QIcon(pix)
+            for widget_item in targets:
+                widget_item.setIcon(0,ic)
+        small=getattr(self.library,'small',None)
+        if small is not None:
+            small.ready_item.connect(on_small_ready)
+            def _disconnect_small(*_args):
+                try:small.ready_item.disconnect(on_small_ready)
+                except (TypeError,RuntimeError):pass
+            dialog.finished.connect(_disconnect_small)
         def load_visible_group_icons(*_args):
             need=[]
             vp=tree.viewport().rect()
@@ -172,6 +200,7 @@ class DiscoveryMixin:
                 parent.setData(0,Qt.ItemDataRole.UserRole+2,True)
                 ic=icon_map.get(p)
                 if ic:parent.setIcon(0,ic)
+                else:register_waiting(p,parent)
         def load_group_icons(parent_item):
             if parent_item.data(0,Qt.ItemDataRole.UserRole+1):return
             parent_item.setData(0,Qt.ItemDataRole.UserRole+1,True)
@@ -181,13 +210,16 @@ class DiscoveryMixin:
                 cp=parent_item.child(idx).data(0,Qt.ItemDataRole.UserRole) or []
                 if cp:child_paths.append(cp[0])
             icon_map=self._discovery_icons_bulk(([paths[0]] if paths else [])+child_paths)
-            if paths and parent_item.icon(0).isNull() and paths[0] in icon_map:
+            if paths and parent_item.icon(0).isNull():
                 parent_item.setData(0,Qt.ItemDataRole.UserRole+2,True)
-                parent_item.setIcon(0,icon_map[paths[0]])
+                if paths[0] in icon_map:parent_item.setIcon(0,icon_map[paths[0]])
+                else:register_waiting(paths[0],parent_item)
             for idx in range(parent_item.childCount()):
                 child=parent_item.child(idx)
                 cp=child.data(0,Qt.ItemDataRole.UserRole) or []
-                if cp and cp[0] in icon_map:child.setIcon(0,icon_map[cp[0]])
+                if cp:
+                    if cp[0] in icon_map:child.setIcon(0,icon_map[cp[0]])
+                    else:register_waiting(cp[0],child)
         load_visible_group_icons()
         tree.itemExpanded.connect(load_group_icons)
         tree.verticalScrollBar().valueChanged.connect(load_visible_group_icons)
@@ -229,12 +261,29 @@ class DiscoveryMixin:
         entries=[]
         for score,path in result['matches']:
             item=QListWidgetItem(f'{score:.3f} · {Path(path).name}');item.setData(Qt.ItemDataRole.UserRole,path);item.setToolTip(path);items.addItem(item);entries.append((item,path))
+        waiting_list_items={}
+        def on_sem_small_ready(path,blob):
+            targets=waiting_list_items.pop(path,None)
+            if not targets or not blob:return
+            pix=QPixmap()
+            if not pix.loadFromData(blob):return
+            ic=QIcon(pix)
+            for list_item in targets:
+                list_item.setIcon(ic)
+        small=getattr(self.library,'small',None)
+        if small is not None:
+            small.ready_item.connect(on_sem_small_ready)
+            def _disconnect_sem_small(*_args):
+                try:small.ready_item.disconnect(on_sem_small_ready)
+                except (TypeError,RuntimeError):pass
+            dialog.finished.connect(_disconnect_sem_small)
         # 첫 화면 20개는 즉시 벌크 로드하고, 나머지는 짧은 타이머 청크로 UI 멈춤 없이 채웁니다.
         first_chunk=entries[:20]
         if first_chunk:
             first_icons=self._discovery_icons_bulk([p for _,p in first_chunk])
             for item,p in first_chunk:
                 if p in first_icons:item.setIcon(first_icons[p])
+                else:waiting_list_items.setdefault(p,[]).append(item)
         rest_cursor=[20]
         icon_timer=QTimer(dialog);icon_timer.setInterval(15)
         def load_more_icons():
@@ -244,6 +293,7 @@ class DiscoveryMixin:
             chunk_icons=self._discovery_icons_bulk([p for _,p in chunk])
             for item,p in chunk:
                 if p in chunk_icons:item.setIcon(chunk_icons[p])
+                else:waiting_list_items.setdefault(p,[]).append(item)
             if rest_cursor[0]>=len(entries):icon_timer.stop()
         icon_timer.timeout.connect(load_more_icons)
         if len(entries)>20:icon_timer.start()

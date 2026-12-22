@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import os
-import shutil
+import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime
@@ -12,10 +12,59 @@ from .core import connect_db
 from .data_location import INCOMPLETE, LOCK
 
 RESET_BACKUP_PREFIX = '.reset-backup-'
+# disk_browser._cache_target()이 생성하는 SHA256(64 hex) + .png 캐시 파일만 식별합니다.
+FOLDER_THUMB_RE = re.compile(r'^[0-9a-f]{64}\.png$')
+
+# BMK AI Studio가 사용자 데이터 폴더 안에서 직접 생성·관리하는 항목 화이트리스트
+MANAGED_RESET_ALWAYS = {
+    'library.sqlite3',
+    'library.sqlite3-wal',
+    'library.sqlite3-shm',
+    'library.sqlite3-journal',
+    'sessions.sqlite3',
+    'sessions.sqlite3-wal',
+    'sessions.sqlite3-shm',
+    'sessions.sqlite3-journal',
+    'sessions',
+    'recovery',
+    'folder-thumbnails',
+    'clipboard',
+    'crop_sources',
+    'masks',
+    'note-sync-backups',
+    'note_sync_cache.json',
+}
+MANAGED_RESET_OPTIONAL = {
+    'exports': 'keep_exports',
+    'models': 'keep_models',
+    'wildcards': 'keep_wildcards',
+}
+
+
+class ResetRollbackError(RuntimeError):
+    """초기화 중간 실패 후 기존 위치로의 롤백까지 일부 실패했을 때 발생합니다."""
+
+    def __init__(self, backup_dir: Path, failed_restore: list[str], cause: Exception):
+        self.backup_dir = Path(backup_dir)
+        self.failed_restore = list(failed_restore)
+        self.cause = cause
+        names = ', '.join(self.failed_restore)
+        super().__init__(
+            f'초기화 중 오류가 발생했고 일부 항목을 원래 위치로 되돌리지 못했습니다: {names}\n'
+            f'백업 폴더에서 데이터를 확인하세요: {self.backup_dir}\n원인: {cause}'
+        )
+
+
+def _norm_name(name: str) -> str:
+    return name.casefold() if os.name == 'nt' else name
 
 
 def is_reset_backup_name(name: str) -> bool:
-    return isinstance(name, str) and name.startswith(RESET_BACKUP_PREFIX)
+    return isinstance(name, str) and _norm_name(name).startswith(_norm_name(RESET_BACKUP_PREFIX))
+
+
+def is_folder_thumbnail_name(name: str) -> bool:
+    return isinstance(name, str) and bool(FOLDER_THUMB_RE.match(name))
 
 
 def format_bytes(size: int) -> str:
@@ -48,7 +97,7 @@ def _folder_thumbnail_stats(root: Path) -> tuple[int, int]:
     try:
         with os.scandir(folder) as scan:
             for entry in scan:
-                if not entry.name.lower().endswith('.png'):
+                if not is_folder_thumbnail_name(entry.name):
                     continue
                 try:
                     if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
@@ -105,7 +154,7 @@ def estimate_cache_bytes(root) -> dict:
 
 
 def clear_thumbnails(root, *, include_small: bool = True, vacuum: bool = True) -> dict:
-    """탐색 썸네일 폴더와 DB 썸네일(512px 및 선택적 160px)을 비우고 필요 시 DB를 압축합니다.
+    """탐색 썸네일 폴더(SHA256 캐시 파일)와 DB 썸네일(512px 및 선택적 160px)을 비우고 필요 시 DB를 압축합니다.
 
     호출 전 관련 백그라운드 썸네일/색인 작업과 열린 메인 DB 연결이 정리되어 있어야 합니다.
     """
@@ -118,7 +167,7 @@ def clear_thumbnails(root, *, include_small: bool = True, vacuum: bool = True) -
             with os.scandir(folder) as scan:
                 targets = []
                 for entry in scan:
-                    if not entry.name.lower().endswith('.png'):
+                    if not is_folder_thumbnail_name(entry.name):
                         continue
                     try:
                         if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
@@ -248,9 +297,11 @@ def reset_user_data(
     keep_models: bool = True,
     keep_wildcards: bool = True,
 ) -> dict:
-    """사용자 데이터 폴더를 영구 삭제하지 않고 `.reset-backup-<시각>` 폴더로 안전 이동해 초기화합니다.
+    """BMK 관리 데이터만 영구 삭제 없이 `.reset-backup-<시각>` 폴더로 안전 이동해 초기화합니다.
 
-    호출 전 모든 백그라운드 작업·타이머·메인 DB 연결을 닫아야 합니다(`.bmk-studio.lock`은 유지).
+    - `--user-directory` 안에 섞여 있는 사용자 원본 이미지·무관한 하위 폴더는 절대 이동하지 않습니다.
+    - 같은 볼륨 내 `os.rename`을 사용하며, 중간 실패 시 이미 이동한 항목을 역순 롤백합니다.
+    - 호출 전 모든 백그라운드 작업·타이머·메인 DB 연결을 닫아야 합니다(`.bmk-studio.lock`은 유지).
     """
     root_path = Path(root).resolve()
     if not root_path.is_dir():
@@ -260,18 +311,25 @@ def reset_user_data(
     for rel in ('library.sqlite3', 'sessions.sqlite3', Path('recovery') / 'sessions.sqlite3'):
         _checkpoint_sqlite_if_exists(root_path / rel)
 
-    keep = {LOCK, INCOMPLETE}
-    if keep_exports:
-        keep.add('exports')
-    if keep_models:
-        keep.add('models')
-    if keep_wildcards:
-        keep.add('wildcards')
+    optional_flags = {
+        'keep_exports': keep_exports,
+        'keep_models': keep_models,
+        'keep_wildcards': keep_wildcards,
+    }
+    target_names = {_norm_name(name) for name in MANAGED_RESET_ALWAYS}
+    for folder_name, flag_name in MANAGED_RESET_OPTIONAL.items():
+        if not optional_flags[flag_name]:
+            target_names.add(_norm_name(folder_name))
+    reserved = {_norm_name(LOCK), _norm_name(INCOMPLETE)}
 
     entries = []
     kept = []
     for entry in sorted(root_path.iterdir(), key=lambda p: p.name.casefold()):
-        if entry.name in keep or is_reset_backup_name(entry.name):
+        norm = _norm_name(entry.name)
+        if norm in reserved or is_reset_backup_name(entry.name) or norm not in target_names:
+            kept.append(entry.name)
+            continue
+        if _is_link_or_junction(entry):
             kept.append(entry.name)
             continue
         entries.append(entry)
@@ -287,10 +345,25 @@ def reset_user_data(
         suffix += 1
     backup_dir.mkdir(exist_ok=False)
 
-    moved = []
-    for entry in entries:
-        dest = backup_dir / entry.name
-        shutil.move(str(entry), str(dest))
-        moved.append(entry.name)
+    moved_pairs: list[tuple[Path, Path]] = []
+    try:
+        for entry in entries:
+            dest = backup_dir / entry.name
+            os.rename(entry, dest)
+            moved_pairs.append((entry, dest))
+    except Exception as exc:
+        failed_restore: list[str] = []
+        for orig, dest in reversed(moved_pairs):
+            try:
+                os.rename(dest, orig)
+            except OSError:
+                failed_restore.append(orig.name)
+        if not failed_restore:
+            try:
+                backup_dir.rmdir()
+            except OSError:
+                pass
+            raise
+        raise ResetRollbackError(backup_dir, failed_restore, exc) from exc
 
-    return {'backup_dir': str(backup_dir), 'moved': moved, 'kept': kept}
+    return {'backup_dir': str(backup_dir), 'moved': [orig.name for orig, _ in moved_pairs], 'kept': kept}

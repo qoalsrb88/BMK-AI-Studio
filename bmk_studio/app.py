@@ -420,6 +420,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         if self.jobs:
             self.library.resume_search()
             if getattr(self,'active_workspace',None)=='disk':self.disk_browser.set_active(True)
+            self.recovery_timer.start()
             self.resume_note_sync()
             self.error('진행 중인 백그라운드 작업이 시작되었습니다. 완료 후 다시 시도하세요.');return False
         summary=None
@@ -435,6 +436,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             self.disk_browser.icons.clear();self.disk_browser._cache_bytes=0
             self.library.resume_search()
             if getattr(self,'active_workspace',None)=='disk':self.disk_browser.set_active(True)
+            self.recovery_timer.start()
             self.resume_note_sync()
         if summary is not None:
             self.statusBar().showMessage(f"캐시·임시 데이터 정리 완료 · 약 {format_bytes(summary['total_bytes'])} 비움" + (' · DB 압축됨' if summary['vacuumed'] else ''),6000)
@@ -475,9 +477,12 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         if self.jobs:
             self.library.resume_search()
             if getattr(self,'active_workspace',None)=='disk':self.disk_browser.set_active(True)
+            self.recovery_timer.start()
             self.resume_note_sync()
             self.error('진행 중인 백그라운드 작업이 있습니다. 완료 또는 취소 후 다시 시도하세요.');return False
-        from .maintenance import reset_user_data
+        from .maintenance import ResetRollbackError,reset_user_data
+        # 예약된 색인 재시도(QTimer.singleShot)가 백업 이동·완료 팝업 도중 새 DB를 생성하지 않도록 선제 차단합니다.
+        self.closing_requested=True;self.index_cancelled=True;self.pending_index.clear()
         try:
             self.store.db.close()
             result=reset_user_data(
@@ -486,10 +491,18 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
                 keep_models=keep_models.isChecked(),
                 keep_wildcards=keep_wildcards.isChecked(),
             )
+        except ResetRollbackError as exc:
+            # 부분 이동 롤백까지 실패한 경우 빈 DB를 새로 열지 않고 백업 위치를 안내한 뒤 안전 종료합니다.
+            self.data_reset_ready=True
+            QMessageBox.critical(parent or self,'사용자 데이터 초기화 중단',str(exc)+'\n\n추가 손상을 막기 위해 앱을 종료합니다.')
+            self.close()
+            return True
         except Exception as exc:
+            self.closing_requested=False;self.index_cancelled=False
             self.store.db=connect_db(self.store.root/'library.sqlite3',wal=True)
             self.library.resume_search()
             if getattr(self,'active_workspace',None)=='disk':self.disk_browser.set_active(True)
+            self.recovery_timer.start()
             self.resume_note_sync()
             self.error('사용자 데이터 초기화 실패: '+str(exc));return False
         self.data_reset_ready=True
@@ -1085,8 +1098,11 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.update_view_state_badge()
         self.save_window_state()
         self.schedule_workspace_status()
-        if hasattr(self,'library') and prev_path!=str(self.path):
-            self.library.viewport().update()
+        if hasattr(self,'library'):
+            if getattr(self.library,'small',None):
+                self.library.small.invalidate(str(self.path))
+            if prev_path!=str(self.path):
+                self.library.viewport().update()
         return True
     def show_branch(self):
         branch=self.branch_choice.currentData()
@@ -1128,6 +1144,8 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
                 self.library_items[item.path]=item;self.searchable[item.path]=item.title.casefold()
             if hasattr(self,'disk_browser'):self.disk_browser.refresh_library_membership()
         for key,stamp in stamps.items():
+            if getattr(self.library,'small',None):
+                self.library.small.invalidate(key)
             if self.index_stamps.get(key)!=stamp:self.pending_index.add(key)
         self.start_index()
         if self.search.text() or self.library.filters or self.library.transient_paths is not None:
@@ -1155,7 +1173,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             self.task(changed,refresh)
 
     def start_index(self):
-        if self.closing_requested or getattr(self,'index_cancelled',False) or self.index_job or not self.pending_index:return
+        if self.closed or self.closing_requested or self.data_reset_ready or self.data_switch_ready or getattr(self,'index_cancelled',False) or self.index_job or not self.pending_index:return
         paths=list(self.pending_index)[:64];self.pending_index.difference_update(paths)
         self.indexing=set(paths)
         job=IndexJob(paths,self.store.root);self.index_job=job;self.jobs.append(job)
@@ -1254,8 +1272,28 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.store.reveal_paths(paths);self.removed_paths.difference_update(paths)
         # Restore references without navigation or changing the current search.
         self.add_paths(sorted(paths),False)
-        missing=sum(not Path(path).is_file() for path in paths)
-        self.statusBar().showMessage(f'목록 제거를 되돌렸습니다. 현재 검색은 유지됩니다.'+(f' 파일이 없는 {missing}개는 다시 표시할 수 없습니다.' if missing else ''))
+        # 원본 파일이 일시적으로 없는(예: 외장 드라이브 분리·삭제) 항목도 저장된 색인 참조로 즉시 복원합니다.
+        unresolved=[p for p in sorted(paths) if p not in self.library_items]
+        restored_missing=0
+        if unresolved:
+            ref_entries=[];ref_stamps=[]
+            for offset in range(0,len(unresolved),400):
+                chunk=unresolved[offset:offset+400]
+                placeholders=','.join('?' for _ in chunk)
+                for p,stamp in self.store.db.execute(f'SELECT path,stamp FROM image_index WHERE path IN ({placeholders})',chunk):
+                    if p in self.library_items:continue
+                    ref_entries.append((p,Path(p).name));ref_stamps.append((p,stamp))
+            if ref_entries:
+                self.library.seed_mtime_meta(ref_stamps)
+                for item in self.library.add_paths(ref_entries):
+                    self.library_items[item.path]=item;self.searchable[item.path]=item.title.casefold()
+                for p,stamp in ref_stamps:self.index_stamps[p]=stamp
+                if hasattr(self,'disk_browser'):self.disk_browser.refresh_library_membership()
+                if self.search.text() or self.library.filters or self.library.transient_paths is not None:
+                    self.search_changed(self.search.text())
+                restored_missing=len(ref_entries)
+        unrestorable=len(unresolved)-restored_missing
+        self.statusBar().showMessage(f'목록 제거를 되돌렸습니다. 현재 검색은 유지됩니다.'+(f' 색인 기록이 없는 {unrestorable}개는 복원할 수 없습니다.' if unrestorable else ''))
     def _export_dir(self,fallback=None):
         state=self.store.state('window')
         if isinstance(state,dict) and isinstance(state.get('export_dir'),str) and state['export_dir'].strip():

@@ -1,5 +1,6 @@
 """비어 있는 라이브러리 160px 기본 썸네일을 원본에서 백그라운드 온디맨드로 재생성합니다."""
 import io
+import sqlite3
 from collections import OrderedDict
 from contextlib import closing
 from pathlib import Path
@@ -22,7 +23,11 @@ class SmallThumbnailJob(QThread):
         from PIL import Image, ImageOps
         from .color import high_precision
 
-        with closing(connect_db(self.database, wal=False)) as db:
+        try:
+            db_conn = connect_db(self.database, wal=False)
+        except sqlite3.Error:
+            return
+        with closing(db_conn) as db:
             for path in self.paths:
                 if self.isInterruptionRequested():
                     break
@@ -59,12 +64,17 @@ class SmallThumbnailJob(QThread):
                             )
                     if stamp == file_stamp(target):
                         self.ready.emit(path, blob)
+                except sqlite3.OperationalError:
+                    # DB 잠금 등 일시 오류는 영구 실패로 고정하지 않고 다음 조회 때 재시도합니다.
+                    continue
                 except Exception:
                     self.failed.emit(path)
 
 
 class SmallThumbnails(QObject):
     """화면에 보이는 라이브러리 카드 중 160px 썸네일이 비어 있는 항목을 온디맨드로 채웁니다."""
+
+    ready_item = Signal(str, object)
 
     def __init__(self, view):
         super().__init__(view)
@@ -74,6 +84,7 @@ class SmallThumbnails(QObject):
         self.failed = set()
         self.job = None
         self.paused = False
+        self._dropped = False
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.start)
@@ -84,13 +95,19 @@ class SmallThumbnails(QObject):
             return self.cache[path]
         if self.paused or not self.view.database or path in self.failed:
             return None
-        if not self.job or path not in self.job.paths:
+        in_flight = (
+            self.job is not None
+            and not self.job.isInterruptionRequested()
+            and path in self.job.paths
+        )
+        if not in_flight:
             if path in self.pending:
                 self.pending.move_to_end(path)
             else:
                 self.pending[path] = None
             while len(self.pending) > 256:
                 self.pending.popitem(last=False)
+                self._dropped = True
         if not self.job and not self.timer.isActive():
             self.timer.start(20)
         return None
@@ -108,6 +125,7 @@ class SmallThumbnails(QObject):
         job.failed.connect(self.failed.add)
 
         def finish():
+            was_interrupted = job.isInterruptionRequested()
             if self.view.owner and job in self.view.owner.jobs:
                 self.view.owner.jobs.remove(job)
             if self.job is job:
@@ -115,6 +133,9 @@ class SmallThumbnails(QObject):
             job.deleteLater()
             if not self.paused and self.pending:
                 self.timer.start(10)
+            elif not self.paused and (self._dropped or was_interrupted):
+                self._dropped = False
+                self.view.viewport().update()
 
         job.finished.connect(finish)
         job.start()
@@ -136,6 +157,7 @@ class SmallThumbnails(QObject):
         if item is not None and 0 <= item.position < len(self.view.records.rows):
             index = self.view.records.index(item.position)
             self.view.records.dataChanged.emit(index, index, [Qt.ItemDataRole.DecorationRole])
+        self.ready_item.emit(path, blob)
 
     def invalidate(self, path):
         self.cache.pop(path, None)
@@ -145,6 +167,7 @@ class SmallThumbnails(QObject):
         self.cache.clear()
         self.pending.clear()
         self.failed.clear()
+        self._dropped = False
 
     def pause(self):
         self.paused = True
@@ -155,5 +178,6 @@ class SmallThumbnails(QObject):
 
     def resume(self):
         self.paused = False
+        self.failed.clear()
         self.view.records.icons.clear()
         self.view.viewport().update()
