@@ -66,6 +66,7 @@ def _close_and_wait(window, timeout=10.0):
     while not window.closed and time.monotonic() < end:
         app.processEvents()
         time.sleep(0.01)
+    window.deleteLater()
     for _ in range(5):
         app.processEvents()
 
@@ -448,9 +449,14 @@ class TestLibraryAndMaintenanceUI(unittest.TestCase):
             # 유사 이미지 결과 창에서 빈 아이콘이 ready_item으로 실시간 갱신되는지 직접 확인
             from PySide6.QtWidgets import QTreeWidget
             got_icon = []
+            dialog_deadline = time.monotonic() + 10.0
 
             def check_similar_dialog():
                 dlg = self.app.activeModalWidget()
+                if time.monotonic() > dialog_deadline:
+                    if dlg is not None:
+                        dlg.reject()
+                    return
                 if dlg is None:
                     QTimer.singleShot(20, check_similar_dialog)
                     return
@@ -530,6 +536,8 @@ class TestLibraryAndMaintenanceUI(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(w.data_reset_ready)
         self.assertTrue(w.closed)
+        w.deleteLater()
+        self.app.processEvents()
         self.assertFalse((data / 'library.sqlite3').exists())
         self.assertTrue((data / 'exports' / 'saved.png').is_file())
         backups = [p for p in data.iterdir() if p.name.startswith(RESET_BACKUP_PREFIX)]
