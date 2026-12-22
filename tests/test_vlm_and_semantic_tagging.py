@@ -7,22 +7,28 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from unittest.mock import patch
+
 from PIL import Image
 
-from bmk_studio.core import Store, file_stamp
+from bmk_studio.core import Store, file_stamp, fingerprint
 from bmk_studio.data_location import copy_data
 from bmk_studio.library_disk import SearchJob
 from bmk_studio.maintenance import reset_user_data
 from bmk_studio.model_download import MODELS
+from bmk_studio.relink import relink_source
 from bmk_studio.semantic import search as semantic_search
 from bmk_studio.tag_format import (
     TagItem,
     TagSemanticInfo,
     build_combined_copy_text,
     build_vlm_only_copy_text,
+    classify_tags,
+    compute_vlm_anchor_tags,
     default_tag_format_settings,
     format_copy_groups_to_text,
     format_single_tag,
+    load_bundled_tag_pack,
     normalize_vlm_weight,
     partition_tags_for_ui,
     wd_scores_to_tag_items,
@@ -38,11 +44,14 @@ from bmk_studio.vlm import (
     is_insecure_remote_http_url,
     is_loopback_url,
     list_vlm_models,
+    merge_vlm_settings,
     normalize_vlm_base_url,
     parse_vlm_details_response,
     prepare_image_for_vlm,
     test_vlm_connection,
+    validate_vlm_api_key_format,
 )
+from bmk_studio.vlm_batch import VlmSingleJob
 from bmk_studio.vlm_secrets import load_vlm_secrets, sanitize_error_snippet, save_vlm_secrets, secrets_path
 
 
@@ -144,6 +153,38 @@ class ModelAndTagFormatTests(unittest.TestCase):
         combined = build_combined_copy_text(part['copy_groups'], ['soft silk sheen'], cfg, 'phrases', 1.0)
         self.assertEqual(combined, 'amiya,\nlong hair,\nsoft silk sheen,')
 
+    def test_real_tagpack_classification_and_release_path_policy(self):
+        from scripts.package_release import _is_private_path
+
+        self.assertFalse(_is_private_path(Path('_internal/bmk_studio/tagpack/tagpack.json.gz')))
+        self.assertTrue(_is_private_path(Path('_internal/vlm-secrets.private.json')))
+
+        pack = load_bundled_tag_pack()
+        if pack is not None:
+            cls = classify_tags([
+                TagItem('long_hair', 'general', 0.9),
+                TagItem('pleated_skirt', 'general', 0.9),
+                TagItem('my_custom_long_ribbon_hair', 'general', 0.8),
+            ], pack)
+            self.assertEqual(cls['general:long_hair'].primary, 'body/hair')
+            self.assertTrue(cls['general:pleated_skirt'].primary.startswith('clothes/'))
+            # organize(key, pack, options) guess 경로 정상 호출 검증
+            self.assertIn('general:my_custom_long_ribbon_hair', cls)
+
+    def test_compute_vlm_anchor_tags_matches_preset_and_blacklist(self):
+        scores = {
+            'scores': [
+                {'tag': 'long_hair', 'category': 0, 'score': 0.95},
+                {'tag': 'outdoors', 'category': 0, 'score': 0.90},
+                {'tag': 'bad_tag', 'category': 0, 'score': 0.92},
+            ]
+        }
+        cfg = default_tag_format_settings()
+        cfg['extraction_preset'] = 'raw-all'
+        cfg['blacklist'] = ['bad_tag']
+        anchors = compute_vlm_anchor_tags(scores, cfg, pack=None)
+        self.assertEqual(anchors, ['long_hair', 'outdoors'])
+
 
 class VlmSecretsAndEngineTests(unittest.TestCase):
     def setUp(self):
@@ -163,6 +204,59 @@ class VlmSecretsAndEngineTests(unittest.TestCase):
                 sanitize_error_snippet(f'auth error for {secret_val}', secret_val),
                 'auth error for [REDACTED]',
             )
+            if os.name == 'nt':
+                with patch('bmk_studio.vlm_secrets._dpapi_protect', return_value=None):
+                    with self.assertRaises(RuntimeError):
+                        save_vlm_secrets(tmp, {'openai': 'new-key-should-not-write'})
+                # 기존 비밀 파일이 보존되었는지 확인
+                self.assertEqual(load_vlm_secrets(tmp), {'openai': secret_val})
+
+    def test_api_key_newline_rejected_and_truncated_json_rejected(self):
+        with self.assertRaises(VlmError) as ctx:
+            validate_vlm_api_key_format('sk-abc\ndef', 'openai')
+        self.assertEqual(ctx.exception.code, 'auth')
+        self.assertNotIn('sk-abc', str(ctx.exception))
+
+        # 비활성 프로필 쿼리 포함 URL은 merge_vlm_settings에서 정화됨
+        merged = merge_vlm_settings({
+            'active_provider': 'ollama',
+            'profiles': {'gemini': {'base_url': 'https://generativelanguage.googleapis.com/v1beta?key=LEAK', 'model': 'gemini-2.5-flash'}},
+        })
+        self.assertNotIn('LEAK', merged['profiles']['gemini']['base_url'])
+
+        # 잘린 JSON / 닫히지 않은 <think> 거부
+        with self.assertRaises(VlmError) as ctx_json:
+            parse_vlm_details_response('{"details":[{"category":"outfit","text":"silk', style='phrases')
+        self.assertEqual(ctx_json.exception.code, 'invalid_response')
+
+        with self.assertRaises(VlmError) as ctx_think:
+            parse_vlm_details_response('<think>still thinking without close tag', style='phrases')
+        self.assertEqual(ctx_think.exception.code, 'invalid_response')
+
+        # finish_reason='length' 및 Gemini MAX_TOKENS 거부
+        im = Image.new('RGB', (64, 64), (10, 20, 30))
+        cfg = default_vlm_settings()
+        cfg['active_provider'] = 'openai'
+        with self.assertRaises(VlmError) as ctx_len:
+            enrich_image_with_vlm(
+                image_source=im,
+                anchor_tags=[],
+                settings=cfg,
+                secrets={'openai': 'sk-valid'},
+                transport=lambda *a: HttpResponseData(200, json.dumps({'choices': [{'finish_reason': 'length', 'message': {'content': '{"details":['}}]})),
+            )
+        self.assertEqual(ctx_len.exception.code, 'invalid_response')
+
+        cfg['active_provider'] = 'gemini'
+        with self.assertRaises(VlmError) as ctx_max:
+            enrich_image_with_vlm(
+                image_source=im,
+                anchor_tags=[],
+                settings=cfg,
+                secrets={'gemini': 'valid-key'},
+                transport=lambda *a: HttpResponseData(200, json.dumps({'candidates': [{'finishReason': 'MAX_TOKENS', 'content': {'parts': [{'text': '{"details":['}]}}]})),
+            )
+        self.assertEqual(ctx_max.exception.code, 'invalid_response')
 
     def test_url_validation_and_fallback_detection(self):
         self.assertEqual(normalize_vlm_base_url('https://api.openai.com/v1///'), 'https://api.openai.com/v1')
@@ -347,6 +441,72 @@ class VlmPersistenceSearchAndMaintenanceTests(unittest.TestCase):
             self.assertIn('vlm-secrets.private.json', reset_summary['moved'])
             self.assertFalse((root / 'vlm-secrets.private.json').exists())
             self.assertTrue((Path(reset_summary['backup_dir']) / 'vlm-secrets.private.json').is_file())
+
+    def test_relink_preserves_vlm_and_preflight_blocks_changed_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'data'
+            old_img = Path(tmp) / 'old.png'
+            new_img = Path(tmp) / 'moved.png'
+            Image.new('RGB', (96, 96), (70, 90, 110)).save(old_img)
+            new_img.write_bytes(old_img.read_bytes())
+            old_stamp = file_stamp(old_img)
+            digest = fingerprint(old_img)
+
+            store = Store(root)
+            try:
+                store.remember_source(old_img, digest)
+                store.index_image(old_img, old_stamp, 'old.png\n{}', b'')
+                ck = f'vlm-v1|source|{digest}|ollama|http://localhost:11434/v1|gemma4|raw-all|0|phrases|standard|1024|auto|h1|h2'
+                vlm_res = {'items': [{'id': 'vlm-0-x', 'category': 'lighting', 'text': 'soft moonlight glow'}]}
+                store.record_vlm_run(old_img, 'source', old_stamp, ck, vlm_res, update_search=True)
+            finally:
+                store.db.close()
+
+            relink_source(root, old_img, new_img)
+            store2 = Store(root)
+            try:
+                restored = store2.saved_vlm_run(new_img, 'source', file_stamp(new_img))
+                self.assertIsNotNone(restored)
+                self.assertEqual(restored['items'][0]['text'], 'soft moonlight glow')
+                self.assertIn('soft moonlight glow', store2.search_extras(new_img)[str(new_img.resolve())]['vlm'])
+            finally:
+                store2.db.close()
+
+            # 화면에 열린 원본 해시/스탬프가 디스크에서 교체된 경우 API 호출 자체를 차단
+            replaced_img = Path(tmp) / 'replaced.png'
+            Image.new('RGB', (96, 96), (200, 10, 10)).save(replaced_img)
+            orig_stamp = file_stamp(replaced_img)
+            orig_hash = fingerprint(replaced_img)
+            # 디스크 내용을 다른 이미지로 교체
+            Image.new('RGB', (120, 120), (10, 200, 10)).save(replaced_img)
+
+            called = [0]
+            def should_not_be_called(**kwargs):
+                called[0] += 1
+                return {'items': [{'id': 'x', 'category': 'general', 'text': 'nope'}]}
+
+            failed_events = []
+            cfg = default_vlm_settings()
+            cfg['active_provider'] = 'ollama'
+            cfg['profiles']['ollama']['model'] = 'gemma4:26b'
+            job = VlmSingleJob(
+                root=root,
+                path=str(replaced_img),
+                stamp=orig_stamp,
+                image_source=str(replaced_img),
+                anchor_tags=[],
+                settings=cfg,
+                secrets={},
+                extraction_preset='raw-all',
+                include_design_props=False,
+                source_scope='source',
+                expected_hash=orig_hash,
+            )
+            job.failed.connect(lambda code, msg, prov: failed_events.append((code, msg, prov)))
+            with patch('bmk_studio.vlm_batch.enrich_image_with_vlm', side_effect=should_not_be_called):
+                job.run()
+            self.assertEqual(called[0], 0)
+            self.assertTrue(failed_events and failed_events[0][0] == 'aborted')
 
 
 if __name__ == '__main__':

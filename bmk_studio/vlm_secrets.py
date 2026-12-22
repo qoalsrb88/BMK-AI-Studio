@@ -172,6 +172,8 @@ def save_vlm_secrets(
                 'enc': 'dpapi',
                 'data': base64.b64encode(protected).decode('ascii'),
             }
+        elif os.name == 'nt':
+            raise RuntimeError('Windows DPAPI 암호화에 실패해 API 키를 저장하지 않았습니다. 기존 비밀 파일은 보존됩니다.')
         else:
             encoded_keys[provider] = {
                 'enc': 'plain',

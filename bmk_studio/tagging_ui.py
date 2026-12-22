@@ -68,12 +68,14 @@ from .vlm import (
     VLM_PROVIDER_SET,
     VLM_REASONING_EFFORTS,
     VLM_STYLES,
+    VlmError,
     default_vlm_settings,
     find_configured_local_fallback_provider,
     is_insecure_remote_http_url,
     is_provider_configured,
     merge_vlm_settings,
     normalize_vlm_base_url,
+    validate_vlm_api_key_format,
 )
 from .vlm_secrets import load_vlm_secrets, save_vlm_secrets
 from .workspace import bar
@@ -115,6 +117,7 @@ class VlmSettingsDialog(QDialog):
         self.draft_secrets = dict(self.secrets)
         self._current_provider = self.settings['active_provider']
         self._probe_job = None
+        self._probe_seq = 0
 
         outer = QVBoxLayout(self)
         page = QWidget()
@@ -268,6 +271,9 @@ class VlmSettingsDialog(QDialog):
 
     def _on_provider_changed(self):
         self._stash_current_provider()
+        self._probe_seq += 1
+        if self._probe_job and self._probe_job.isRunning():
+            self._probe_job.requestInterruption()
         self._current_provider = self.provider_combo.currentData()
         self._load_provider_fields(self._current_provider)
 
@@ -313,6 +319,8 @@ class VlmSettingsDialog(QDialog):
         pid = self._current_provider
         prof = self.draft_profiles[pid]
         api_key = self.draft_secrets.get(pid, '')
+        self._probe_seq += 1
+        req_seq = self._probe_seq
         self.fetch_models_btn.setEnabled(False)
         self.test_btn.setEnabled(False)
         self.probe_status.setText('모델 목록을 조회하는 중…' if action_kind == 'models' else '연결을 테스트하는 중…')
@@ -324,11 +332,15 @@ class VlmSettingsDialog(QDialog):
             base_url=prof['base_url'],
             model=prof['model'],
             api_key=api_key,
-            parent=self,
+            parent=self.owner,
         )
         self._probe_job = job
+        if hasattr(self.owner, 'jobs'):
+            self.owner.jobs.append(job)
 
         def on_done(payload):
+            if req_seq != self._probe_seq or pid != self._current_provider or not self.isVisible():
+                return
             if action_kind == 'models':
                 models = payload if isinstance(payload, list) else []
                 self.model_list_combo.clear()
@@ -337,7 +349,7 @@ class VlmSettingsDialog(QDialog):
                     self.probe_status.setText('사용 가능한 모델을 찾지 못했습니다. 모델 ID를 직접 입력하세요.')
                     return
                 self.model_list_combo.addItem(f'조회된 모델 {len(models)}개 중 선택…', '')
-                for name in models[:200]:
+                for name in models:
                     self.model_list_combo.addItem(name, name)
                 self.model_list_combo.show()
                 if not self.model_edit.text().strip():
@@ -349,12 +361,20 @@ class VlmSettingsDialog(QDialog):
                 self.probe_status.setText(f'연결 성공 · {model_name} ({elapsed} ms)')
 
         def on_fail(msg: str):
+            if req_seq != self._probe_seq or pid != self._current_provider or not self.isVisible():
+                return
             self.probe_status.setText(f'실패: {msg}')
 
         def on_finish():
-            self.fetch_models_btn.setEnabled(True)
-            self.test_btn.setEnabled(True)
-            self._probe_job = None
+            if hasattr(self.owner, 'jobs') and job in self.owner.jobs:
+                self.owner.jobs.remove(job)
+            if self._probe_job is job:
+                self._probe_job = None
+            try:
+                self.fetch_models_btn.setEnabled(True)
+                self.test_btn.setEnabled(True)
+            except RuntimeError:
+                pass
             job.deleteLater()
 
         job.done.connect(on_done)
@@ -388,13 +408,38 @@ class VlmSettingsDialog(QDialog):
     def _save_and_accept(self):
         self._stash_current_provider()
         pid = self._current_provider
-        url = self.draft_profiles[pid]['base_url']
-        if url and not normalize_vlm_base_url(url):
-            QMessageBox.warning(self, 'VLM 설정 확인', 'API Base URL 형식이 올바르지 않습니다(http:// 또는 https://, 쿼리·프래그먼트 제외).')
-            return
+        # 비활성 백엔드까지 모든 프로필 URL과 API 키 형식을 검증해 쿼리 내 키 유입·평문 저장을 차단합니다.
+        validated_profiles = {}
+        for prov_id in VLM_PROVIDER_ORDER:
+            prof = self.draft_profiles.get(prov_id) or {}
+            raw_url = str(prof.get('base_url', '')).strip()
+            if raw_url:
+                norm_url = normalize_vlm_base_url(raw_url)
+                if not norm_url:
+                    QMessageBox.warning(
+                        self,
+                        'VLM 설정 확인',
+                        f"{VLM_PROVIDER_METAS[prov_id]['short_label']} API Base URL 형식이 올바르지 않습니다"
+                        '(http:// 또는 https://만 허용, 쿼리·프래그먼트·자격증명 URL 불가).',
+                    )
+                    return
+            else:
+                norm_url = ''
+            validated_profiles[prov_id] = {
+                'base_url': norm_url,
+                'model': str(prof.get('model', '')).strip(),
+            }
+            raw_key = self.draft_secrets.get(prov_id, '')
+            if raw_key:
+                try:
+                    validate_vlm_api_key_format(raw_key, prov_id)
+                except VlmError as exc:
+                    QMessageBox.warning(self, 'VLM API 키 확인', f"{VLM_PROVIDER_METAS[prov_id]['short_label']}: {exc}")
+                    return
+
         next_settings = merge_vlm_settings({
             'active_provider': pid,
-            'profiles': self.draft_profiles,
+            'profiles': validated_profiles,
             'style': self.style_combo.currentData(),
             'depth': self.depth_combo.currentData(),
             'max_dimension': self.max_dim_combo.currentData(),
@@ -402,17 +447,28 @@ class VlmSettingsDialog(QDialog):
             'weight': self.weight_spin.value(),
             'custom_instruction': self.custom_edit.toPlainText()[:600],
         })
+        try:
+            save_vlm_secrets(self.owner.store.root, self.draft_secrets, valid_providers=set(VLM_PROVIDER_SET))
+        except Exception as exc:
+            QMessageBox.critical(self, 'API 키 암호화 저장 실패', str(exc))
+            return
         self.owner.vlm_settings = next_settings
         self.owner.store.state('vlm_settings', next_settings)
-        save_vlm_secrets(self.owner.store.root, self.draft_secrets, valid_providers=set(VLM_PROVIDER_SET))
         self.owner._sync_vlm_weight_controls()
         self.owner._update_vlm_controls_state()
         self.accept()
 
-    def closeEvent(self, event):
+    def _stop_probe_if_running(self):
+        self._probe_seq += 1
         if self._probe_job and self._probe_job.isRunning():
             self._probe_job.requestInterruption()
-            self._probe_job.wait(1500)
+
+    def done(self, result):
+        self._stop_probe_if_running()
+        super().done(result)
+
+    def closeEvent(self, event):
+        self._stop_probe_if_running()
         super().closeEvent(event)
 
 
@@ -428,11 +484,15 @@ class TaggingMixin:
         self.disabled_vlm_ids: set[str] = set()
         self.vlm_busy = False
         self.vlm_job = None
+        self.vlm_single_job = None
+        self.vlm_batch_job = None
         self._vlm_generation = 0
         self._last_vlm_refusal_provider: Optional[str] = None
         self._tag_pack = None
         self._tag_pack_checked = False
         self._last_partition: Optional[dict] = None
+        self._pending_excluded_tags: list = []
+        self._excluded_rendered = False
         self._classifications_cache_key = None
         self._classifications_cache: dict = {}
 
@@ -547,6 +607,12 @@ class TaggingMixin:
         self.options_flow = flow(self.design_props_check, self.line_break_check, self.reset_toggles_btn, self.view_mode_btn)
         tl.addWidget(self.options_flow)
 
+        self.tag_pack_notice = caption('', 'muted')
+        self.tag_pack_notice.setWordWrap(True)
+        self.tag_pack_notice.setStyleSheet('color: #d97706;')
+        self.tag_pack_notice.hide()
+        tl.addWidget(self.tag_pack_notice)
+
         self.raw_cat_row = Flow(4)
         self.raw_cat_checks: dict[str, QCheckBox] = {}
         for cat in TAG_CATEGORIES:
@@ -642,6 +708,7 @@ class TaggingMixin:
         self.excluded_section = Section('tag_excluded', '프리셋 제외 태그 (클릭해 예외 포함)', expanded=False)
         self.excluded_flow = Flow(6)
         self.excluded_section.add(self.excluded_flow)
+        self.excluded_section.toggled.connect(self._on_excluded_section_toggled)
         self.excluded_section.hide()
         tl.addWidget(self.excluded_section)
 
@@ -914,13 +981,49 @@ class TaggingMixin:
                 widget.setParent(None)
                 widget.deleteLater()
 
+    def _render_excluded_chips(self):
+        if self._excluded_rendered:
+            return
+        self._excluded_rendered = True
+        self.excluded_flow.clear()
+        settings = self._current_tag_format_settings()
+        syntax_mode = settings['syntax_mode']
+        replace_underscores = settings['replace_underscores']
+        for tag in self._pending_excluded_tags:
+            norm = normalize_tag_name(tag.name)
+            formatted = format_single_tag(tag.name, tag.category, syntax_mode, replace_underscores)
+            chip = QPushButton(f'+ {formatted}')
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setProperty('_chip_label', f'+ {formatted}')
+            chip.setProperty('_chip_suffix', '')
+            chip.setToolTip(f'{formatted} · 클릭하면 현재 프리셋에 예외 포함합니다.')
+            chip.setStyleSheet(_chip_stylesheet('#64748b', active=True, excluded_style=True))
+            chip.clicked.connect(lambda _checked=False, n=norm: self._include_excluded_tag(n))
+            self.excluded_flow.add(chip)
+
+    def _on_excluded_section_toggled(self, _key: str, expanded: bool):
+        if expanded and self._pending_excluded_tags and not self._excluded_rendered:
+            self._render_excluded_chips()
+
     def render_tags(self, *_args):
         self.tag_list.clear()
         self._clear_layout_widgets(self.tag_chips_layout)
         self.excluded_flow.clear()
+        self._pending_excluded_tags = []
+        self._excluded_rendered = False
         self.excluded_section.hide()
 
         settings = self._current_tag_format_settings()
+        pack = self._ensure_tag_pack()
+        pack_available = pack is not None
+        if settings['extraction_preset'] != 'raw-all' and not pack_available:
+            self.tag_pack_notice.setText(
+                '시맨틱 태그 팩(tagpack.json.gz)이 없어 일반 태그만 필터됩니다. 전체 시맨틱 분류를 쓰려면 태그 팩을 배치하세요.'
+            )
+            self.tag_pack_notice.show()
+        else:
+            self.tag_pack_notice.hide()
+
         if not self.scores:
             self._last_partition = None
             hint = caption('아직 추정 태그가 없습니다. 모델 폴더를 지정하고 "현재 원본 태깅"을 누르거나 "V5 보강"을 실행하세요.')
@@ -931,8 +1034,6 @@ class TaggingMixin:
             return
 
         tag_items = wd_scores_to_tag_items(self.scores)
-        pack = self._ensure_tag_pack()
-        pack_available = pack is not None
         cls_key = (id(self.scores), id(pack))
         if self._classifications_cache_key != cls_key:
             self._classifications_cache = classify_tags(tag_items, pack) if pack_available else {}
@@ -990,18 +1091,10 @@ class TaggingMixin:
 
         excluded = partition['excluded_by_preset']
         if excluded:
+            self._pending_excluded_tags = list(excluded)
             self.excluded_section.header.setText(f'프리셋 제외 태그 {len(excluded)}개 (클릭해 예외 포함)')
-            for tag in excluded[:80]:
-                norm = normalize_tag_name(tag.name)
-                formatted = format_single_tag(tag.name, tag.category, syntax_mode, replace_underscores)
-                chip = QPushButton(f'+ {formatted}')
-                chip.setCursor(Qt.CursorShape.PointingHandCursor)
-                chip.setProperty('_chip_label', f'+ {formatted}')
-                chip.setProperty('_chip_suffix', '')
-                chip.setToolTip(f'{formatted} · 클릭하면 현재 프리셋에 예외 포함합니다.')
-                chip.setStyleSheet(_chip_stylesheet('#64748b', active=True, excluded_style=True))
-                chip.clicked.connect(lambda _checked=False, n=norm: self._include_excluded_tag(n))
-                self.excluded_flow.add(chip)
+            if self.excluded_section.header.isChecked():
+                self._render_excluded_chips()
             self.excluded_section.show()
 
         self._render_vlm_card()
@@ -1027,8 +1120,9 @@ class TaggingMixin:
 
     def _reset_image_vlm_state(self):
         self._vlm_generation += 1
-        if self.vlm_job and self.vlm_job.isRunning():
-            self.vlm_job.requestInterruption()
+        # 단일 이미지 보강만 취소하고, 백그라운드 일괄 VLM 보강(vlm_batch_job)은 절대 중단하지 않습니다.
+        if self.vlm_single_job and self.vlm_single_job.isRunning():
+            self.vlm_single_job.requestInterruption()
         self.vlm_result = None
         self.disabled_vlm_ids.clear()
         self.disabled_tag_names.clear()
@@ -1056,10 +1150,14 @@ class TaggingMixin:
         if self._last_partition and self._last_partition.get('selected'):
             return [t.name for t in self._last_partition['selected']]
         if self.scores:
-            items = wd_scores_to_tag_items(self.scores)
-            settings = self._current_tag_format_settings()
-            part = partition_tags_for_ui(items, settings, pack_available=False)
-            return [t.name for t in part['selected']]
+            from .tag_format import compute_vlm_anchor_tags
+            return compute_vlm_anchor_tags(
+                self.scores,
+                self._current_tag_format_settings(),
+                pack=self._ensure_tag_pack(),
+                disabled_names=self.disabled_tag_names,
+                included_names=self.included_tag_names,
+            )
         return []
 
     def _cancel_active_tag_or_vlm(self):
@@ -1069,8 +1167,14 @@ class TaggingMixin:
             self.cancel_vlm()
 
     def cancel_vlm(self):
-        if self.vlm_job and self.vlm_job.isRunning():
-            self.vlm_job.requestInterruption()
+        stopped = False
+        if self.vlm_single_job and self.vlm_single_job.isRunning():
+            self.vlm_single_job.requestInterruption()
+            stopped = True
+        if self.vlm_batch_job and self.vlm_batch_job.isRunning():
+            self.vlm_batch_job.requestInterruption()
+            stopped = True
+        if stopped:
             self.cancel_button.setEnabled(False)
             self.tag_status.setText('VLM 보강 취소 요청됨 · 응답 대기가 끝나면 정지합니다.')
 
@@ -1115,10 +1219,12 @@ class TaggingMixin:
             include_design_props=self.design_props_check.isChecked(),
             provider_override=provider,
             source_scope=scope,
+            expected_hash=self.source_hash if scope == 'source' else None,
             force_refresh=force_refresh,
             generation=gen,
             parent=self,
         )
+        self.vlm_single_job = job
         self.vlm_job = job
         self.jobs.append(job)
 
@@ -1167,15 +1273,18 @@ class TaggingMixin:
             if job in self.jobs:
                 self.jobs.remove(job)
             self.completed_jobs = (getattr(self, 'completed_jobs', []) + [('VLM 심층 보강', job.outcome)])[-30:]
+            if self.vlm_single_job is job:
+                self.vlm_single_job = None
             if self.vlm_job is job:
-                self.vlm_job = None
-            self.vlm_busy = False
-            self.vlm_button.setEnabled(True)
-            if not self.tag_busy:
-                self.cancel_button.setEnabled(False)
-                self.tag_progress.setRange(0, 1)
-                self.tag_progress.setValue(0)
-                self.tag_progress_row.hide()
+                self.vlm_job = self.vlm_batch_job
+            self.vlm_busy = bool(self.vlm_single_job or self.vlm_batch_job)
+            if not self.vlm_busy:
+                self.vlm_button.setEnabled(True)
+                if not self.tag_busy:
+                    self.cancel_button.setEnabled(False)
+                    self.tag_progress.setRange(0, 1)
+                    self.tag_progress.setValue(0)
+                    self.tag_progress_row.hide()
             self.schedule_workspace_status()
             job.deleteLater()
 
@@ -1254,8 +1363,10 @@ class TaggingMixin:
             model_signature=sig,
             general_threshold=self.threshold.value(),
             character_threshold=self.char_threshold.value(),
+            tag_format=self._current_tag_format_settings(),
             parent=self,
         )
+        self.vlm_batch_job = job
         self.vlm_job = job
         self.jobs.append(job)
 
@@ -1282,13 +1393,16 @@ class TaggingMixin:
             if job in self.jobs:
                 self.jobs.remove(job)
             self.completed_jobs = (getattr(self, 'completed_jobs', []) + [('VLM 일괄 보강', job.outcome)])[-30:]
+            if self.vlm_batch_job is job:
+                self.vlm_batch_job = None
             if self.vlm_job is job:
-                self.vlm_job = None
-            self.vlm_busy = False
-            self.vlm_button.setEnabled(True)
-            if not self.tag_busy:
-                self.cancel_button.setEnabled(False)
-                self.tag_progress_row.hide()
+                self.vlm_job = self.vlm_single_job
+            self.vlm_busy = bool(self.vlm_single_job or self.vlm_batch_job)
+            if not self.vlm_busy:
+                self.vlm_button.setEnabled(True)
+                if not self.tag_busy:
+                    self.cancel_button.setEnabled(False)
+                    self.tag_progress_row.hide()
             self.schedule_workspace_status()
             job.deleteLater()
 

@@ -272,7 +272,13 @@ def merge_vlm_settings(raw: Optional[Mapping[str, Any]]) -> dict[str, Any]:
             incoming = raw_profiles.get(pid)
             if isinstance(incoming, Mapping):
                 if isinstance(incoming.get('base_url'), str):
-                    base['profiles'][pid]['base_url'] = incoming['base_url'].strip()
+                    raw_url = incoming['base_url'].strip()
+                    if not raw_url:
+                        base['profiles'][pid]['base_url'] = ''
+                    else:
+                        norm_url = normalize_vlm_base_url(raw_url)
+                        if norm_url is not None:
+                            base['profiles'][pid]['base_url'] = norm_url
                 if isinstance(incoming.get('model'), str):
                     base['profiles'][pid]['model'] = incoming['model'].strip()
     if raw.get('style') in VLM_STYLES:
@@ -491,8 +497,6 @@ def build_vlm_prompts(
             continue
         seen.add(norm)
         unique_anchors.append(cleaned)
-        if len(unique_anchors) >= 120:
-            break
 
     system_prompt = '\n'.join((
         'You are an expert visual detail extractor optimizing hybrid prompts for NovelAI Diffusion V5.',
@@ -616,7 +620,10 @@ def parse_vlm_details_response(
     style: str = 'phrases',
     anchor_tags: Sequence[str] = (),
 ) -> dict[str, Any]:
-    trimmed = _strip_think_blocks(raw_text)
+    raw_str = str(raw_text or '')
+    if re.search(r'<think>', raw_str, flags=re.I) and not re.search(r'</think>', raw_str, flags=re.I):
+        raise VlmError('invalid_response', 'VLM 추론 블록(<think>)이 중간에 잘렸습니다. 다시 시도해 주세요.')
+    trimmed = _strip_think_blocks(raw_str)
     if not trimmed:
         raise VlmError('invalid_response', 'VLM이 빈 응답을 반환했습니다.')
 
@@ -677,8 +684,10 @@ def parse_vlm_details_response(
     else:
         if is_likely_refusal_text(trimmed, broad=True):
             raise VlmError('refusal', '모델이 안전 정책으로 이 이미지 분석을 거절했습니다.')
-        fallback_parsed = True
         stripped = _strip_code_fences(trimmed)
+        if stripped.startswith(('{', '[')) or '"details"' in stripped:
+            raise VlmError('invalid_response', 'VLM JSON 응답이 중간에 잘렸거나 손상되었습니다. 다시 시도해 주세요.')
+        fallback_parsed = True
         lines = [ln.strip() for ln in re.split(r'\r?\n+', stripped) if ln.strip() and not re.fullmatch(r'[\{\[\]\}]+', ln.strip())]
         if len(lines) > 1:
             for line in lines:
@@ -706,8 +715,6 @@ def parse_vlm_details_response(
             'category': cat,
             'text': cleaned,
         })
-        if len(deduped) >= 16:
-            break
 
     if not deduped:
         raise VlmError('invalid_response', 'VLM 응답에서 유효한 보강 디테일을 추출하지 못했습니다.')
@@ -761,6 +768,20 @@ def _classify_http_error(
     return VlmError('invalid_response', f'요청 실패 (HTTP {status})' + (f': {detail}' if detail else ''), status=status, provider=provider)
 
 
+def validate_vlm_api_key_format(api_key: str, provider: str) -> str:
+    """HTTP 헤더에 안전하게 넣을 수 없는 줄바꿈·공백·제어문자·비ASCII 키를 전송 전 차단합니다."""
+    clean_key = str(api_key or '').strip()
+    if not clean_key:
+        return ''
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) >= 127 for ch in clean_key):
+        raise VlmError(
+            'auth',
+            'API 키에 줄바꿈·공백 또는 사용할 수 없는 문자가 포함되어 있습니다. 키를 다시 확인해 주세요.',
+            provider=provider,
+        )
+    return clean_key
+
+
 def _validate_call_config(provider: str, base_url: str, model: str, api_key: str) -> tuple[str, str, str]:
     meta = VLM_PROVIDER_METAS.get(provider)
     if not meta:
@@ -771,7 +792,7 @@ def _validate_call_config(provider: str, base_url: str, model: str, api_key: str
     clean_model = str(model or '').strip()
     if not clean_model:
         raise VlmError('invalid_config', '사용할 VLM 모델 ID를 입력해 주세요.', provider=provider)
-    clean_key = str(api_key or '').strip()
+    clean_key = validate_vlm_api_key_format(api_key, provider)
     if meta['requires_api_key'] and not clean_key:
         raise VlmError('auth', f"{meta['short_label']} API 키가 설정되지 않았습니다.", provider=provider)
     return norm_url, clean_model, clean_key
@@ -830,6 +851,8 @@ def _send_http(
         resp = fn(url, method, headers, body_bytes, timeout)
     except VlmError:
         raise
+    except ValueError as exc:
+        raise VlmError('invalid_config', 'HTTP 요청 헤더 또는 URL 구성이 올바르지 않습니다. API 키와 주소를 확인해 주세요.', provider=provider) from exc
     except (URLError, TimeoutError, OSError) as exc:
         meta = VLM_PROVIDER_METAS.get(provider, {'kind': 'cloud', 'short_label': provider, 'default_base_url': ''})
         hint = (
@@ -934,6 +957,8 @@ def _call_gemini_vision(
     candidates = data.get('candidates') if isinstance(data, dict) else None
     candidate = candidates[0] if isinstance(candidates, list) and candidates else {}
     finish_reason = candidate.get('finishReason') if isinstance(candidate, dict) else None
+    if finish_reason == 'MAX_TOKENS':
+        raise VlmError('invalid_response', 'Gemini 응답이 최대 토큰 제한(MAX_TOKENS)으로 잘렸습니다. 다시 시도하거나 깊이를 줄여 주세요.', provider=provider)
     if finish_reason and finish_reason in _GEMINI_BLOCK_REASONS:
         raise VlmError('refusal', f'Gemini 안전 필터로 응답이 중단되었습니다 ({finish_reason}).', provider=provider)
 
@@ -1040,6 +1065,8 @@ def _call_openai_vision(
         )
     if isinstance(choice, dict) and choice.get('finish_reason') == 'content_filter':
         raise VlmError('refusal', '콘텐츠 필터로 인해 응답이 차단되었습니다.', provider=provider)
+    if isinstance(choice, dict) and choice.get('finish_reason') == 'length':
+        raise VlmError('invalid_response', 'VLM 응답이 최대 토큰 제한(length)으로 잘렸습니다. 컨텍스트 크기나 깊이를 확인해 주세요.', provider=provider)
 
     text = _extract_openai_text(msg.get('content') if isinstance(msg, dict) else '')
     if not text:
@@ -1181,7 +1208,7 @@ def list_vlm_models(
     norm_url = normalize_vlm_base_url(base_url)
     if not norm_url:
         raise VlmError('invalid_config', '올바른 API Base URL을 입력해 주세요.', provider=provider)
-    clean_key = str(api_key or '').strip()
+    clean_key = validate_vlm_api_key_format(api_key, provider)
     if meta['requires_api_key'] and not clean_key:
         raise VlmError('auth', f"{meta['short_label']} API 키를 먼저 입력해 주세요.", provider=provider)
 

@@ -78,7 +78,7 @@ def sync_tagorg(source_dir: str = '') -> dict:
         raise ValueError('TagPack 검증에 실패했습니다(유효 태그 0개).')
 
     vendor_dir = ROOT / 'bmk_studio' / 'vendor'
-    data_dir = ROOT / 'bmk_studio' / 'data'
+    data_dir = ROOT / 'bmk_studio' / 'tagpack'
     vendor_dir.mkdir(parents=True, exist_ok=True)
     data_dir.mkdir(parents=True, exist_ok=True)
 

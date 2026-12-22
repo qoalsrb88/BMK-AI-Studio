@@ -7,6 +7,7 @@ from typing import Any, Mapping, Optional, Sequence
 from PySide6.QtCore import QThread, Signal
 
 from .core import Store, file_stamp, fingerprint
+from .tag_format import compute_vlm_anchor_tags, load_bundled_tag_pack, merge_tag_format_settings
 from .vlm import (
     VlmError,
     build_vlm_cache_key,
@@ -39,6 +40,7 @@ class VlmSingleJob(QThread):
         include_design_props: bool,
         provider_override: Optional[str] = None,
         source_scope: str = 'source',
+        expected_hash: Optional[str] = None,
         force_refresh: bool = False,
         generation: int = 0,
         parent=None,
@@ -55,6 +57,7 @@ class VlmSingleJob(QThread):
         self.include_design_props = bool(include_design_props)
         self.provider_override = provider_override
         self.source_scope = source_scope
+        self.expected_hash = expected_hash
         self.force_refresh = bool(force_refresh)
         self.generation = int(generation)
         self.outcome = '완료'
@@ -68,12 +71,22 @@ class VlmSingleJob(QThread):
                 self.failed.emit('aborted', 'VLM 보강을 취소했습니다.', provider)
                 return
 
-            prepared = prepare_image_for_vlm(self.image_source, self.settings['max_dimension'], 85)
-            image_digest = (
-                fingerprint(self.path)
-                if self.source_scope == 'source' and Path(self.path).is_file()
-                else prepared.content_sha256
-            )
+            if self.source_scope == 'source':
+                if not Path(self.path).is_file():
+                    raise VlmError('invalid_config', '원본 이미지 파일을 찾을 수 없습니다.', provider=provider)
+                if file_stamp(self.path) != self.stamp:
+                    raise VlmError('aborted', '화면에 열린 원본과 디스크 파일이 달라 VLM 전송을 중단했습니다. 이미지를 다시 열어 주세요.', provider=provider)
+                image_digest = fingerprint(self.path)
+                if self.expected_hash and image_digest != self.expected_hash:
+                    raise VlmError('aborted', '화면에 열린 원본 해시와 디스크 파일이 달라 VLM 전송을 중단했습니다. 이미지를 다시 열어 주세요.', provider=provider)
+                if file_stamp(self.path) != self.stamp:
+                    raise VlmError('aborted', '원본 파일을 읽는 중 내용이 변경되어 VLM 전송을 중단했습니다.', provider=provider)
+                prepared = prepare_image_for_vlm(self.image_source, self.settings['max_dimension'], 85)
+                if file_stamp(self.path) != self.stamp:
+                    raise VlmError('aborted', '이미지 준비 중 원본 파일이 변경되어 VLM 전송을 중단했습니다.', provider=provider)
+            else:
+                prepared = prepare_image_for_vlm(self.image_source, self.settings['max_dimension'], 85)
+                image_digest = prepared.content_sha256
             profile = self.settings['profiles'][provider]
             cache_key = build_vlm_cache_key(
                 image_digest=image_digest,
@@ -158,6 +171,7 @@ class VlmBatchJob(QThread):
         model_signature: str = '',
         general_threshold: float = 0.35,
         character_threshold: float = 0.75,
+        tag_format: Optional[Mapping[str, Any]] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -168,32 +182,30 @@ class VlmBatchJob(QThread):
         self.extraction_preset = extraction_preset
         self.include_design_props = bool(include_design_props)
         self.model_signature = model_signature
-        self.general_threshold = float(general_threshold)
-        self.character_threshold = float(character_threshold)
+        merged_fmt = merge_tag_format_settings(tag_format)
+        merged_fmt['extraction_preset'] = extraction_preset
+        merged_fmt['include_design_props'] = bool(include_design_props)
+        merged_fmt['general_threshold'] = float(general_threshold)
+        merged_fmt['character_threshold'] = float(character_threshold)
+        self.tag_format = merged_fmt
         self.stats = {'completed': 0, 'cached': 0, 'failed': 0, 'cancelled': False, 'total': len(self.paths)}
         self.outcome = '완료'
 
     def cancel(self):
         self.requestInterruption()
 
-    def _anchor_tags_for(self, store: Store, path: str, stamp: str) -> list[str]:
+    def _anchor_tags_for(self, store: Store, path: str, stamp: str, pack) -> list[str]:
         if not self.model_signature:
             return []
         saved = store.saved_tags(path, self.model_signature, stamp)
         if not isinstance(saved, dict):
             return []
-        anchors: list[str] = []
-        for entry in saved.get('scores') or ():
-            if not isinstance(entry, dict) or entry.get('category') == 9:
-                continue
-            th = self.character_threshold if entry.get('category') == 4 else self.general_threshold
-            if entry.get('score', 0) >= th and isinstance(entry.get('tag'), str):
-                anchors.append(entry['tag'])
-        return anchors
+        return compute_vlm_anchor_tags(saved, self.tag_format, pack=pack)
 
     def run(self):
         provider = self.settings['active_provider']
         profile = self.settings['profiles'][provider]
+        pack = load_bundled_tag_pack(self.root)
         store = Store(self.root)
         try:
             for path in self.paths:
@@ -204,7 +216,7 @@ class VlmBatchJob(QThread):
                     digest = fingerprint(path)
                     if stamp != file_stamp(path):
                         raise ValueError('파일을 읽는 중 내용이 변경되었습니다.')
-                    anchors = self._anchor_tags_for(store, path, stamp)
+                    anchors = self._anchor_tags_for(store, path, stamp, pack)
                     cache_key = build_vlm_cache_key(
                         image_digest=digest,
                         provider=provider,

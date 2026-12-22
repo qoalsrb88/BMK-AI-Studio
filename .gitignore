@@ -40,6 +40,7 @@
 *.private.json
 **/local-settings.json
 **/data/
+/bmk_studio/tagpack/
 **/user/
 **/models/
 **/notes/

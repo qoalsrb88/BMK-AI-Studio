@@ -84,11 +84,19 @@ def main() -> int:
             w._add_tag_to_blacklist('pleated_skirt')
             assert 'pleated skirt' not in w.tag_preview.toPlainText()
 
-            # 2. VLM 설정 대화상자 프로바이더 전환·저장 확인
+            # 2. VLM 설정 대화상자: 비활성 백엔드 URL에 ?key=... 포함 시 저장 차단 확인 후 정상 저장
             dlg = VlmSettingsDialog(w)
+            dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData('gemini'))
+            dlg.base_url_edit.setText('https://generativelanguage.googleapis.com/v1beta?key=LEAK')
             dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData('ollama'))
             dlg.model_edit.setText('gemma4:26b')
+            with patch('bmk_studio.tagging_ui.QMessageBox.warning') as warn_mock:
+                dlg._save_and_accept()
+                assert warn_mock.called
+            assert w.vlm_settings['active_provider'] != 'ollama'
+
             dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData('gemini'))
+            dlg.base_url_edit.setText('https://generativelanguage.googleapis.com/v1beta')
             dlg.api_key_edit.setText('test-gemini-key-xyz')
             dlg._save_and_accept()
             assert w.vlm_settings['active_provider'] == 'gemini'
@@ -148,16 +156,37 @@ def main() -> int:
             assert w.load(img1)
             assert w.vlm_result is not None and len(w.vlm_result['items']) == 2
 
-            # 5. 일괄 VLM 보강 (로컬 ollama로 2장 실행 -> img1은 캐시 히트, img2는 신규)
+            # 5. 일괄 VLM 보강 (로컬 ollama로 2장 실행 + 실행 중 다른 이미지 클릭 전환 시 취소되지 않고, img1은 캐시 히트 검증)
             w.vlm_settings['active_provider'] = 'ollama'
             w.store.state('vlm_settings', w.vlm_settings)
             w.add_paths([img1, img2], open_first=False)
             assert pump(app, lambda: w.index_job is None)
-            with patch.object(w, '_selected_library_paths', return_value=[str(img1), str(img2)]), \
-                    patch('bmk_studio.vlm_batch.enrich_image_with_vlm', side_effect=fake_ok):
-                w.run_selected_vlm()
+
+            # 단일 보강이 img1에 대해 모델 경로 없는 상태(앵커=[])로 1회 실행되었으므로,
+            # 같은 조건으로 일괄 실행 시 img1은 캐시 히트(0회 호출), img2만 1회 신규 호출되어야 함
+            assert w.load(img1)
+            w.scores = None
+            w.render_tags()
+            before_single = call_count[0]
+            with patch('bmk_studio.vlm_batch.enrich_image_with_vlm', side_effect=fake_ok):
+                w.run_vlm()
                 assert pump(app, lambda: not w.vlm_busy)
-            assert w.store.saved_vlm_run(img2, 'source', os.stat(img2).st_mtime_ns and f'{os.stat(img2).st_mtime_ns}:{os.stat(img2).st_size}') is not None
+            after_single = call_count[0]
+            assert after_single == before_single + 1
+
+            def slow_ok(**kwargs):
+                import time
+                time.sleep(0.15)
+                return fake_ok(**kwargs)
+
+            with patch.object(w, '_selected_library_paths', return_value=[str(img1), str(img2)]), \
+                    patch('bmk_studio.vlm_batch.enrich_image_with_vlm', side_effect=slow_ok):
+                w.run_selected_vlm()
+                # 일괄 VLM 진행 중 다른 이미지로 화면 전환해도 일괄 작업이 중단되지 않아야 함
+                assert w.load(img2)
+                assert pump(app, lambda: not w.vlm_busy)
+            assert call_count[0] == after_single + 1, f'expected 1 new call (img1 cache hit), got {call_count[0] - after_single}'
+            assert w.store.saved_vlm_run(img2, 'source', f'{os.stat(img2).st_mtime_ns}:{os.stat(img2).st_size}') is not None
 
             # 6. 노트 저장 다이얼로그에 'VLM 보강' 섹션 노출 확인
             captured_sections = []

@@ -31,7 +31,7 @@ EXCLUDED_IMAGECODECS_MODULES={'_avif','_brunsli'}
 def _is_private_path(rel):
     parts=[part.lower() for part in rel.parts]
     dirs=parts[:-1];name=parts[-1]
-    if name in PRIVATE_NAMES or '.sqlite' in name or rel.suffix.lower() in PRIVATE_SUFFIXES:return True
+    if name in PRIVATE_NAMES or name.endswith('.private.json') or '.sqlite' in name or rel.suffix.lower() in PRIVATE_SUFFIXES:return True
     if parts[0] in DENIED_DIRS:return True
     if len(parts)>=2 and parts[0]=='_internal' and parts[1] in DENIED_DIRS:return True
     for i,part in enumerate(dirs):

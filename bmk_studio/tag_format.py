@@ -533,10 +533,10 @@ def find_tag_pack_path(data_root: Optional[Path] = None) -> Optional[Path]:
         candidates.append(root / 'data' / 'tagpack.json.gz')
         candidates.append(root / 'tagpack.json.gz')
     pkg_dir = Path(__file__).resolve().parent
-    candidates.append(pkg_dir / 'data' / 'tagpack.json.gz')
+    candidates.append(pkg_dir / 'tagpack' / 'tagpack.json.gz')
     meipass = getattr(sys, '_MEIPASS', None)
     if meipass:
-        candidates.append(Path(meipass) / 'bmk_studio' / 'data' / 'tagpack.json.gz')
+        candidates.append(Path(meipass) / 'bmk_studio' / 'tagpack' / 'tagpack.json.gz')
     repo_root = pkg_dir.parent
     candidates.append(repo_root.parent / 'TagOrganizer-Public' / 'build' / 'tagpack.json.gz')
     candidates.append(repo_root.parent / 'TagOrganizer-Public' / 'extension' / 'data' / 'tagpack.json.gz')
@@ -598,25 +598,55 @@ def classify_single_tag(tag: TagItem, pack) -> TagSemanticInfo:
 
     if ',' not in key and '\n' not in key:
         try:
-            _out, report = organize(
+            res = organize(
                 key,
                 pack,
-                guess=True,
-                dedupe=False,
-                rules='off',
-                input_dialect='nai',
-                output_dialect='nai',
-                sentences=False,
+                {
+                    'guess': True,
+                    'dedupe': False,
+                    'rules': 'off',
+                    'input_dialect': 'nai',
+                    'output_dialect': 'nai',
+                    'sentences': False,
+                },
             )
-            tokens = report.get('tokens') or ()
+            tokens = getattr(res, 'tokens', ()) or ()
             if len(tokens) == 1:
                 tok = tokens[0]
-                primary = tok.get('primary')
+                primary = getattr(tok, 'primary', None)
                 if primary and primary not in ('unknown', 'etc'):
-                    return TagSemanticInfo(primary, to_semantic_main(primary), guessed=bool(tok.get('guess')))
+                    return TagSemanticInfo(primary, to_semantic_main(primary), guessed=bool(getattr(tok, 'guess', False)))
         except Exception:
             pass
     return TagSemanticInfo('unknown', 'unknown')
+
+
+def compute_vlm_anchor_tags(
+    scores_payload: Optional[Mapping],
+    settings: Mapping,
+    *,
+    pack=None,
+    classifications: Optional[Mapping[str, TagSemanticInfo]] = None,
+    disabled_names: Iterable[str] = (),
+    included_names: Iterable[str] = (),
+) -> list[str]:
+    """단일·일괄 VLM 보강이 동일한 앵커 태그 집합을 쓰도록 프리셋·임계값·블랙리스트를 통일 계산합니다."""
+    if not scores_payload:
+        return []
+    items = wd_scores_to_tag_items(scores_payload)
+    if not items:
+        return []
+    pack_available = pack is not None or bool(classifications)
+    cls = classifications if classifications is not None else (classify_tags(items, pack) if pack is not None else {})
+    part = partition_tags_for_ui(
+        items,
+        settings,
+        disabled_names=disabled_names,
+        included_names=included_names,
+        classifications=cls,
+        pack_available=pack_available,
+    )
+    return [t.name for t in part['selected']]
 
 
 def classify_tags(tags: Sequence[TagItem], pack) -> dict[str, TagSemanticInfo]:
