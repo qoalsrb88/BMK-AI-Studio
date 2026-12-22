@@ -452,8 +452,17 @@ class VlmSettingsDialog(QDialog):
         except Exception as exc:
             QMessageBox.critical(self, 'API 키 암호화 저장 실패', str(exc))
             return
+        try:
+            self.owner.store.state('vlm_settings', next_settings)
+        except Exception as exc:
+            # SQLite 설정 저장 실패 시 비밀 파일을 직전 상태로 롤백해 주소-키 불일치를 방지합니다.
+            try:
+                save_vlm_secrets(self.owner.store.root, self.secrets, valid_providers=set(VLM_PROVIDER_SET))
+            except Exception:
+                pass
+            QMessageBox.critical(self, 'VLM 설정 저장 실패', str(exc))
+            return
         self.owner.vlm_settings = next_settings
-        self.owner.store.state('vlm_settings', next_settings)
         self.owner._sync_vlm_weight_controls()
         self.owner._update_vlm_controls_state()
         self.accept()
@@ -1353,6 +1362,10 @@ class TaggingMixin:
 
         from .vlm_batch import VlmBatchJob
 
+        anchor_overrides = None
+        if self.path and str(self.path) in paths:
+            anchor_overrides = {str(self.path): self._current_anchor_tags_for_vlm()}
+
         job = VlmBatchJob(
             paths=paths,
             root=self.store.root,
@@ -1364,6 +1377,7 @@ class TaggingMixin:
             general_threshold=self.threshold.value(),
             character_threshold=self.char_threshold.value(),
             tag_format=self._current_tag_format_settings(),
+            anchor_overrides=anchor_overrides,
             parent=self,
         )
         self.vlm_batch_job = job

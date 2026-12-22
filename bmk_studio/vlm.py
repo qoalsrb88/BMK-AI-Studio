@@ -277,8 +277,8 @@ def merge_vlm_settings(raw: Optional[Mapping[str, Any]]) -> dict[str, Any]:
                         base['profiles'][pid]['base_url'] = ''
                     else:
                         norm_url = normalize_vlm_base_url(raw_url)
-                        if norm_url is not None:
-                            base['profiles'][pid]['base_url'] = norm_url
+                        # 잘못된 URL은 기본 서버로 되돌리지 않고 빈 값으로 두어 잘못된 호스트로의 키 전송을 차단합니다.
+                        base['profiles'][pid]['base_url'] = norm_url if norm_url is not None else ''
                 if isinstance(incoming.get('model'), str):
                     base['profiles'][pid]['model'] = incoming['model'].strip()
     if raw.get('style') in VLM_STYLES:
@@ -685,7 +685,8 @@ def parse_vlm_details_response(
         if is_likely_refusal_text(trimmed, broad=True):
             raise VlmError('refusal', '모델이 안전 정책으로 이 이미지 분석을 거절했습니다.')
         stripped = _strip_code_fences(trimmed)
-        if stripped.startswith(('{', '[')) or '"details"' in stripped:
+        is_bracket_label = bool(re.match(r'^\[[a-zA-Z_/ -]{2,20}\]\s*:', stripped))
+        if stripped.startswith('{') or (stripped.startswith('[') and not is_bracket_label) or '"details"' in stripped:
             raise VlmError('invalid_response', 'VLM JSON 응답이 중간에 잘렸거나 손상되었습니다. 다시 시도해 주세요.')
         fallback_parsed = True
         lines = [ln.strip() for ln in re.split(r'\r?\n+', stripped) if ln.strip() and not re.fullmatch(r'[\{\[\]\}]+', ln.strip())]

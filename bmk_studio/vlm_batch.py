@@ -172,6 +172,7 @@ class VlmBatchJob(QThread):
         general_threshold: float = 0.35,
         character_threshold: float = 0.75,
         tag_format: Optional[Mapping[str, Any]] = None,
+        anchor_overrides: Optional[Mapping[str, Sequence[str]]] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -188,6 +189,10 @@ class VlmBatchJob(QThread):
         merged_fmt['general_threshold'] = float(general_threshold)
         merged_fmt['character_threshold'] = float(character_threshold)
         self.tag_format = merged_fmt
+        self.anchor_overrides = {
+            str(Path(k).resolve()): list(v)
+            for k, v in (anchor_overrides or {}).items()
+        }
         self.stats = {'completed': 0, 'cached': 0, 'failed': 0, 'cancelled': False, 'total': len(self.paths)}
         self.outcome = '완료'
 
@@ -195,6 +200,8 @@ class VlmBatchJob(QThread):
         self.requestInterruption()
 
     def _anchor_tags_for(self, store: Store, path: str, stamp: str, pack) -> list[str]:
+        if path in self.anchor_overrides:
+            return list(self.anchor_overrides[path])
         if not self.model_signature:
             return []
         saved = store.saved_tags(path, self.model_signature, stamp)

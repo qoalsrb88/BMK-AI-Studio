@@ -217,12 +217,18 @@ class VlmSecretsAndEngineTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 'auth')
         self.assertNotIn('sk-abc', str(ctx.exception))
 
-        # 비활성 프로필 쿼리 포함 URL은 merge_vlm_settings에서 정화됨
+        # 비활성 프로필 쿼리 포함 URL은 기본 서버로 되돌리지 않고 빈 문자열로 정화됨
         merged = merge_vlm_settings({
             'active_provider': 'ollama',
             'profiles': {'gemini': {'base_url': 'https://generativelanguage.googleapis.com/v1beta?key=LEAK', 'model': 'gemini-2.5-flash'}},
         })
-        self.assertNotIn('LEAK', merged['profiles']['gemini']['base_url'])
+        self.assertEqual(merged['profiles']['gemini']['base_url'], '')
+
+        # 대괄호 분류 라벨 줄바꿈 폴백([lighting]: ...)은 잘린 JSON으로 오탐하지 않고 정상 파싱됨
+        bracket_plain = '[lighting]: warm rim light\n[pose]: fingers gently curled'
+        parsed_bracket = parse_vlm_details_response(bracket_plain, style='phrases')
+        self.assertTrue(parsed_bracket['fallback_parsed'])
+        self.assertEqual([it['category'] for it in parsed_bracket['items']], ['lighting', 'pose'])
 
         # 잘린 JSON / 닫히지 않은 <think> 거부
         with self.assertRaises(VlmError) as ctx_json:

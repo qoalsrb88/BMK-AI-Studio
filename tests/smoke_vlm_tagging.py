@@ -162,11 +162,19 @@ def main() -> int:
             w.add_paths([img1, img2], open_first=False)
             assert pump(app, lambda: w.index_job is None)
 
-            # 단일 보강이 img1에 대해 모델 경로 없는 상태(앵커=[])로 1회 실행되었으므로,
-            # 같은 조건으로 일괄 실행 시 img1은 캐시 히트(0회 호출), img2만 1회 신규 호출되어야 함
+            # 현재 열린 이미지(img1)에 WD 점수 + 칩 개별 토글 OFF 상태에서 단일 보강 -> 일괄 실행 시 캐시 히트 검증
             assert w.load(img1)
-            w.scores = None
+            w.scores = {
+                'device': 'cpu',
+                'model': 'wd-test',
+                'precision': 'fp32',
+                'scores': [
+                    {'tag': '1girl', 'category': 0, 'score': 0.99},
+                    {'tag': 'long_hair', 'category': 0, 'score': 0.95},
+                ],
+            }
             w.render_tags()
+            w._toggle_tag_chip('long_hair')
             before_single = call_count[0]
             with patch('bmk_studio.vlm_batch.enrich_image_with_vlm', side_effect=fake_ok):
                 w.run_vlm()
