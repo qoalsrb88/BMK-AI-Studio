@@ -481,8 +481,11 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             self.resume_note_sync()
             self.error('진행 중인 백그라운드 작업이 있습니다. 완료 또는 취소 후 다시 시도하세요.');return False
         from .maintenance import ResetRollbackError,reset_user_data
-        # 예약된 색인 재시도(QTimer.singleShot)가 백업 이동·완료 팝업 도중 새 DB를 생성하지 않도록 선제 차단합니다.
+        # 예약된 색인 재시도(QTimer.singleShot)와 갤러리 재도색이 백업 이동·완료 팝업 도중 새 DB를 생성하지 않도록 선제 차단합니다.
+        prev_lib_db=self.library.database
         self.closing_requested=True;self.index_cancelled=True;self.pending_index.clear()
+        self.library.database=None
+        if self.library.pages:self.library.pages.database=None
         try:
             self.store.db.close()
             result=reset_user_data(
@@ -499,6 +502,8 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             return True
         except Exception as exc:
             self.closing_requested=False;self.index_cancelled=False
+            self.library.database=prev_lib_db
+            if self.library.pages:self.library.pages.database=prev_lib_db
             self.store.db=connect_db(self.store.root/'library.sqlite3',wal=True)
             self.library.resume_search()
             if getattr(self,'active_workspace',None)=='disk':self.disk_browser.set_active(True)
@@ -1276,19 +1281,41 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         unresolved=[p for p in sorted(paths) if p not in self.library_items]
         restored_missing=0
         if unresolved:
-            ref_entries=[];ref_stamps=[]
+            from .core import has_image_index_meta
+            ref_entries=[];ref_stamps=[];restored_meta={}
+            has_meta=has_image_index_meta(self.store.db)
             for offset in range(0,len(unresolved),400):
                 chunk=unresolved[offset:offset+400]
                 placeholders=','.join('?' for _ in chunk)
-                for p,stamp in self.store.db.execute(f'SELECT path,stamp FROM image_index WHERE path IN ({placeholders})',chunk):
-                    if p in self.library_items:continue
-                    ref_entries.append((p,Path(p).name));ref_stamps.append((p,stamp))
+                if has_meta:
+                    rows=self.store.db.execute(
+                        f'SELECT i.path,i.stamp,i.searchable,m.mtime_ns,m.generated_date,m.pixels '
+                        f'FROM image_index i LEFT JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                        f'WHERE i.path IN ({placeholders})',
+                        chunk,
+                    ).fetchall()
+                    for p,stamp,searchable,mtime_ns,gen_date,pixels in rows:
+                        if p in self.library_items:continue
+                        ref_entries.append((p,Path(p).name));ref_stamps.append((p,stamp))
+                        if mtime_ns is not None or gen_date or pixels:
+                            restored_meta[p]=(mtime_ns if mtime_ns is not None else 0,gen_date or '',int(pixels or 0))
+                        else:
+                            restored_meta[p]=searchable
+                else:
+                    for p,stamp,searchable in self.store.db.execute(f'SELECT path,stamp,searchable FROM image_index WHERE path IN ({placeholders})',chunk):
+                        if p in self.library_items:continue
+                        ref_entries.append((p,Path(p).name));ref_stamps.append((p,stamp));restored_meta[p]=searchable
             if ref_entries:
                 self.library.seed_mtime_meta(ref_stamps)
+                for p,val in restored_meta.items():
+                    if isinstance(val,tuple):self.library.sort_meta[p]=val
+                    else:self.library.update_sort_meta(p,dict(ref_stamps).get(p,''),val)
                 for item in self.library.add_paths(ref_entries):
                     self.library_items[item.path]=item;self.searchable[item.path]=item.title.casefold()
                 for p,stamp in ref_stamps:self.index_stamps[p]=stamp
                 if hasattr(self,'disk_browser'):self.disk_browser.refresh_library_membership()
+                if self.library.proxy.sort_key in ('mtime_desc','mtime_asc','created_desc','created_asc','pixels_desc'):
+                    self.library.proxy.invalidate()
                 if self.search.text() or self.library.filters or self.library.transient_paths is not None:
                     self.search_changed(self.search.text())
                 restored_missing=len(ref_entries)

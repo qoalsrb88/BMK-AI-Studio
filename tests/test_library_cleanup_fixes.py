@@ -331,10 +331,11 @@ class TestLibraryAndMaintenanceUI(unittest.TestCase):
             self.assertNotIn(str(img_gone), w.library_items)
             self.assertTrue(w.restore_removed_button.isEnabled())
 
-            # 누락 항목 제거 되돌리기 시 현재 목록에 실제로 복원되어야 함
+            # 누락 항목 제거 되돌리기 시 현재 목록 및 해상도/정렬 메타가 실제로 복원되어야 함
             w.undo_library_removal()
             self.assertIn(str(img_gone), w.library_items)
             self.assertEqual(w.library.count(), 4)
+            self.assertEqual(w.library.sort_meta[str(img_gone)][2], 120 * 90)
 
             # 누락 항목 2개를 '원본 없는 항목 정리…'로 백그라운드 스캔 후 일괄 제거
             def confirm_bulk():
@@ -433,16 +434,38 @@ class TestLibraryAndMaintenanceUI(unittest.TestCase):
             self.assertIn(str(img_a.resolve()), w3.library.small.cache)
             self.assertIn(str(img_temp_off.resolve()), w3.library.small.failed)
             self.assertFalse(w3.library.records.thumbnail(item_a).isNull())
+            # DB에도 재생성된 160px 썸네일이 저장되었는지 검증
+            db_len_a = w3.store.db.execute(
+                'SELECT length(thumbnail) FROM image_index WHERE path=?',
+                (str(img_a.resolve()),),
+            ).fetchone()[0]
+            self.assertGreater(db_len_a, 0)
 
             # 외장 드라이브 재연결 후 원본을 열면 failed 캐시가 무효화되어 160px 썸네일이 재생성됨
             shutil.move(str(parked), str(img_temp_off))
             self.assertTrue(w3.load(img_temp_off))
             self.assertNotIn(str(img_temp_off.resolve()), w3.library.small.failed)
-            w3.library.records.thumbnail(item_off)
-            end = time.monotonic() + 10.0
-            while str(img_temp_off.resolve()) not in w3.library.small.cache and time.monotonic() < end:
-                self.app.processEvents()
-                time.sleep(0.01)
+            # 유사 이미지 결과 창에서 빈 아이콘이 ready_item으로 실시간 갱신되는지 직접 확인
+            from PySide6.QtWidgets import QTreeWidget
+            got_icon = []
+
+            def check_similar_dialog():
+                dlg = self.app.activeModalWidget()
+                if dlg is None:
+                    QTimer.singleShot(20, check_similar_dialog)
+                    return
+                tree = dlg.findChild(QTreeWidget)
+                if tree and tree.topLevelItemCount() > 0:
+                    top = tree.topLevelItem(0)
+                    if not top.icon(0).isNull():
+                        got_icon.append(True)
+                        dlg.accept()
+                        return
+                QTimer.singleShot(30, check_similar_dialog)
+
+            QTimer.singleShot(30, check_similar_dialog)
+            w3.similar_results({'groups': [[str(img_temp_off.resolve()), str(img_a.resolve())]], 'failed': [], 'cancelled': False})
+            self.assertTrue(got_icon)
             self.assertIn(str(img_temp_off.resolve()), w3.library.small.cache)
             self.assertFalse(w3.library.records.thumbnail(item_off).isNull())
         finally:
@@ -487,9 +510,14 @@ class TestLibraryAndMaintenanceUI(unittest.TestCase):
             self.assertTrue(reset_btn.isEnabled())
 
             def close_info():
-                # 완료 팝업이 열린 동안 start_index가 불려도 DB를 재생성하지 않아야 함
+                # 완료 팝업이 열린 동안 start_index와 썸네일 재도색이 불려도 DB를 재생성하지 않아야 함
                 w.pending_index.add(str(img_a.resolve()))
                 w.start_index()
+                w.library.records.icons.clear()
+                if w.library.pages:
+                    w.library.pages.clear()
+                if str(img_a.resolve()) in w.library_items:
+                    w.library.records.thumbnail(w.library_items[str(img_a.resolve())])
                 info_box = self.app.activeModalWidget()
                 if isinstance(info_box, QMessageBox):
                     info_box.accept()

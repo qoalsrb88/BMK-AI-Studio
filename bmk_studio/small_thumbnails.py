@@ -75,6 +75,7 @@ class SmallThumbnails(QObject):
     """화면에 보이는 라이브러리 카드 중 160px 썸네일이 비어 있는 항목을 온디맨드로 채웁니다."""
 
     ready_item = Signal(str, object)
+    idle = Signal()
 
     def __init__(self, view):
         super().__init__(view)
@@ -136,6 +137,9 @@ class SmallThumbnails(QObject):
             elif not self.paused and (self._dropped or was_interrupted):
                 self._dropped = False
                 self.view.viewport().update()
+                self.idle.emit()
+            elif not self.paused:
+                self.idle.emit()
 
         job.finished.connect(finish)
         job.start()

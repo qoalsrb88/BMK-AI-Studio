@@ -182,9 +182,15 @@ class DiscoveryMixin:
         small=getattr(self.library,'small',None)
         if small is not None:
             small.ready_item.connect(on_small_ready)
+            def on_small_idle():
+                if not waiting_tree_items:return
+                for p in list(waiting_tree_items.keys())[:64]:
+                    if p not in small.failed:small.get(p)
+            small.idle.connect(on_small_idle)
             def _disconnect_small(*_args):
-                try:small.ready_item.disconnect(on_small_ready)
-                except (TypeError,RuntimeError):pass
+                for sig,fn in ((small.ready_item,on_small_ready),(small.idle,on_small_idle)):
+                    try:sig.disconnect(fn)
+                    except (TypeError,RuntimeError):pass
             dialog.finished.connect(_disconnect_small)
         def load_visible_group_icons(*_args):
             need=[]
@@ -273,9 +279,15 @@ class DiscoveryMixin:
         small=getattr(self.library,'small',None)
         if small is not None:
             small.ready_item.connect(on_sem_small_ready)
+            def on_sem_small_idle():
+                if not waiting_list_items:return
+                for p in list(waiting_list_items.keys())[:64]:
+                    if p not in small.failed:small.get(p)
+            small.idle.connect(on_sem_small_idle)
             def _disconnect_sem_small(*_args):
-                try:small.ready_item.disconnect(on_sem_small_ready)
-                except (TypeError,RuntimeError):pass
+                for sig,fn in ((small.ready_item,on_sem_small_ready),(small.idle,on_sem_small_idle)):
+                    try:sig.disconnect(fn)
+                    except (TypeError,RuntimeError):pass
             dialog.finished.connect(_disconnect_sem_small)
         # 첫 화면 20개는 즉시 벌크 로드하고, 나머지는 짧은 타이머 청크로 UI 멈춤 없이 채웁니다.
         first_chunk=entries[:20]
