@@ -37,9 +37,11 @@ def lock_directory(path):
     return lock
 
 def validate_existing(path):
-    path=check_directory(path);content=[p for p in path.iterdir() if p.name!=LOCK]
+    path=check_directory(path);content=[p for p in path.iterdir() if p.name!=LOCK and not p.name.startswith('.reset-backup-')]
     if content and not (path/'library.sqlite3').is_file():raise ValueError('빈 폴더 또는 library.sqlite3가 있는 BMK 사용자 데이터 폴더를 선택하세요.')
     for database in path.rglob('*.sqlite3'):
+        relative=database.relative_to(path)
+        if relative.parts and relative.parts[0].startswith('.reset-backup-'):continue
         with closing(sqlite3.connect(database.as_uri()+'?mode=ro',uri=True)) as db:
             if db.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise ValueError('사용자 데이터베이스가 손상되었습니다.')
             if database==path/'library.sqlite3':
@@ -135,6 +137,7 @@ def copy_data(source,target):
     for path in source.rglob('*'):
         if path.is_symlink() or (hasattr(path,'is_junction') and path.is_junction()):raise ValueError('데이터 폴더의 링크/정션은 복사하지 않습니다: '+str(path))
         relative=path.relative_to(source)
+        if relative.parts and relative.parts[0].startswith('.reset-backup-'):continue
         if path.name==LOCK or path.name.endswith(('.sqlite3-wal','.sqlite3-shm','.sqlite3-journal')):continue
         dest=target/relative
         if path.is_dir():dest.mkdir(exist_ok=True);continue

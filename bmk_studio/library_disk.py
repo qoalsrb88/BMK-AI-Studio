@@ -33,6 +33,12 @@ class ThumbnailPages:
         self._path_page={}
     def clear(self):
         self.pages.clear();self._path_page.clear()
+    def put_if_loaded(self,path,blob):
+        page=self._path_page.get(path)
+        if page is not None:
+            entries=self.pages.get(page)
+            if entries is not None and path in entries:
+                entries[path]=blob
     def get(self,path):
         # 캐시 히트 시 SQLite 재연결 없이 메모리 페이지에서 즉시 반환합니다.
         page=self._path_page.get(path)

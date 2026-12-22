@@ -124,7 +124,7 @@ def context_checks(paged):
     menu,items=context(3)
     assert all(not items[label].isEnabled() for label in expected[8:11]) and items['경로 복사'].isEnabled()
     items['경로 복사'].trigger();assert app.clipboard().text()==str(missing)
-    menu,items=context();assert [entry.text() for entry in menu.actions()]==['모두 선택','목록 제거 되돌리기']
+    menu,items=context();assert [entry.text() for entry in menu.actions()]==['모두 선택','목록 제거 되돌리기','원본 없는 항목 정리…']
     assert items['모두 선택'].shortcut().toString()=='Ctrl+A' and not items['목록 제거 되돌리기'].isEnabled()
     items['모두 선택'].trigger();assert len(window.selection_paths())==4
     # Two scans started by tab activation must not overwrite the final requested folder.
