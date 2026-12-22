@@ -4,7 +4,9 @@ Application code: [MIT](LICENSE), copyright 2026 qoalsrb88.
 
 ## Vendored BMK code
 
-The isolated snapshots in `bmk_studio/vendor/` originate from the BMK custom-node project. Its MIT notice is retained in [BMK_LICENSE.txt](bmk_studio/vendor/BMK_LICENSE.txt), copyright 2026 qoalsrb88. These modules cover metadata extraction, prompt conversion and tag manipulation. Standalone adaptations may differ from the original project; optional imports remain optional.
+The isolated snapshots in `bmk_studio/vendor/` originate from the BMK custom-node project and [TagOrganizer-Public](https://github.com/qoalsrb88/TagOrganizer-Public). Their MIT notice is retained in [BMK_LICENSE.txt](bmk_studio/vendor/BMK_LICENSE.txt), copyright 2026 qoalsrb88. These modules cover metadata extraction, prompt conversion, semantic tag classification (`bmk_tag_organizer_core.py`) and tag manipulation. Standalone adaptations may differ from the original project; optional imports remain optional.
+
+Binary releases may bundle the compiled TagOrganizer tag pack (`bmk_studio/tagpack/tagpack.json.gz`), derived from [TagOrganizer-Public](https://github.com/qoalsrb88/TagOrganizer-Public) (MIT) and upstream tag lists from [DraconicDragon/dbr-e621-lists-archive](https://github.com/DraconicDragon/dbr-e621-lists-archive) (Unlicense). Upstream tag names and aliases remain subject to their respective sources.
 
 ## Dependencies and distributions
 
