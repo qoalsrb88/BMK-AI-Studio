@@ -1,0 +1,519 @@
+"""VLM 6종 백엔드, DPAPI 비밀 저장소, TagOrganizer 시맨틱 포맷팅, SQLite v5 검색/이전 단위 테스트."""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from unittest.mock import patch
+
+from PIL import Image
+
+from bmk_studio.core import Store, file_stamp, fingerprint
+from bmk_studio.data_location import copy_data
+from bmk_studio.library_disk import SearchJob
+from bmk_studio.maintenance import reset_user_data
+from bmk_studio.model_download import MODELS
+from bmk_studio.relink import relink_source
+from bmk_studio.semantic import search as semantic_search
+from bmk_studio.tag_format import (
+    TagItem,
+    TagSemanticInfo,
+    build_combined_copy_text,
+    build_vlm_only_copy_text,
+    classify_tags,
+    compute_vlm_anchor_tags,
+    default_tag_format_settings,
+    format_copy_groups_to_text,
+    format_single_tag,
+    load_bundled_tag_pack,
+    normalize_vlm_weight,
+    partition_tags_for_ui,
+    wd_scores_to_tag_items,
+)
+from bmk_studio.vlm import (
+    HttpResponseData,
+    VlmError,
+    build_vlm_prompts,
+    clear_provider_capability_cache,
+    default_vlm_settings,
+    enrich_image_with_vlm,
+    find_configured_local_fallback_provider,
+    is_insecure_remote_http_url,
+    is_loopback_url,
+    list_vlm_models,
+    merge_vlm_settings,
+    normalize_vlm_base_url,
+    parse_vlm_details_response,
+    prepare_image_for_vlm,
+    test_vlm_connection,
+    validate_vlm_api_key_format,
+)
+from bmk_studio.vlm_batch import VlmSingleJob
+from bmk_studio.vlm_secrets import load_vlm_secrets, sanitize_error_snippet, save_vlm_secrets, secrets_path
+
+
+class ModelAndTagFormatTests(unittest.TestCase):
+    def test_convnext_model_in_official_list(self):
+        self.assertIn('WD ConvNeXt v3', MODELS)
+        self.assertEqual(MODELS['WD ConvNeXt v3'], 'SmilingWolf/wd-convnext-tagger-v3')
+
+    def test_syntax_modes_and_kaomoji_protection(self):
+        self.assertEqual(format_single_tag('hatsune_miku_(append)', 'character', 'nai', True), 'hatsune miku (append)')
+        self.assertEqual(format_single_tag('hatsune_miku_(append)', 'character', 'local', True), r'hatsune miku \(append\)')
+        self.assertEqual(format_single_tag('artist:naga_u', 'artist', 'anima', True), '@naga u')
+        self.assertEqual(format_single_tag('foo_(bar)', 'general', 'anima', True), r'foo \(bar\)')
+        self.assertEqual(format_single_tag('^_^', 'general', 'nai', True), '^_^')
+        self.assertEqual(format_single_tag('>_<', 'general', 'local', True), '>_<')
+
+    def test_semantic_presets_and_exception_include(self):
+        tags = [
+            TagItem('1girl', 'general', 0.99),
+            TagItem('long_hair', 'general', 0.95),
+            TagItem('pleated_skirt', 'general', 0.88),
+            TagItem('sword', 'general', 0.82),
+            TagItem('standing', 'general', 0.90),
+            TagItem('outdoors', 'general', 0.85),
+            TagItem('masterpiece', 'meta', 0.92),
+        ]
+        cls = {
+            'general:1girl': TagSemanticInfo('subject/count', 'subject'),
+            'general:long_hair': TagSemanticInfo('body/hair', 'body'),
+            'general:pleated_skirt': TagSemanticInfo('clothes/bottom', 'clothes'),
+            'general:sword': TagSemanticInfo('object/weapon', 'object'),
+            'general:standing': TagSemanticInfo('action/posture', 'action'),
+            'general:outdoors': TagSemanticInfo('background/location', 'background'),
+            'meta:masterpiece': TagSemanticInfo('meta/quality', 'meta'),
+        }
+
+        cfg = default_tag_format_settings()
+        cfg['extraction_preset'] = 'character-design'
+        cfg['include_design_props'] = False
+        part = partition_tags_for_ui(tags, cfg, classifications=cls, pack_available=True)
+        selected_names = [t.name for t in part['selected']]
+        self.assertEqual(selected_names, ['pleated_skirt', 'long_hair'])
+        self.assertIn('sword', [t.name for t in part['excluded_by_preset']])
+
+        # 소품·무기 토글 ON 시 sword 포함
+        cfg['include_design_props'] = True
+        part_props = partition_tags_for_ui(tags, cfg, classifications=cls, pack_available=True)
+        self.assertIn('sword', [t.name for t in part_props['selected']])
+
+        # 제외된 태그 클릭 예외 포함
+        part_inc = partition_tags_for_ui(
+            tags, cfg, included_names={'outdoors'}, classifications=cls, pack_available=True
+        )
+        self.assertIn('outdoors', [t.name for t in part_inc['selected']])
+
+        # 포즈·구도 프리셋
+        cfg['extraction_preset'] = 'pose-composition'
+        part_pose = partition_tags_for_ui(tags, cfg, classifications=cls, pack_available=True)
+        self.assertEqual([t.name for t in part_pose['selected']], ['1girl', 'standing', 'outdoors'])
+
+    def test_vlm_weight_formatting_by_syntax(self):
+        cfg = default_tag_format_settings()
+        cfg['syntax_mode'] = 'nai'
+        cfg['trailing_comma'] = True
+        self.assertEqual(
+            build_vlm_only_copy_text(['soft rim light', 'lace trim'], cfg, 'phrases', 1.0),
+            'soft rim light, lace trim,',
+        )
+        self.assertEqual(
+            build_vlm_only_copy_text(['soft rim light', 'lace trim'], cfg, 'phrases', 0.7),
+            '0.7::soft rim light, lace trim ::,',
+        )
+        cfg['syntax_mode'] = 'local'
+        self.assertEqual(
+            build_vlm_only_copy_text(['soft rim light (warm)'], cfg, 'phrases', 1.2),
+            r'(soft rim light \(warm\):1.2),',
+        )
+        cfg['syntax_mode'] = 'anima'
+        self.assertEqual(
+            build_vlm_only_copy_text(['Warm light'], cfg, 'sentences', 0.8),
+            '(Warm light.:0.8)',
+        )
+        self.assertEqual(normalize_vlm_weight(9.9), 2.0)
+        self.assertEqual(normalize_vlm_weight(-1), 0.1)
+
+    def test_combined_copy_text_preserves_line_breaks(self):
+        cfg = default_tag_format_settings()
+        cfg['extraction_preset'] = 'raw-all'
+        cfg['line_break_by_category'] = True
+        cfg['trailing_comma'] = True
+        tags = wd_scores_to_tag_items({
+            'scores': [
+                {'tag': 'long_hair', 'category': 0, 'score': 0.9},
+                {'tag': 'amiya', 'category': 4, 'score': 0.95},
+                {'tag': 'general', 'category': 9, 'score': 0.99},
+            ]
+        })
+        part = partition_tags_for_ui(tags, cfg, pack_available=False)
+        combined = build_combined_copy_text(part['copy_groups'], ['soft silk sheen'], cfg, 'phrases', 1.0)
+        self.assertEqual(combined, 'amiya,\nlong hair,\nsoft silk sheen,')
+
+    def test_real_tagpack_classification_and_release_path_policy(self):
+        from scripts.package_release import _is_private_path
+
+        self.assertFalse(_is_private_path(Path('_internal/bmk_studio/tagpack/tagpack.json.gz')))
+        self.assertTrue(_is_private_path(Path('_internal/vlm-secrets.private.json')))
+
+        pack = load_bundled_tag_pack()
+        if pack is not None:
+            cls = classify_tags([
+                TagItem('long_hair', 'general', 0.9),
+                TagItem('pleated_skirt', 'general', 0.9),
+                TagItem('my_custom_long_ribbon_hair', 'general', 0.8),
+            ], pack)
+            self.assertEqual(cls['general:long_hair'].primary, 'body/hair')
+            self.assertTrue(cls['general:pleated_skirt'].primary.startswith('clothes/'))
+            # organize(key, pack, options) guess 경로 정상 호출 검증
+            self.assertIn('general:my_custom_long_ribbon_hair', cls)
+
+    def test_compute_vlm_anchor_tags_matches_preset_and_blacklist(self):
+        scores = {
+            'scores': [
+                {'tag': 'long_hair', 'category': 0, 'score': 0.95},
+                {'tag': 'outdoors', 'category': 0, 'score': 0.90},
+                {'tag': 'bad_tag', 'category': 0, 'score': 0.92},
+            ]
+        }
+        cfg = default_tag_format_settings()
+        cfg['extraction_preset'] = 'raw-all'
+        cfg['blacklist'] = ['bad_tag']
+        anchors = compute_vlm_anchor_tags(scores, cfg, pack=None)
+        self.assertEqual(anchors, ['long_hair', 'outdoors'])
+
+
+class VlmSecretsAndEngineTests(unittest.TestCase):
+    def setUp(self):
+        clear_provider_capability_cache()
+
+    def test_dpapi_secret_roundtrip_and_redaction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            secret_val = 'sk-test-secret-value-1234567890'
+            save_vlm_secrets(tmp, {'openai': secret_val, 'ollama': ''})
+            raw_file = secrets_path(tmp).read_text(encoding='utf-8')
+            if os.name == 'nt':
+                self.assertNotIn(secret_val, raw_file)
+                self.assertIn('"dpapi"', raw_file)
+            loaded = load_vlm_secrets(tmp)
+            self.assertEqual(loaded, {'openai': secret_val})
+            self.assertEqual(
+                sanitize_error_snippet(f'auth error for {secret_val}', secret_val),
+                'auth error for [REDACTED]',
+            )
+            if os.name == 'nt':
+                with patch('bmk_studio.vlm_secrets._dpapi_protect', return_value=None):
+                    with self.assertRaises(RuntimeError):
+                        save_vlm_secrets(tmp, {'openai': 'new-key-should-not-write'})
+                # 기존 비밀 파일이 보존되었는지 확인
+                self.assertEqual(load_vlm_secrets(tmp), {'openai': secret_val})
+
+    def test_api_key_newline_rejected_and_truncated_json_rejected(self):
+        with self.assertRaises(VlmError) as ctx:
+            validate_vlm_api_key_format('sk-abc\ndef', 'openai')
+        self.assertEqual(ctx.exception.code, 'auth')
+        self.assertNotIn('sk-abc', str(ctx.exception))
+
+        # 비활성 프로필 쿼리 포함 URL은 기본 서버로 되돌리지 않고 빈 문자열로 정화됨
+        merged = merge_vlm_settings({
+            'active_provider': 'ollama',
+            'profiles': {'gemini': {'base_url': 'https://generativelanguage.googleapis.com/v1beta?key=LEAK', 'model': 'gemini-2.5-flash'}},
+        })
+        self.assertEqual(merged['profiles']['gemini']['base_url'], '')
+
+        # 대괄호 분류 라벨 줄바꿈 폴백([lighting]: ...)은 잘린 JSON으로 오탐하지 않고 정상 파싱됨
+        bracket_plain = '[lighting]: warm rim light\n[pose]: fingers gently curled'
+        parsed_bracket = parse_vlm_details_response(bracket_plain, style='phrases')
+        self.assertTrue(parsed_bracket['fallback_parsed'])
+        self.assertEqual([it['category'] for it in parsed_bracket['items']], ['lighting', 'pose'])
+
+        # 잘린 JSON / 닫히지 않은 <think> 거부
+        with self.assertRaises(VlmError) as ctx_json:
+            parse_vlm_details_response('{"details":[{"category":"outfit","text":"silk', style='phrases')
+        self.assertEqual(ctx_json.exception.code, 'invalid_response')
+
+        with self.assertRaises(VlmError) as ctx_think:
+            parse_vlm_details_response('<think>still thinking without close tag', style='phrases')
+        self.assertEqual(ctx_think.exception.code, 'invalid_response')
+
+        # finish_reason='length' 및 Gemini MAX_TOKENS 거부
+        im = Image.new('RGB', (64, 64), (10, 20, 30))
+        cfg = default_vlm_settings()
+        cfg['active_provider'] = 'openai'
+        with self.assertRaises(VlmError) as ctx_len:
+            enrich_image_with_vlm(
+                image_source=im,
+                anchor_tags=[],
+                settings=cfg,
+                secrets={'openai': 'sk-valid'},
+                transport=lambda *a: HttpResponseData(200, json.dumps({'choices': [{'finish_reason': 'length', 'message': {'content': '{"details":['}}]})),
+            )
+        self.assertEqual(ctx_len.exception.code, 'invalid_response')
+
+        cfg['active_provider'] = 'gemini'
+        with self.assertRaises(VlmError) as ctx_max:
+            enrich_image_with_vlm(
+                image_source=im,
+                anchor_tags=[],
+                settings=cfg,
+                secrets={'gemini': 'valid-key'},
+                transport=lambda *a: HttpResponseData(200, json.dumps({'candidates': [{'finishReason': 'MAX_TOKENS', 'content': {'parts': [{'text': '{"details":['}]}}]})),
+            )
+        self.assertEqual(ctx_max.exception.code, 'invalid_response')
+
+    def test_url_validation_and_fallback_detection(self):
+        self.assertEqual(normalize_vlm_base_url('https://api.openai.com/v1///'), 'https://api.openai.com/v1')
+        self.assertIsNone(normalize_vlm_base_url('https://api.openai.com/v1?key=abc'))
+        self.assertIsNone(normalize_vlm_base_url('https://user:pass@example.com/v1'))
+        self.assertIsNone(normalize_vlm_base_url('file:///etc/passwd'))
+        self.assertTrue(is_loopback_url('http://127.0.0.1:11434/v1'))
+        self.assertFalse(is_insecure_remote_http_url('http://localhost:1234/v1'))
+        self.assertTrue(is_insecure_remote_http_url('http://10.0.0.5:8000/v1'))
+
+        cfg = default_vlm_settings()
+        cfg['profiles']['ollama']['model'] = 'qwen2.5vl:7b'
+        self.assertEqual(find_configured_local_fallback_provider('gemini', cfg, {'gemini': 'k'}), 'ollama')
+        self.assertIsNone(find_configured_local_fallback_provider('ollama', cfg, {}))
+
+    def test_prepare_image_from_pil_and_file_with_alpha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            im = Image.new('RGBA', (2000, 1000), (255, 0, 0, 128))
+            p = Path(tmp) / 'sample.png'
+            im.save(p)
+            prep_file = prepare_image_for_vlm(p, max_dimension=1024)
+            self.assertEqual((prep_file.width, prep_file.height), (1024, 512))
+            self.assertEqual(prep_file.mime_type, 'image/jpeg')
+            prep_crop = prepare_image_for_vlm(im.crop((0, 0, 600, 600)), max_dimension=1024)
+            self.assertEqual((prep_crop.width, prep_crop.height), (600, 600))
+            self.assertNotEqual(prep_file.content_sha256, prep_crop.content_sha256)
+
+    def test_prompt_builder_and_parser_edge_cases(self):
+        prompts = build_vlm_prompts(
+            anchor_tags=['long_hair', 'long hair', 'blue_eyes'],
+            extraction_preset='character-design',
+            include_design_props=False,
+            style='phrases',
+            depth='concise',
+            custom_instruction='focus on embroidery',
+        )
+        self.assertIn('CHARACTER DESIGN', prompts['system_prompt'])
+        self.assertIn('2 to 4', prompts['system_prompt'])
+        self.assertIn('focus on embroidery', prompts['user_prompt'])
+
+        # <think> + 코드펜스 + 앵커 중복 제거 + 별칭 매핑
+        raw = '<think>reasoning...</think>\n```json\n{"details":[{"category":"clothes","text":"long hair"},{"category":"fabric","text":"delicate gold lace trim."}]}\n```'
+        parsed = parse_vlm_details_response(raw, style='phrases', anchor_tags=['long_hair'])
+        self.assertFalse(parsed['fallback_parsed'])
+        self.assertEqual(len(parsed['items']), 1)
+        self.assertEqual(parsed['items'][0]['category'], 'outfit')
+        self.assertEqual(parsed['items'][0]['text'], 'delicate gold lace trim')
+
+        # 폴백 줄바꿈 파싱
+        plain = '- lighting: warm golden rim light along hair edges\n- hands: fingers lightly resting on hilt'
+        parsed_plain = parse_vlm_details_response(plain, style='phrases')
+        self.assertTrue(parsed_plain['fallback_parsed'])
+        self.assertEqual([it['category'] for it in parsed_plain['items']], ['lighting', 'pose'])
+
+        # 거절 문구 판별
+        with self.assertRaises(VlmError) as ctx:
+            parse_vlm_details_response("I'm sorry, I cannot assist with describing this image.", style='phrases')
+        self.assertEqual(ctx.exception.code, 'refusal')
+
+    def test_gemini_and_openai_retry_and_refusal(self):
+        im = Image.new('RGB', (320, 240), (30, 60, 90))
+        cfg = default_vlm_settings()
+        cfg['reasoning_effort'] = 'low'
+
+        # Gemini thinkingConfig 400 -> 자동 제거 후 성공
+        calls = []
+
+        def gemini_transport(url, method, headers, body, timeout):
+            payload = json.loads(body.decode('utf-8'))
+            calls.append(payload)
+            if 'thinkingConfig' in payload.get('generationConfig', {}):
+                return HttpResponseData(400, json.dumps({'error': {'message': 'thinkingConfig unsupported'}}))
+            return HttpResponseData(
+                200,
+                json.dumps({
+                    'candidates': [{
+                        'finishReason': 'STOP',
+                        'content': {'parts': [{'text': json.dumps({'details': [{'category': 'lighting', 'text': 'cool twilight glow'}]})}]},
+                    }]
+                }),
+            )
+
+        res = enrich_image_with_vlm(
+            image_source=im,
+            anchor_tags=['1girl'],
+            settings=cfg,
+            secrets={'gemini': 'test-gemini-key'},
+            transport=gemini_transport,
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(res['items'][0]['text'], 'cool twilight glow')
+
+        # OpenAI content_filter -> refusal
+        cfg['active_provider'] = 'openai'
+        def openai_refusal(url, method, headers, body, timeout):
+            return HttpResponseData(200, json.dumps({'choices': [{'finish_reason': 'content_filter', 'message': {'content': ''}}]}))
+
+        with self.assertRaises(VlmError) as ctx:
+            enrich_image_with_vlm(
+                image_source=im,
+                anchor_tags=[],
+                settings=cfg,
+                secrets={'openai': 'test-openai-key'},
+                transport=openai_refusal,
+            )
+        self.assertEqual(ctx.exception.code, 'refusal')
+
+        # Ollama 모델 조회 & 테스트
+        def ollama_transport(url, method, headers, body, timeout):
+            if url.endswith('/api/tags'):
+                return HttpResponseData(200, json.dumps({'models': [{'name': 'gemma4:26b'}]}))
+            return HttpResponseData(200, json.dumps({'choices': [{'message': {'content': 'OK'}}]}))
+
+        models = list_vlm_models(provider='ollama', base_url='http://localhost:11434/v1', transport=ollama_transport)
+        self.assertEqual(models, ['gemma4:26b'])
+        ping = test_vlm_connection(provider='ollama', base_url='http://localhost:11434/v1', model='gemma4:26b', transport=ollama_transport)
+        self.assertTrue(ping['ok'])
+
+
+class VlmPersistenceSearchAndMaintenanceTests(unittest.TestCase):
+    def test_sqlite_v5_search_semantic_copy_and_reset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'data'
+            img_path = root / 'exports' / 'hero.png'
+            img_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new('RGB', (128, 128), (120, 80, 60)).save(img_path)
+            stamp = file_stamp(img_path)
+
+            store = Store(root)
+            try:
+                store.index_image(img_path, stamp, 'hero.png\n{}', b'')
+                vlm_res = {
+                    'items': [{'id': 'vlm-0-aaa', 'category': 'lighting', 'text': 'iridescent amber rim light'}],
+                    'provider': 'ollama',
+                    'model': 'gemma4:26b',
+                    'style': 'phrases',
+                    'depth': 'standard',
+                    'extraction_preset': 'full-scene',
+                }
+                store.record_vlm_run(img_path, 'source', stamp, 'ck-1', vlm_res, update_search=True)
+                self.assertEqual(store.saved_vlm_run(img_path, 'source', stamp)['model'], 'gemma4:26b')
+                self.assertIn('iridescent amber rim light', store.search_extras(img_path)[str(img_path)]['vlm'])
+
+                # SearchJob: scope='vlm' 및 scope='all'
+                db_path = str(root / 'library.sqlite3')
+                for scope in ('vlm', 'all'):
+                    job = SearchJob(db_path, [(str(img_path), img_path.name)], 'iridescent', 1, filters={'scope': scope})
+                    captured = []
+                    job.result.connect(lambda payload: captured.append(payload))
+                    job.run()
+                    self.assertTrue(captured and str(img_path) in captured[0][1], f'scope={scope} failed')
+
+                # semantic.search source='vlm'
+                class DummyEncoder:
+                    key = 'dummy-v1'
+                    def __init__(self, _folder): pass
+                    def encode(self, texts):
+                        import numpy as np
+                        return np.asarray([[1.0, 0.0] if 'amber' in t else [0.0, 1.0] for t in texts], dtype=np.float32)
+
+                sem = semantic_search(db_path, [str(img_path)], 'amber glow', str(root), source='vlm', encoder_factory=DummyEncoder)
+                self.assertEqual(len(sem['matches']), 1)
+                self.assertEqual(sem['matches'][0][1], str(img_path))
+            finally:
+                store.db.close()
+
+            # 비밀 파일 저장 + 데이터 폴더 복사 경로 재매핑 검증
+            save_vlm_secrets(root, {'gemini': 'my-copy-key-9999'})
+            target = Path(tmp) / 'copied'
+            copy_data(root, target)
+            self.assertEqual(load_vlm_secrets(target), {'gemini': 'my-copy-key-9999'})
+            copied_store = Store(target)
+            try:
+                remapped_img = str(target / 'exports' / 'hero.png')
+                row = copied_store.db.execute('SELECT path FROM vlm_search').fetchone()
+                self.assertEqual(row[0], remapped_img)
+            finally:
+                copied_store.db.close()
+
+            # 사용자 데이터 초기화 시 비밀 파일이 영구 삭제 대신 백업 폴더로 이동됨
+            reset_summary = reset_user_data(root)
+            self.assertIn('vlm-secrets.private.json', reset_summary['moved'])
+            self.assertFalse((root / 'vlm-secrets.private.json').exists())
+            self.assertTrue((Path(reset_summary['backup_dir']) / 'vlm-secrets.private.json').is_file())
+
+    def test_relink_preserves_vlm_and_preflight_blocks_changed_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'data'
+            old_img = Path(tmp) / 'old.png'
+            new_img = Path(tmp) / 'moved.png'
+            Image.new('RGB', (96, 96), (70, 90, 110)).save(old_img)
+            new_img.write_bytes(old_img.read_bytes())
+            old_stamp = file_stamp(old_img)
+            digest = fingerprint(old_img)
+
+            store = Store(root)
+            try:
+                store.remember_source(old_img, digest)
+                store.index_image(old_img, old_stamp, 'old.png\n{}', b'')
+                ck = f'vlm-v1|source|{digest}|ollama|http://localhost:11434/v1|gemma4|raw-all|0|phrases|standard|1024|auto|h1|h2'
+                vlm_res = {'items': [{'id': 'vlm-0-x', 'category': 'lighting', 'text': 'soft moonlight glow'}]}
+                store.record_vlm_run(old_img, 'source', old_stamp, ck, vlm_res, update_search=True)
+            finally:
+                store.db.close()
+
+            relink_source(root, old_img, new_img)
+            store2 = Store(root)
+            try:
+                restored = store2.saved_vlm_run(new_img, 'source', file_stamp(new_img))
+                self.assertIsNotNone(restored)
+                self.assertEqual(restored['items'][0]['text'], 'soft moonlight glow')
+                self.assertIn('soft moonlight glow', store2.search_extras(new_img)[str(new_img.resolve())]['vlm'])
+            finally:
+                store2.db.close()
+
+            # 화면에 열린 원본 해시/스탬프가 디스크에서 교체된 경우 API 호출 자체를 차단
+            replaced_img = Path(tmp) / 'replaced.png'
+            Image.new('RGB', (96, 96), (200, 10, 10)).save(replaced_img)
+            orig_stamp = file_stamp(replaced_img)
+            orig_hash = fingerprint(replaced_img)
+            # 디스크 내용을 다른 이미지로 교체
+            Image.new('RGB', (120, 120), (10, 200, 10)).save(replaced_img)
+
+            called = [0]
+            def should_not_be_called(**kwargs):
+                called[0] += 1
+                return {'items': [{'id': 'x', 'category': 'general', 'text': 'nope'}]}
+
+            failed_events = []
+            cfg = default_vlm_settings()
+            cfg['active_provider'] = 'ollama'
+            cfg['profiles']['ollama']['model'] = 'gemma4:26b'
+            job = VlmSingleJob(
+                root=root,
+                path=str(replaced_img),
+                stamp=orig_stamp,
+                image_source=str(replaced_img),
+                anchor_tags=[],
+                settings=cfg,
+                secrets={},
+                extraction_preset='raw-all',
+                include_design_props=False,
+                source_scope='source',
+                expected_hash=orig_hash,
+            )
+            job.failed.connect(lambda code, msg, prov: failed_events.append((code, msg, prov)))
+            with patch('bmk_studio.vlm_batch.enrich_image_with_vlm', side_effect=should_not_be_called):
+                job.run()
+            self.assertEqual(called[0], 0)
+            self.assertTrue(failed_events and failed_events[0][0] == 'aborted')
+
+
+if __name__ == '__main__':
+    unittest.main()

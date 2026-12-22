@@ -538,6 +538,8 @@ class Store:
             result[key]={'work':'\n'.join(v or '' for v in (draft,negative,memo))}
         for key,stamp,text in self.db.execute('SELECT path,stamp,text FROM tag_search'+where,params):
             result.setdefault(key,{}).update({'tags':text,'stamp':stamp})
+        for key,stamp,text in self.db.execute('SELECT path,stamp,text FROM vlm_search'+where,params):
+            result.setdefault(key,{}).update({'vlm':text,'vlm_stamp':stamp})
         return result
     def needs_tag_search(self):
         return self.db.execute('SELECT 1 FROM tag_runs WHERE path NOT IN (SELECT path FROM tag_search) LIMIT 1').fetchone() is not None
@@ -588,6 +590,63 @@ class Store:
                             'WHERE r.path=? AND r.model_signature=? AND r.stamp=?',
                             (str(path),model_signature,stamp)).fetchone()
         return json.loads(row[0]) if row else None
+
+    def vlm_cache(self, cache_key):
+        row = self.db.execute('SELECT result FROM vlm_cache WHERE cache_key=?', (str(cache_key),)).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row[0])
+            return data if isinstance(data, dict) else None
+        except ValueError:
+            return None
+
+    def record_vlm_run(self, path, scope_key, stamp, cache_key, result, *, update_search=True):
+        now = datetime.now().isoformat(timespec='seconds')
+        path_str = str(path)
+        items = result.get('items') if isinstance(result, dict) else []
+        vlm_text = '\n'.join(
+            str(it.get('text', '')).strip()
+            for it in (items or ())
+            if isinstance(it, dict) and str(it.get('text', '')).strip()
+        ).casefold()
+        with self.db:
+            self.db.execute(
+                'INSERT OR REPLACE INTO vlm_cache(cache_key, result, updated) VALUES(?,?,?)',
+                (str(cache_key), compact_json_text(result), now),
+            )
+            self.db.execute(
+                'INSERT OR REPLACE INTO vlm_runs(path, scope_key, stamp, cache_key, updated) VALUES(?,?,?,?,?)',
+                (path_str, str(scope_key), str(stamp), str(cache_key), now),
+            )
+            if update_search:
+                self.db.execute(
+                    'INSERT OR REPLACE INTO vlm_search(path, stamp, text) VALUES(?,?,?)',
+                    (path_str, str(stamp), vlm_text),
+                )
+                sync_image_fts_extras(self.db, path_str)
+
+    def saved_vlm_run(self, path, scope_key, stamp):
+        row = self.db.execute(
+            'SELECT c.result FROM vlm_runs r JOIN vlm_cache c ON c.cache_key=r.cache_key '
+            'WHERE r.path=? AND r.scope_key=? AND r.stamp=?',
+            (str(path), str(scope_key), str(stamp)),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row[0])
+            return data if isinstance(data, dict) else None
+        except ValueError:
+            return None
+
+    def clear_vlm_cache(self):
+        with self.db:
+            count = self.db.execute('SELECT count(*) FROM vlm_cache').fetchone()[0]
+            self.db.execute('DELETE FROM vlm_cache')
+            self.db.execute('DELETE FROM vlm_runs')
+            self.db.execute('DELETE FROM vlm_search')
+        return int(count)
 
 def file_stamp(path):
     st=Path(path).stat()

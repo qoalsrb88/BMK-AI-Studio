@@ -144,16 +144,27 @@ def _bulk_source_texts(db,chunk,source,use_meta):
             chunk,
         ):
             texts[path]=draft or ''
-    else:
+    elif source=='tags':
         for path,tags in db.execute(
             f'SELECT i.path,t.text FROM image_index i LEFT JOIN tag_search t ON t.path=i.path AND t.stamp=i.stamp WHERE i.path IN ({placeholders})',
             chunk,
         ):
             texts[path]=tags or ''
+    else:
+        has_vlm=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vlm_search'").fetchone() is not None
+        if has_vlm:
+            for path,vlm_txt in db.execute(
+                f'SELECT i.path,v.text FROM image_index i LEFT JOIN vlm_search v ON v.path=i.path AND v.stamp=i.stamp WHERE i.path IN ({placeholders})',
+                chunk,
+            ):
+                texts[path]=vlm_txt or ''
+        else:
+            for path in chunk:
+                texts[path]=''
     return texts
 
 def search(database,paths,query,folder,source='positive',limit=100,cancelled=lambda:False,progress=lambda value:None,encoder_factory=Encoder):
-    if source not in ('positive','work','tags'):raise ValueError('검색할 텍스트 출처를 선택하세요.')
+    if source not in ('positive','work','tags','vlm'):raise ValueError('검색할 텍스트 출처를 선택하세요.')
     if cancelled():return {'matches':[],'skipped':0,'cancelled':True,'source':source}
     encoder=get_encoder(folder) if encoder_factory is Encoder else encoder_factory(folder)
     query_vector=np.asarray(encoder.encode([query])[0],dtype=np.float32)

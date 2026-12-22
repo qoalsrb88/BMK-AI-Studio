@@ -186,7 +186,7 @@ class WorkspaceMixin:
     def build_browser_controls(self,layout):
         self.sections={}
         self.scope=QComboBox()
-        for label,key in [('전체 이미지 정보','all'),('파일명','filename'),('원본 프롬프트','positive'),('원본 네거티브','negative'),('작업 텍스트','work'),('추정 태그','tags')]:self.scope.addItem(label,key)
+        for label,key in [('전체 이미지 정보','all'),('파일명','filename'),('원본 프롬프트','positive'),('원본 네거티브','negative'),('작업 텍스트','work'),('추정 태그','tags'),('VLM 보강','vlm')]:self.scope.addItem(label,key)
         self.filter_panel=QWidget();form=QVBoxLayout(self.filter_panel);form.setContentsMargins(0,0,0,0)
         self.source_filter=QLineEdit();self.source_filter.setPlaceholderText('출처에 포함된 말 (예: ComfyUI)')
         self.models_filter=QLineEdit();self.models_filter.setPlaceholderText('기록된 모델·LoRA 이름');self.models_filter.setToolTip('ComfyUI 그래프에 기록된 후보도 포함합니다. 실제 실행 분기를 확정하지 않습니다.')

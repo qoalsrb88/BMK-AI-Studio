@@ -8,6 +8,7 @@ MODELS={
     'WD EVA02 Large v3':'SmilingWolf/wd-eva02-large-tagger-v3',
     'WD ViT v3':'SmilingWolf/wd-vit-tagger-v3',
     'WD SwinV2 v3':'SmilingWolf/wd-swinv2-tagger-v3',
+    'WD ConvNeXt v3':'SmilingWolf/wd-convnext-tagger-v3',
 }
 REQUIRED={'config.json','model.safetensors','selected_tags.csv'}
 

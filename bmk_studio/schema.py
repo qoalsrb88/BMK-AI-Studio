@@ -34,6 +34,10 @@ CREATE TABLE IF NOT EXISTS source_identity(path TEXT PRIMARY KEY, hash TEXT NOT 
 CREATE TABLE IF NOT EXISTS tag_search(path TEXT PRIMARY KEY, stamp TEXT NOT NULL, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS note_sync(note_id TEXT PRIMARY KEY, path TEXT NOT NULL, file_hash TEXT NOT NULL,
     doc_hash TEXT NOT NULL, title TEXT NOT NULL, category TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS vlm_cache(cache_key TEXT PRIMARY KEY, result TEXT NOT NULL, updated TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS vlm_runs(path TEXT NOT NULL, scope_key TEXT NOT NULL, stamp TEXT NOT NULL,
+    cache_key TEXT NOT NULL, updated TEXT NOT NULL, PRIMARY KEY(path, scope_key));
+CREATE TABLE IF NOT EXISTS vlm_search(path TEXT PRIMARY KEY, stamp TEXT NOT NULL, text TEXT NOT NULL);
 '''
 
 INDEX_SCHEMA = '''
@@ -44,6 +48,7 @@ CREATE INDEX IF NOT EXISTS idx_large_thumbnails_used ON large_thumbnails(used);
 CREATE INDEX IF NOT EXISTS idx_collection_items_path ON collection_items(path);
 CREATE INDEX IF NOT EXISTS idx_note_sync_path ON note_sync(path);
 CREATE INDEX IF NOT EXISTS idx_image_index_path_stamp ON image_index(path, stamp);
+CREATE INDEX IF NOT EXISTS idx_vlm_runs_path ON vlm_runs(path);
 '''
 
 SEARCH_SCHEMA = '''
@@ -85,6 +90,15 @@ CREATE TRIGGER IF NOT EXISTS trg_tag_search_au AFTER UPDATE OF stamp, text ON ta
     UPDATE image_index_meta SET fts_dirty = 1 WHERE path = NEW.path;
 END;
 CREATE TRIGGER IF NOT EXISTS trg_tag_search_ad AFTER DELETE ON tag_search BEGIN
+    UPDATE image_index_meta SET fts_dirty = 1 WHERE path = OLD.path;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_vlm_search_ai AFTER INSERT ON vlm_search BEGIN
+    UPDATE image_index_meta SET fts_dirty = 1 WHERE path = NEW.path;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_vlm_search_au AFTER UPDATE OF stamp, text ON vlm_search BEGIN
+    UPDATE image_index_meta SET fts_dirty = 1 WHERE path = NEW.path;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_vlm_search_ad AFTER DELETE ON vlm_search BEGIN
     UPDATE image_index_meta SET fts_dirty = 1 WHERE path = OLD.path;
 END;
 CREATE TRIGGER IF NOT EXISTS trg_image_index_ai AFTER INSERT ON image_index BEGIN

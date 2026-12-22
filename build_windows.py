@@ -71,6 +71,14 @@ def main():
         '--copy-metadata','huggingface_hub','--copy-metadata','timm',
         '--add-data',str(licenses)+':third_party_licenses',
         '--add-data',str(ROOT/'bmk_studio/vendor/BMK_LICENSE.txt')+':bmk_studio/vendor']
+    tagpack=ROOT/'bmk_studio/tagpack/tagpack.json.gz'
+    if os.environ.get('BMK_REQUIRE_TAGPACK')=='1' and not tagpack.is_file():
+        raise FileNotFoundError('BMK_REQUIRE_TAGPACK=1 requires bmk_studio/tagpack/tagpack.json.gz (run scripts/sync_tagorg.py first).')
+    if tagpack.is_file():
+        command.extend(['--add-data',str(tagpack)+':bmk_studio/tagpack'])
+    pack_info=ROOT/'bmk_studio/tagpack/pack_info.json'
+    if pack_info.is_file():
+        command.extend(['--add-data',str(pack_info)+':bmk_studio/tagpack'])
     for module in EXCLUDED_MODULES:
         command.extend(['--exclude-module',module])
     command.append(str(ROOT/'package_entry.py'))
@@ -90,7 +98,7 @@ def main():
     from PySide6.QtCore import qVersion
     info={'version':__version__,'source_commit':revision,'source_dirty':dirty,'python':sys.version.split()[0],
           'qt':qVersion(),'pyside':PySide6.__version__,'torch':torch.__version__,'cuda':torch.version.cuda,'signed':False,
-          'model_weights_included':False,'repository':'https://github.com/qoalsrb88/BMK-AI-Studio','distribution':'public-zip'}
+          'model_weights_included':False,'tagpack_included':tagpack.is_file(),'repository':'https://github.com/qoalsrb88/BMK-AI-Studio','distribution':'public-zip'}
     (bundle/'build-info.json').write_text(json.dumps(info,indent=2),encoding='utf-8')
     print(bundle/'BMK-AI-Studio.exe',flush=True)
 

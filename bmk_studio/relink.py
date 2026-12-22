@@ -28,8 +28,9 @@ def relink_source(root,old,new):
             if not expected and Path(old).is_file():expected.add(fingerprint(old))
             if not expected:raise ValueError('이 원본의 저장된 해시가 없어 동일한 파일인지 확인할 수 없습니다. 기존 원본 또는 보관 기록이 필요합니다.')
             if expected!={digest}:raise ValueError('원본 SHA256이 다릅니다. 같은 이름이나 비슷한 이미지로 재연결할 수 없습니다.')
-            for table in ('assets','image_index','tag_runs','tag_search','source_identity'):
-                if db.execute(f'SELECT 1 FROM {table} WHERE path=?',(new,)).fetchone():raise ValueError('새 경로에 기존 작업 데이터가 있습니다. 덮어쓰지 않습니다.')
+            tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table in ('assets','image_index','tag_runs','tag_search','source_identity','vlm_runs','vlm_search'):
+                if table in tables and db.execute(f'SELECT 1 FROM {table} WHERE path=?',(new,)).fetchone():raise ValueError('새 경로에 기존 작업 데이터가 있습니다. 덮어쓰지 않습니다.')
             for name,repo,row in records:
                 state=json.loads(row[0]);state['source']=new;repo.validate(state)
                 snapshot=(repo.folder/row[1]).resolve();snapshot.relative_to(repo.folder)
@@ -59,6 +60,33 @@ def relink_source(root,old,new):
                 old_ts=db.execute('SELECT text FROM tag_search WHERE path=?',(old,)).fetchone()
                 chosen=old_ts[0] if (old_ts is not None and old_ts[0] in valid_texts) else valid_texts[0]
                 db.execute('INSERT OR REPLACE INTO tag_search VALUES(?,?,?)',(new,stamp,chosen))
+            if 'vlm_runs' in tables and 'vlm_cache' in tables:
+                # 원본 해시(digest)와 일치하는 source 범위 VLM 실행 결과만 새 경로·스탬프로 복사합니다.
+                prefix=f'vlm-v1|source|{digest}|'
+                db.execute(
+                    'INSERT OR REPLACE INTO vlm_runs(path,scope_key,stamp,cache_key,updated) '
+                    'SELECT ?,scope_key,?,cache_key,updated FROM vlm_runs '
+                    "WHERE path=? AND scope_key='source' AND substr(cache_key,1,?)=?",
+                    (new,stamp,old,len(prefix),prefix),
+                )
+                if 'vlm_search' in tables:
+                    vlm_row=db.execute(
+                        'SELECT c.result FROM vlm_runs r JOIN vlm_cache c ON c.cache_key=r.cache_key '
+                        "WHERE r.path=? AND r.scope_key='source' ORDER BY r.updated DESC LIMIT 1",
+                        (new,),
+                    ).fetchone()
+                    if vlm_row is not None:
+                        try:
+                            vlm_data=json.loads(vlm_row[0])
+                            items=vlm_data.get('items') if isinstance(vlm_data,dict) else []
+                            vlm_text='\n'.join(
+                                str(it.get('text','')).strip()
+                                for it in (items or ())
+                                if isinstance(it,dict) and str(it.get('text','')).strip()
+                            ).casefold()
+                            db.execute('INSERT OR REPLACE INTO vlm_search VALUES(?,?,?)',(new,stamp,vlm_text))
+                        except (ValueError,TypeError,AttributeError):
+                            pass
             copied_index=db.execute('SELECT searchable FROM image_index WHERE path=?',(new,)).fetchone()
             if copied_index is not None:
                 sync_image_index_meta(db,new,stamp,copied_index[0])
