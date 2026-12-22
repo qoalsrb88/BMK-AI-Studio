@@ -56,6 +56,7 @@ class LibraryModel(QAbstractListModel):
             self.icons.move_to_end(item.path);return self.icons[item.path]
         view=self.parent();blob=view.large.get(item.path) if view.large and view.iconSize().width()>160 else None
         if not blob:blob=view.pages.get(item.path) if view.pages else item.blob
+        if not blob and view.small:blob=view.small.get(item.path)
         if not blob:return QIcon()
         pix=QPixmap();pix.loadFromData(blob);icon=QIcon(pix)
         self.icons[item.path]=icon;self.decode_count+=1
@@ -191,7 +192,9 @@ class LibraryView(QListView):
         self.transient_paths=None
         self.transient_order=None
         from .large_thumbnails import LargeThumbnails
+        from .small_thumbnails import SmallThumbnails
         self.large=LargeThumbnails(self) if database else None
+        self.small=SmallThumbnails(self) if database else None
         self.setDragEnabled(True)
         self.favorite_ratings={};self.sort_meta={};self.wheel_remainder=0
         self._sort_meta_full=False;self._sort_meta_loading=False;self._sort_meta_gen=0;self._sort_meta_job=None;self._sort_meta_live=set()
@@ -296,6 +299,7 @@ class LibraryView(QListView):
         if self.database:
             if blob is not None:self.pages.clear();self.records.icons.pop(item.path,None);roles.append(ROLE.DecorationRole)
             if blob is not None and self.large:self.large.invalidate(item.path)
+            if blob is not None and self.small:self.small.invalidate(item.path)
         else:
             if search is not None:item.search=search.casefold();roles.append(ROLE.UserRole+1)
             if blob is not None:item.blob=blob;self.records.icons.pop(item.path,None);roles.append(ROLE.DecorationRole)
@@ -345,10 +349,18 @@ class LibraryView(QListView):
         self._sort_meta_timer.stop();self._sort_meta_gen+=1;self._sort_meta_loading=False
         if self._sort_meta_job:self._sort_meta_job.requestInterruption()
         if self.large:self.large.pause()
+        if self.small:self.small.pause()
         for job in self.search_jobs:job.requestInterruption()
     def resume_search(self):
         self.stopped=False;self.set_query(self.query)
         if self.large:self.large.resume()
+        if self.small:self.small.resume()
+    def clear_thumbnail_caches(self):
+        if self.pages:self.pages.clear()
+        self.records.icons.clear()
+        if self.large:self.large.cache.clear();self.large.pending.clear();self.large.failed.clear()
+        if self.small:self.small.clear()
+        self.viewport().update()
     def set_transient_scope(self,paths,ordered=False):
         """유사/의미 검색 결과를 갤러리 필터로 적용하고, 필요 시 유사도 순서를 유지합니다."""
         ordered_list=list(dict.fromkeys(paths))

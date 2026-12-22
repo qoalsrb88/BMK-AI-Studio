@@ -2,6 +2,7 @@
 import sqlite3
 from contextlib import closing
 from collections import OrderedDict
+from pathlib import Path
 from PySide6.QtCore import QThread,Signal
 from .core import connect_db, fts_match_query, has_image_fts, has_image_index_meta
 
@@ -33,6 +34,12 @@ class ThumbnailPages:
         self._path_page={}
     def clear(self):
         self.pages.clear();self._path_page.clear()
+    def put_if_loaded(self,path,blob):
+        page=self._path_page.get(path)
+        if page is not None:
+            entries=self.pages.get(page)
+            if entries is not None and path in entries:
+                entries[path]=blob
     def get(self,path):
         # 캐시 히트 시 SQLite 재연결 없이 메모리 페이지에서 즉시 반환합니다.
         page=self._path_page.get(path)
@@ -43,6 +50,7 @@ class ThumbnailPages:
                 return entries[path]
             self._path_page.pop(path,None)
         # Lightweight path lookups remain indexed; only the containing blob page is read.
+        if not self.database or not Path(self.database).is_file():return b''
         with closing(connect_db(self.database,wal=False)) as db:
             row=db.execute('SELECT rowid FROM image_index WHERE path=?',(path,)).fetchone()
             if row is None:return b''

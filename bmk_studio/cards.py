@@ -36,7 +36,11 @@ def paint_card(painter, option, rect, draw_content, title, badge=None, current=F
     if selected or hover or current:
         path = QPainterPath(); path.addRoundedRect(QRectF(rect).adjusted(1.5, 1.5, -1.5, -1.5), 8, 8)
         painter.fillPath(path, QColor(t['selected'] if selected else t['surface2']))
-        if selected or current: painter.setPen(QPen(QColor(t['accent']), 2 if selected else 1.2)); painter.drawPath(path)
+        if selected:
+            painter.setPen(QPen(QColor(t['accent']), 2)); painter.drawPath(path)
+        elif current:
+            # 현재 열려 있는 이미지는 파란 선택 프레임 대신 중립 테두리로 구분해 다중 선택 착시를 막습니다.
+            painter.setPen(QPen(QColor(t['border']), 1.2)); painter.drawPath(path)
     metrics = option.fontMetrics; text_height = caption_height(metrics); spacing = metrics.lineSpacing()
     content = rect.adjusted(PAD + 2, PAD, -PAD - 2, -text_height)
     draw_content(painter, content)
@@ -49,9 +53,19 @@ def paint_card(painter, option, rect, draw_content, title, badge=None, current=F
         width = metrics.horizontalAdvance(badge) + 12; box = QRectF(content.left(), content.top(), width, 20)
         pill = QPainterPath(); pill.addRoundedRect(box, 10, 10); painter.fillPath(pill, QColor(t['accent']))
         painter.setPen(QColor(t['on_accent'])); painter.drawText(box, Qt.AlignmentFlag.AlignCenter, badge)
+    secondary_right = content.left()
     if secondary_badge:
         width = max(22, metrics.horizontalAdvance(secondary_badge) + 12)
         box = QRectF(content.left(), max(content.top(), content.bottom() - 20), width, 20)
         pill = QPainterPath(); pill.addRoundedRect(box, 10, 10); painter.fillPath(pill, QColor('#b45309'))
         painter.setPen(QColor('#ffffff')); painter.drawText(box, Qt.AlignmentFlag.AlignCenter, secondary_badge)
+        secondary_right = box.right() + 4
+    if current:
+        open_label = '열림'
+        width = max(30, metrics.horizontalAdvance(open_label) + 10)
+        left = content.right() - width
+        if left >= secondary_right and content.height() >= 24:
+            box = QRectF(left, max(content.top(), content.bottom() - 18), width, 18)
+            pill = QPainterPath(); pill.addRoundedRect(box, 9, 9); painter.fillPath(pill, QColor('#0f766e'))
+            painter.setPen(QColor('#ffffff')); painter.drawText(box, Qt.AlignmentFlag.AlignCenter, open_label)
     painter.restore()

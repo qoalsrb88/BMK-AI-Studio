@@ -32,7 +32,7 @@ from .metadata import format_key_params_summary
 from .adaptive_tabs import AdaptiveTabWidget
 from .crop_ui import CropInteraction,bounded_box,anchored_box,snap_value
 from . import data_location, __version__
-from .core import (Store, data_dir, inspect_image, load_image, json_text, fingerprint,
+from .core import (Store, connect_db, data_dir, inspect_image, load_image, json_text, fingerprint,
     unique_path, save_derived, crop_image, stitch_image, tone_restore, EXTENSIONS, file_stamp, resize_image, normalize_category, validate_note, searchable_tags,
     NOTE_IMPORT_CONFIRM, note_json_files, note_import_question, note_import_summary)
 from .vendor.prompt_converter import BMKPromptSyntaxConverter
@@ -178,7 +178,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         super().__init__()
         self.setWindowTitle(f'BMK AI Studio {__version__} · 이미지와 프롬프트 작업실')
         self.location_config=Path(location_config) if location_config else (Path(root).parent/'test-data-location.json' if root is not None else data_location.config_path())
-        self.data_switch_ready=False
+        self.data_switch_ready=False;self.data_reset_ready=False;self._missing_scan_job=None
         self.resize(1500,960)
         self.setMinimumSize(1120,620)
         self.setAcceptDrops(True)
@@ -309,7 +309,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
     def open_settings(self):
         dialog=QDialog(self);dialog.setWindowTitle('전역 설정');dialog.setMinimumWidth(520);outer=QVBoxLayout(dialog)
         # The rows scroll when the screen is shorter than the form; save and cancel stay in view below them.
-        page=QWidget();layout=QFormLayout(page);layout.setContentsMargins(0,0,12,0);area=QScrollArea();area.setWidgetResizable(True);area.setWidget(page)
+        page=QWidget();layout=QFormLayout(page);layout.setContentsMargins(0,0,18,0);area=QScrollArea();area.setWidgetResizable(True);area.setWidget(page)
         area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff);outer.addWidget(area,1)
         def note(text):
             label=caption(text);label.setWordWrap(True);return label
@@ -358,6 +358,15 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         change_data=button('사용자 데이터 폴더 변경…',lambda:dialog.reject() if self.change_data_directory() else None);layout.addRow('',bar(change_data,None))
         if data_location.session_directory or os.environ.get('BMK_STUDIO_DATA','').strip():
             change_data.setEnabled(False);layout.addRow(note('실행 옵션 또는 BMK_STUDIO_DATA로 경로를 지정했습니다. 설정에서 변경하려면 해당 경로 지정을 해제하고 실행하세요.'))
+        clear_thumbs_on_exit=QCheckBox('종료 시 썸네일 캐시 초기화')
+        clear_thumbs_on_exit.setChecked(bool(self.appearance.get('clear_thumbnails_on_exit',False)))
+        clear_thumbs_on_exit.setToolTip('프로그램을 종료할 때 모든 썸네일(탐색·라이브러리 160px/512px)을 비우고 DB를 압축합니다. 다음 실행 시 화면에 보이는 이미지부터 자동으로 다시 생성합니다.')
+        layout.addRow('썸네일 캐시',clear_thumbs_on_exit)
+        cleanup_btn=button('캐시·임시 데이터 정리…',lambda:self.cleanup_cache_dialog(dialog))
+        reset_btn=button('사용자 데이터 초기화…',lambda:dialog.reject() if self.reset_data_dialog(dialog) else None)
+        layout.addRow('캐시 정리',bar(cleanup_btn,None))
+        layout.addRow('데이터 초기화',bar(reset_btn,None))
+        layout.addRow(note('캐시 정리는 노트·설정·라이브러리를 유지합니다. 초기화는 기존 데이터를 .reset-backup 폴더로 백업 이동한 뒤 앱을 종료합니다.'))
         def updates():
             from .update_dialog import UpdateDialog
             UpdateDialog(dialog).exec()
@@ -382,8 +391,130 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             self.appearance['export_format']=export_fmt.currentData()
             self.appearance['export_quality']=export_quality.value()
             self.appearance['export_lossless']=export_lossless.isChecked()
+            self.appearance['clear_thumbnails_on_exit']=clear_thumbs_on_exit.isChecked()
             self.store.state('appearance',self.appearance);self.apply_appearance();self.enforce_note_tab_limit()
             self.apply_note_sync_settings(*sync_values())
+
+    def cleanup_cache_dialog(self,parent=None):
+        if self.jobs:
+            self.error('폴더 감시·태깅·색인 등 진행 중인 작업을 마친 뒤 캐시를 정리하세요.');return False
+        from .maintenance import estimate_cache_bytes,cleanup_cache_and_temp,format_bytes
+        stats=estimate_cache_bytes(self.store.root)
+        box=QMessageBox(parent or self);box.setIcon(QMessageBox.Icon.Question);box.setWindowTitle('캐시·임시 데이터 정리')
+        box.setText(
+            f"현재 캐시 사용량: 약 {format_bytes(stats['total_bytes'])}\n"
+            f"- 폴더 탐색 썸네일: {stats['folder_files']}개 ({format_bytes(stats['folder_bytes'])})\n"
+            f"- 라이브러리 썸네일(160px): {stats['small_rows']}개 ({format_bytes(stats['small_bytes'])})\n"
+            f"- 큰 썸네일(512px): {stats['large_rows']}개 ({format_bytes(stats['large_bytes'])})\n"
+            f"- 유사·의미 검색 캐시: 유사 {stats['visual_rows']}개 / 의미 {stats['semantic_rows']}개 ({format_bytes(stats['semantic_bytes'])})\n\n"
+            "노트·전역 설정·라이브러리 목록·즐겨찾기·컬렉션·보관 작업·내보낸 이미지·AI 모델은 유지됩니다.\n"
+            "라이브러리 썸네일은 화면에 표시될 때 원본에서 자동으로 다시 생성됩니다."
+        )
+        run_btn=box.addButton('캐시 정리',QMessageBox.ButtonRole.AcceptRole)
+        cancel_btn=box.addButton('취소',QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_btn);box.setEscapeButton(cancel_btn);box.exec()
+        if box.clickedButton() is not run_btn:return False
+        if self.jobs:
+            self.error('진행 중인 백그라운드 작업이 시작되었습니다. 완료 후 다시 시도하세요.');return False
+        self.stop_note_sync();self.autosave.stop();self.recovery_timer.stop();self.library.stop_search();self.disk_browser.set_active(False)
+        if self.jobs:
+            self.library.resume_search()
+            if getattr(self,'active_workspace',None)=='disk':self.disk_browser.set_active(True)
+            self.recovery_timer.start()
+            self.resume_note_sync()
+            self.error('진행 중인 백그라운드 작업이 시작되었습니다. 완료 후 다시 시도하세요.');return False
+        summary=None
+        try:
+            self.save_draft();self.save_documents()
+            self.store.db.close()
+            summary=cleanup_cache_and_temp(self.store.root)
+        except Exception as exc:
+            self.error('캐시 정리 실패: '+str(exc))
+        finally:
+            self.store.db=connect_db(self.store.root/'library.sqlite3',wal=True)
+            self.library.clear_thumbnail_caches()
+            self.disk_browser.icons.clear();self.disk_browser._cache_bytes=0
+            self.library.resume_search()
+            if getattr(self,'active_workspace',None)=='disk':self.disk_browser.set_active(True)
+            self.recovery_timer.start()
+            self.resume_note_sync()
+        if summary is not None:
+            self.statusBar().showMessage(f"캐시·임시 데이터 정리 완료 · 약 {format_bytes(summary['total_bytes'])} 비움" + (' · DB 압축됨' if summary['vacuumed'] else ''),6000)
+            return True
+        return False
+
+    def reset_data_dialog(self,parent=None):
+        if self.jobs:
+            self.error('폴더 감시·태깅·색인·다운로드 등 진행 중인 작업을 마친 뒤 초기화하세요.');return False
+        dialog=QDialog(parent or self);dialog.setWindowTitle('사용자 데이터 초기화')
+        layout=QVBoxLayout(dialog)
+        warn=QLabel(
+            '사용자 데이터 폴더의 노트·버전 이력·라이브러리 목록·즐겨찾기·컬렉션·보관 작업·전역 설정·썸네일 캐시를 초기화합니다.\n\n'
+            '기존 데이터는 영구 삭제하지 않고 데이터 폴더 안의 ".reset-backup-<시각>" 폴더로 안전하게 이동한 뒤 앱을 종료합니다.\n'
+            '다음 실행부터 초기 상태로 시작합니다.'
+        )
+        warn.setWordWrap(True);layout.addWidget(warn)
+        keep_exports=QCheckBox('내보낸 이미지 (exports) 유지');keep_exports.setChecked(True)
+        keep_models=QCheckBox('다운로드한 AI 모델 (models) 유지');keep_models.setChecked(True)
+        keep_wildcards=QCheckBox('와일드카드 (wildcards) 유지');keep_wildcards.setChecked(True)
+        for cb in (keep_exports,keep_models,keep_wildcards):layout.addWidget(cb)
+        confirm_check=QCheckBox('위 내용을 확인했으며 사용자 데이터를 초기화하고 앱을 종료합니다.')
+        layout.addWidget(confirm_check)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText('취소')
+        reset_btn=buttons.addButton('초기화 후 종료',QDialogButtonBox.ButtonRole.DestructiveRole)
+        reset_btn.setEnabled(False)
+        confirm_check.toggled.connect(reset_btn.setEnabled)
+        reset_btn.clicked.connect(dialog.accept);buttons.rejected.connect(dialog.reject);layout.addWidget(buttons)
+        fit_to_screen(dialog,560,340)
+        if dialog.exec()!=QDialog.DialogCode.Accepted or not confirm_check.isChecked():return False
+        if not self.confirm_image_change():return False
+        if self.jobs:
+            self.error('진행 중인 백그라운드 작업이 있습니다. 완료 또는 취소 후 다시 시도하세요.');return False
+        self.stop_note_sync();self.autosave.stop();self.recovery_timer.stop();self.workspace_timer.stop()
+        if hasattr(self,'saved_note_timer'):self.saved_note_timer.stop()
+        self.library.stop_search();self.disk_browser.set_active(False)
+        if self.jobs:
+            self.library.resume_search()
+            if getattr(self,'active_workspace',None)=='disk':self.disk_browser.set_active(True)
+            self.recovery_timer.start()
+            self.resume_note_sync()
+            self.error('진행 중인 백그라운드 작업이 있습니다. 완료 또는 취소 후 다시 시도하세요.');return False
+        from .maintenance import ResetRollbackError,reset_user_data
+        # 예약된 색인 재시도(QTimer.singleShot)와 갤러리 재도색이 백업 이동·완료 팝업 도중 새 DB를 생성하지 않도록 선제 차단합니다.
+        prev_lib_db=self.library.database
+        self.closing_requested=True;self.index_cancelled=True;self.pending_index.clear()
+        self.library.database=None
+        if self.library.pages:self.library.pages.database=None
+        try:
+            self.store.db.close()
+            result=reset_user_data(
+                self.store.root,
+                keep_exports=keep_exports.isChecked(),
+                keep_models=keep_models.isChecked(),
+                keep_wildcards=keep_wildcards.isChecked(),
+            )
+        except ResetRollbackError as exc:
+            # 부분 이동 롤백까지 실패한 경우 빈 DB를 새로 열지 않고 백업 위치를 안내한 뒤 안전 종료합니다.
+            self.data_reset_ready=True
+            QMessageBox.critical(parent or self,'사용자 데이터 초기화 중단',str(exc)+'\n\n추가 손상을 막기 위해 앱을 종료합니다.')
+            self.close()
+            return True
+        except Exception as exc:
+            self.closing_requested=False;self.index_cancelled=False
+            self.library.database=prev_lib_db
+            if self.library.pages:self.library.pages.database=prev_lib_db
+            self.store.db=connect_db(self.store.root/'library.sqlite3',wal=True)
+            self.library.resume_search()
+            if getattr(self,'active_workspace',None)=='disk':self.disk_browser.set_active(True)
+            self.recovery_timer.start()
+            self.resume_note_sync()
+            self.error('사용자 데이터 초기화 실패: '+str(exc));return False
+        self.data_reset_ready=True
+        backup_msg=f"기존 데이터를 다음 폴더로 이동했습니다:\n{result['backup_dir']}\n\n" if result.get('backup_dir') else ''
+        QMessageBox.information(parent or self,'사용자 데이터 초기화 완료',backup_msg+'앱을 종료합니다. 다시 실행하면 초기 상태로 시작합니다.')
+        self.close()
+        return True
 
     def change_data_directory(self):
         if data_location.session_directory or os.environ.get('BMK_STUDIO_DATA','').strip():return False
@@ -448,6 +579,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         manage=self.add_section(ll,'manage','목록 관리')
         manage.add(button('선택 항목을 목록에서 제거',self.remove_library_selection))
         self.restore_removed_button=button('목록 제거 되돌리기',self.undo_library_removal);self.restore_removed_button.setEnabled(False);manage.add(self.restore_removed_button)
+        self.clean_missing_button=button('원본 없는 항목 정리…',self.clean_missing_library_items);manage.add(self.clean_missing_button)
         self.watch_toggle=QCheckBox('열어 둔 폴더의 새 이미지 자동 수집')
         self.watch_toggle.toggled.connect(self.toggle_watch);manage.add(self.watch_toggle)
         self.library_status=caption('폴더를 열면 감시를 켤 수 있습니다.');self.library_status.setWordWrap(True);manage.add(self.library_status);ll.addStretch(1)
@@ -822,20 +954,108 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         if self.current is None:
             self.statusBar().showMessage('먼저 이미지를 열어주세요.');return False
         return True
+    def handle_missing_source(self,path):
+        raw=str(path)
+        try:resolved=str(Path(path).resolve())
+        except OSError:resolved=raw
+        key=resolved if resolved in self.library_items else (raw if raw in self.library_items else resolved)
+        in_library=key in self.library_items
+        box=QMessageBox(self);box.setIcon(QMessageBox.Icon.Warning);box.setWindowTitle('원본 이미지를 찾을 수 없음')
+        box.setText(f'원본 파일이 삭제되었거나 이동했습니다.\n\n{key}\n\n목록에서 제거해도 보관한 편집 작업과 메모는 유지되며, 되돌리기로 복구할 수 있습니다.')
+        remove_btn=box.addButton('목록에서 제거',QMessageBox.ButtonRole.DestructiveRole) if in_library else None
+        relink_btn=box.addButton('이동한 원본 재연결…',QMessageBox.ButtonRole.ActionRole)
+        close_btn=box.addButton('닫기',QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(close_btn);box.setEscapeButton(close_btn)
+        box.exec()
+        clicked=box.clickedButton()
+        if remove_btn is not None and clicked is remove_btn:
+            self.remove_library_paths([key])
+        elif clicked is relink_btn:
+            self.relink_missing_path(key)
+        if hasattr(self,'library'):self.library.viewport().update()
+
+    def relink_missing_path(self,old_path):
+        if self.jobs:
+            self.statusBar().showMessage('진행 중인 작업이 끝난 뒤 재연결하세요.',5000);return False
+        new,_=QFileDialog.getOpenFileName(self,'이동한 동일 원본 선택 — SHA256 검증','','Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff *.exr)')
+        if not new:return False
+        self.save_draft()
+        result=self.session_operation(lambda:_lazy('relink_source')(self.store.root,old_path,new),'원본과 보관 작업의 해시를 검증하고 연결을 복사합니다…')
+        if not result:return False
+        self.removed_paths=self.store.hidden_paths();self.search_extra=SearchExtras(self.store);self.refresh_favorite_badges()
+        self.library.remove_paths([old_path]);self.library_items.pop(old_path,None);self.searchable.pop(old_path,None);self.index_stamps.pop(old_path,None)
+        if hasattr(self,'disk_browser'):self.disk_browser.refresh_library_membership()
+        self.add_paths([result],False)
+        self.load(result)
+        self.statusBar().showMessage('재연결 완료 · 이전 기록은 유지하고 새 경로를 열었습니다.',5000)
+        return True
+
+    def clean_missing_library_items(self):
+        if self._missing_scan_job is not None:
+            self.statusBar().showMessage('이미 원본 없는 항목을 검사하고 있습니다.',4000);return
+        snapshot=list(self.library_items.keys())
+        if not snapshot:
+            self.statusBar().showMessage('검사할 라이브러리 항목이 없습니다.',4000);return
+        def scan(job):
+            missing=[]
+            for p in snapshot:
+                if job.isInterruptionRequested():return None
+                try:exists=Path(p).is_file()
+                except OSError:exists=False
+                if not exists:missing.append(p)
+            return missing
+        def ready(missing):
+            if missing is None or self.closed or self.closing_requested:return
+            # 검사 도중 목록에서 이미 제거된 항목은 제외합니다.
+            missing=[p for p in missing if p in self.library_items]
+            if not missing:
+                self.statusBar().showMessage('원본이 없는 라이브러리 항목이 없습니다.',4000);return
+            dialog=QDialog(self);dialog.setWindowTitle('원본 없는 항목 정리')
+            layout=QVBoxLayout(dialog)
+            info=QLabel(f'원본 파일을 찾을 수 없는 항목 {len(missing)}개를 발견했습니다.\n외장 드라이브가 분리된 상태라면 연결 후 다시 확인하세요.\n목록에서 제거해도 보관한 편집 작업과 메모는 유지되며 되돌리기로 복구할 수 있습니다.')
+            info.setWordWrap(True);layout.addWidget(info)
+            preview=QPlainTextEdit();preview.setReadOnly(True);preview.setPlainText('\n'.join(missing))
+            layout.addWidget(preview,1)
+            buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+            buttons.button(QDialogButtonBox.StandardButton.Cancel).setText('취소')
+            confirm=buttons.addButton(f'{len(missing)}개 목록에서 제거',QDialogButtonBox.ButtonRole.AcceptRole)
+            confirm.setProperty('primary',True)
+            confirm.clicked.connect(dialog.accept);buttons.rejected.connect(dialog.reject);layout.addWidget(buttons)
+            fit_to_screen(dialog,640,420)
+            if dialog.exec()==QDialog.DialogCode.Accepted:
+                self.remove_library_paths(missing)
+        job=self.run_discovery('원본 없는 항목 검사',scan,ready)
+        self._missing_scan_job=job
+        def finish():
+            if self._missing_scan_job is job:self._missing_scan_job=None
+        job.finished.connect(finish)
+
     def load(self,path):
         if hasattr(self,'main_tabs') and self.main_tabs.currentIndex()==2:self.main_tabs.setCurrentIndex(1)
+        try:
+            exists=Path(path).is_file()
+        except OSError:
+            exists=False
+        if not exists:
+            self.handle_missing_source(path)
+            return False
         # Validate before replacing the current session.
         def read_source():
             stamp=file_stamp(path);info=inspect_image(path);im=load_image(path);source_hash=fingerprint(path)
             if file_stamp(path)!=stamp:raise ValueError('읽는 중 이미지가 변경되었습니다. 다시 열어주세요.')
             return stamp,info,im,source_hash
-        if _lazy('high_precision')(path):
-            result=self.session_operation(read_source,'고정밀 원본과 SDR 미리보기를 읽고 있습니다…')
-            if result is None:return False
-            stamp,info,im,source_hash=result
-        else:stamp,info,im,source_hash=read_source()
+        try:
+            if _lazy('high_precision')(path):
+                result=self.session_operation(read_source,'고정밀 원본과 SDR 미리보기를 읽고 있습니다…')
+                if result is None:return False
+                stamp,info,im,source_hash=result
+            else:stamp,info,im,source_hash=read_source()
+        except FileNotFoundError:
+            self.handle_missing_source(path)
+            return False
         if not self.confirm_image_change():return False
         self.save_draft()
+        prev_path=str(self.path) if self.path else None
         self.loading=True
         self.path=Path(path).resolve();self.info=info;self.original=im;self.current=im.copy()
         self.load_stamp=file_stamp(self.path)
@@ -883,6 +1103,11 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.update_view_state_badge()
         self.save_window_state()
         self.schedule_workspace_status()
+        if hasattr(self,'library'):
+            if getattr(self.library,'small',None):
+                self.library.small.invalidate(str(self.path))
+            if prev_path!=str(self.path):
+                self.library.viewport().update()
         return True
     def show_branch(self):
         branch=self.branch_choice.currentData()
@@ -924,6 +1149,8 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
                 self.library_items[item.path]=item;self.searchable[item.path]=item.title.casefold()
             if hasattr(self,'disk_browser'):self.disk_browser.refresh_library_membership()
         for key,stamp in stamps.items():
+            if getattr(self.library,'small',None):
+                self.library.small.invalidate(key)
             if self.index_stamps.get(key)!=stamp:self.pending_index.add(key)
         self.start_index()
         if self.search.text() or self.library.filters or self.library.transient_paths is not None:
@@ -951,7 +1178,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             self.task(changed,refresh)
 
     def start_index(self):
-        if self.closing_requested or getattr(self,'index_cancelled',False) or self.index_job or not self.pending_index:return
+        if self.closed or self.closing_requested or self.data_reset_ready or self.data_switch_ready or getattr(self,'index_cancelled',False) or self.index_job or not self.pending_index:return
         paths=list(self.pending_index)[:64];self.pending_index.difference_update(paths)
         self.indexing=set(paths)
         job=IndexJob(paths,self.store.root);self.index_job=job;self.jobs.append(job)
@@ -1050,8 +1277,50 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.store.reveal_paths(paths);self.removed_paths.difference_update(paths)
         # Restore references without navigation or changing the current search.
         self.add_paths(sorted(paths),False)
-        missing=sum(not Path(path).is_file() for path in paths)
-        self.statusBar().showMessage(f'목록 제거를 되돌렸습니다. 현재 검색은 유지됩니다.'+(f' 파일이 없는 {missing}개는 다시 표시할 수 없습니다.' if missing else ''))
+        # 원본 파일이 일시적으로 없는(예: 외장 드라이브 분리·삭제) 항목도 저장된 색인 참조로 즉시 복원합니다.
+        unresolved=[p for p in sorted(paths) if p not in self.library_items]
+        restored_missing=0
+        if unresolved:
+            from .core import has_image_index_meta
+            ref_entries=[];ref_stamps=[];restored_meta={}
+            has_meta=has_image_index_meta(self.store.db)
+            for offset in range(0,len(unresolved),400):
+                chunk=unresolved[offset:offset+400]
+                placeholders=','.join('?' for _ in chunk)
+                if has_meta:
+                    rows=self.store.db.execute(
+                        f'SELECT i.path,i.stamp,i.searchable,m.mtime_ns,m.generated_date,m.pixels '
+                        f'FROM image_index i LEFT JOIN image_index_meta m ON m.path=i.path AND m.stamp IS i.stamp '
+                        f'WHERE i.path IN ({placeholders})',
+                        chunk,
+                    ).fetchall()
+                    for p,stamp,searchable,mtime_ns,gen_date,pixels in rows:
+                        if p in self.library_items:continue
+                        ref_entries.append((p,Path(p).name));ref_stamps.append((p,stamp))
+                        if mtime_ns is not None or gen_date or pixels:
+                            restored_meta[p]=(mtime_ns if mtime_ns is not None else 0,gen_date or '',int(pixels or 0))
+                        else:
+                            restored_meta[p]=searchable
+                else:
+                    for p,stamp,searchable in self.store.db.execute(f'SELECT path,stamp,searchable FROM image_index WHERE path IN ({placeholders})',chunk):
+                        if p in self.library_items:continue
+                        ref_entries.append((p,Path(p).name));ref_stamps.append((p,stamp));restored_meta[p]=searchable
+            if ref_entries:
+                self.library.seed_mtime_meta(ref_stamps)
+                for p,val in restored_meta.items():
+                    if isinstance(val,tuple):self.library.sort_meta[p]=val
+                    else:self.library.update_sort_meta(p,dict(ref_stamps).get(p,''),val)
+                for item in self.library.add_paths(ref_entries):
+                    self.library_items[item.path]=item;self.searchable[item.path]=item.title.casefold()
+                for p,stamp in ref_stamps:self.index_stamps[p]=stamp
+                if hasattr(self,'disk_browser'):self.disk_browser.refresh_library_membership()
+                if self.library.proxy.sort_key in ('mtime_desc','mtime_asc','created_desc','created_asc','pixels_desc'):
+                    self.library.proxy.invalidate()
+                if self.search.text() or self.library.filters or self.library.transient_paths is not None:
+                    self.search_changed(self.search.text())
+                restored_missing=len(ref_entries)
+        unrestorable=len(unresolved)-restored_missing
+        self.statusBar().showMessage(f'목록 제거를 되돌렸습니다. 현재 검색은 유지됩니다.'+(f' 색인 기록이 없는 {unrestorable}개는 복원할 수 없습니다.' if unrestorable else ''))
     def _export_dir(self,fallback=None):
         state=self.store.state('window')
         if isinstance(state,dict) and isinstance(state.get('export_dir'),str) and state['export_dir'].strip():
@@ -1381,10 +1650,17 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.closed=True;self.closing_requested=True
         self.autosave.stop();self.recovery_timer.stop();self.workspace_timer.stop();self.stop_note_sync()
         if hasattr(self,'saved_note_timer'):self.saved_note_timer.stop()
-        self.store.db.close();event.accept()
+        try:self.store.db.close()
+        except Exception:pass
+        if not self.data_switch_ready and not self.data_reset_ready and bool(self.appearance.get('clear_thumbnails_on_exit',False)):
+            try:
+                from .maintenance import clear_thumbnails
+                clear_thumbnails(self.store.root,include_small=True,vacuum=True)
+            except Exception:pass
+        event.accept()
     def closeEvent(self,event):
         if self.closed:event.accept();return
-        if self.data_switch_ready:
+        if self.data_switch_ready or self.data_reset_ready:
             self.finish_close(event);return
         if not self.closing_requested and not self.confirm_image_change():event.ignore();return
         self.save_main_workspace();self.disk_browser.set_active(False);self.disk_browser.save()

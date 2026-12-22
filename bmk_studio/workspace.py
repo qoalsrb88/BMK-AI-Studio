@@ -104,6 +104,10 @@ class WorkspaceMixin:
             first=getattr(self,'compare_path',None);second=str(self.path) if self.path else None;mode='pinned'
         if not first or not second or first==second:
             self.statusBar().showMessage('이미지 2장을 다중 선택하거나 A를 고정한 뒤 다른 이미지 B를 선택하세요.');return
+        missing=[p for p in (first,second) if not Path(p).is_file()]
+        if missing:
+            names=', '.join(Path(p).name for p in missing)
+            self.error(f'원본 파일을 찾을 수 없어 비교할 수 없습니다: {names}\n목록에서 제거하거나 이동한 원본을 재연결하세요.');return
         from .core import inspect_image,load_image,file_stamp
         from .compare_browser import BrowserCompareDialog
         token=getattr(self,'_compare_gen',0)+1;self._compare_gen=token
@@ -319,6 +323,7 @@ class WorkspaceMixin:
         menu=QMenu(self);select=menu.addAction('모두 선택',self.library.selectAll);select.setShortcut(QKeySequence('Ctrl+A'));select.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
         select.setEnabled(self.library.proxy.rowCount()>0)
         menu.addAction('목록 제거 되돌리기',self.undo_library_removal).setEnabled(bool(self.removal_history))
+        menu.addAction('원본 없는 항목 정리…',self.clean_missing_library_items).setEnabled(self.library.count()>0)
         return menu
 
     def library_context_menu(self,position):
@@ -408,7 +413,10 @@ class WorkspaceMixin:
         self.main_splitter.setVisible(mode!='disk');self.disk_browser.setVisible(mode=='disk');self.disk_browser.set_active(mode=='disk')
         self.workspace_to_main(mode)
         if mode=='disk':
-            self.library.large.pause();return
+            self.library.large.pause()
+            if self.library.small:self.library.small.pause()
+            return
+        if self.library.small and self.library.small.paused and not self.library.stopped:self.library.small.resume()
         self.preview_panel.setVisible(not browsing)
         for widget in (self.thumbnail_label,self.thumbnail_slider):widget.setVisible(browsing)  # the filmstrip has one fixed size
         self.library.setViewMode(QListView.ViewMode.IconMode);self.library.setMovement(QListView.Movement.Static)

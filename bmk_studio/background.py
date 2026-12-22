@@ -26,7 +26,7 @@ class JobCenter(QDialog):
     def jobs(self):return list(dict.fromkeys(self.studio.jobs+self.studio.findChildren(QThread)))
     def refresh(self):
         selected=self.tree.currentItem();selected_id=selected.data(0,Qt.ItemDataRole.UserRole) if selected else None;self.tree.clear()
-        names={'IndexJob':'이미지 색인','SearchJob':'이미지 검색','BatchTagJob':'일괄 태깅','FolderWatch':'폴더 감시','ModelJob':'모델 다운로드','ThumbnailJob':'큰 썸네일','Job':'이미지 처리 / 저장'}
+        names={'IndexJob':'이미지 색인','SearchJob':'이미지 검색','BatchTagJob':'일괄 태깅','FolderWatch':'폴더 감시','ModelJob':'모델 다운로드','ThumbnailJob':'큰 썸네일','SmallThumbnailJob':'기본 썸네일','Job':'이미지 처리 / 저장'}
         for job in self.jobs():
             if not job.isRunning():continue
             item=QTreeWidgetItem([getattr(job,'title',names.get(type(job).__name__,'백그라운드 작업')),getattr(job,'detail','처리 중')]);item.setData(0,Qt.ItemDataRole.UserRole,id(job));self.tree.addTopLevelItem(item)
@@ -37,12 +37,13 @@ class JobCenter(QDialog):
         if not item:return
         for job in self.jobs():
             if id(job)!=item.data(0,Qt.ItemDataRole.UserRole):continue
-            if getattr(job,'cancel_allowed',False) or type(job).__name__ in ('IndexJob','SearchJob','BatchTagJob','FolderWatch','ModelJob','ThumbnailJob'):
+            if getattr(job,'cancel_allowed',False) or type(job).__name__ in ('IndexJob','SearchJob','BatchTagJob','FolderWatch','ModelJob','ThumbnailJob','SmallThumbnailJob'):
                 if job is self.studio.watch_job:self.studio.watch_toggle.setChecked(False)
                 elif job is self.studio.batch_job:self.studio.cancel_tags()
                 elif job is self.studio.index_job:
                     self.studio.index_cancelled=True;self.studio.pending_index.clear();job.requestInterruption()
                 elif type(job).__name__=='ThumbnailJob':self.studio.library.large.pause()
+                elif type(job).__name__=='SmallThumbnailJob' and self.studio.library.small:self.studio.library.small.pause()
                 else:job.requestInterruption()
                 item.setText(1,'취소 요청됨')
             else:item.setText(1,'안전한 완료를 기다리는 작업입니다')
