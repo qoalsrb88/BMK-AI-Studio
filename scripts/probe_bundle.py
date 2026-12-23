@@ -18,8 +18,9 @@ def probe(bundle, output):
                           cwd=output,env=env,capture_output=True,timeout=300)
     (output/'output.log').write_bytes(result.stdout+result.stderr)
     data=json.loads(report.read_text(encoding='utf-8'))
-    passed=result.returncode==0 and data.get('passed') is True and data.get('frozen') is True
+    passed=result.returncode==0 and data.get('passed') is True and data.get('frozen') is True and (data.get('python_ssl') or {}).get('ok') is True
     receipt={'passed':passed,'exit':result.returncode,'cuda_hidden':True,'isolated_path':True,
+             'python_ssl':data.get('python_ssl'),
              'another_physical_pc':False,'version':data.get('version')}
     (output/'probe.json').write_text(json.dumps(receipt,indent=2))
     print(json.dumps(receipt,indent=2))

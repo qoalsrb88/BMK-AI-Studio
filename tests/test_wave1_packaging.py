@@ -119,6 +119,41 @@ class Wave1PackagingSlimmingTests(unittest.TestCase):
             self.assertFalse(protoc.exists())
             self.assertTrue(cuda_dll.exists(), 'CUDA DLL은 절대 삭제되면 안 됩니다.')
 
+    def test_build_windows_rejects_patched_python_ssl_runtime(self):
+        build_mod = _load_module('build_windows_ssl_guard', ROOT / 'build_windows.py')
+        with tempfile.TemporaryDirectory(prefix='bmk-ssl-guard-') as tmp:
+            root = Path(tmp).resolve()
+            clean_prefix = root / 'Python312'
+            clean_ssl = clean_prefix / 'Lib' / 'ssl.py'
+            clean_ssl.parent.mkdir(parents=True)
+            clean_ssl.write_text('def create_default_context():\n    return None\n', encoding='utf-8')
+            info = build_mod.verify_build_python_ssl(ssl_file=clean_ssl, base_prefix=clean_prefix)
+            self.assertEqual(Path(info['ssl_file']), clean_ssl)
+
+            # 1. Codex 사설 캐시 런타임 경로는 빌드 전 즉시 차단
+            codex_prefix = root / '.cache' / 'codex-runtimes' / 'python'
+            codex_prefix.mkdir(parents=True)
+            with self.assertRaises(RuntimeError):
+                build_mod.verify_build_python_ssl(ssl_file=clean_ssl, base_prefix=codex_prefix)
+
+            # 2. codex-rejected-cas.pem을 참조하는 패치 ssl.py는 경로와 무관하게 차단
+            patched_ssl = root / 'patched_ssl.py'
+            patched_ssl.write_text(
+                "import os\npath = os.path.join(os.path.dirname(__file__), 'codex-rejected-cas.pem')\n",
+                encoding='utf-8',
+            )
+            with self.assertRaises(RuntimeError):
+                build_mod.verify_build_python_ssl(ssl_file=patched_ssl, base_prefix=clean_prefix)
+
+            # 3. 일반 사설 상대 .pem 파일 참조 패치도 차단
+            other_patched_ssl = root / 'other_patched_ssl.py'
+            other_patched_ssl.write_text(
+                "import os\npath = os.path.join(os.path.dirname(__file__), 'custom-ca.pem')\n",
+                encoding='utf-8',
+            )
+            with self.assertRaises(RuntimeError):
+                build_mod.verify_build_python_ssl(ssl_file=other_patched_ssl, base_prefix=clean_prefix)
+
     def test_tifffile_compressed_codecs_work_with_whitelist(self):
         pixels = (np.arange(8 * 6 * 3, dtype=np.uint16).reshape(6, 8, 3) * 500)
         with tempfile.TemporaryDirectory(prefix='bmk-tiff-') as tmp:
@@ -466,6 +501,12 @@ class Wave1ReleaseScriptsTests(unittest.TestCase):
         self.assertTrue(any('alice' in s for s in extracted), extracted)
         self.assertIn('token_in_set', extracted)
         self.assertIn('bytes_secret_marker', extracted)
+
+        # stdlib ssl 바이트코드에 사설 동반 PEM 마커가 혼입되면 즉시 탐지
+        bad_ssl = compile("CA = 'codex-rejected-cas.pem'\n", 'ssl.py', 'exec')
+        clean_ssl = compile("CA = 'server_auth'\n", 'ssl.py', 'exec')
+        self.assertEqual(scan_mod.scan_ssl_code(bad_ssl), ['codex-rejected-cas.pem'])
+        self.assertEqual(scan_mod.scan_ssl_code(clean_ssl), [])
 
     def test_snapshot_previous_releases_excludes_drafts(self):
         snap_mod = _load_module('release_snap_mod', RELEASE_DIR / 'snapshot_and_ci.py')

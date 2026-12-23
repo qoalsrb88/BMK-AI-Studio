@@ -1,5 +1,6 @@
 """Use Windows TLS for updates without loading another application's OpenSSL DLLs."""
 import os
+import ssl  # noqa: F401 - Load Python's OpenSSL before QtNetwork searches PATH.
 from PySide6.QtNetwork import QSslSocket
 
 
