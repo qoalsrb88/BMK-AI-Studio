@@ -1,29 +1,30 @@
 # 현재 작업 상태 (Working Memory — 덮어쓰기 전용, ≤ 100줄)
 
-- **갱신:** 2026-12-23 · **브랜치/버전:** `main` · **최신 공개 배포:** `v0.10.1` 베타 (`e4c6c61`)
-- **현재 단계:** **`v0.10.1` 베타 핫픽스(Windows 패키지 Python SSL 수정 · 공식 Python 3.12.10 재빌드) 공개 GitHub Release 게시·비로그인 공개 검증·실사용 바로가기 전환 및 0.10.0 로컬 산출물 정리 완료**
+- **갱신:** 2026-12-23 · **작업 브랜치:** `codex/ui-redesign` (기준 `main`: `7eaacce` / **최신 공개 배포:** `v0.10.1` 베타)
+- **현재 단계:** **BMK AI Studio UI/UX 대개편 Phase 0~5 구현 · 전수 검증(단위 254 + Qt 28) · 3종 테마×고DPI PNG 시각 검수 · 모드 B 이종 교차 리뷰(1차 Codex+Claude `cc1` 10건 반영 → 2차 Codex 증분 치명/높음 0건 + 방어 3건 반영) 완료 · `main` 반영/푸시/`v0.11.0` EXE 배포 대기**
 
-## 방금 끝난 일 (2026-12-23 · `v0.10.1` 핫픽스 공개 릴리스 완료)
-- **원인 해결:** `v0.10.0` EXE가 Codex 사설 캐시 Python(`3.12.14`)으로 빌드되어 패치된 `ssl.py`가 번들 미포함 파일(`codex-rejected-cas.pem`)을 요구하며 패키징 EXE에서 클라우드 VLM 연결·모델 다운로드가 `[Errno 2] No such file or directory`로 실패하던 문제를 해결.
-- **재발 방지 게이트:** `build_windows.py` 비표준 Python·상대 `.pem` 패치 사전 차단, `diagnostics.py`(`--self-test`)·`probe_bundle.py`·`probe_release.py`·`scan_compiled.py`·`finalize.py` 전 단계 Python SSL 검증 추가, `update_network.py` `import ssl` 선행 로드, `docs/BINARY_README.md`·`docs/DEPENDENCY_SOURCES.md` `0.10.1` 갱신.
-- **개발·빌드 환경 교체:** Codex 기반 구 `.venv`·`build/cpu-env`를 `_삭제대기`로 이동하고, 공식 표준 Python `3.12.10` 기반으로 새 `.venv`(CUDA 13.0, `torch 2.14.0+cu130`, `PySide6 6.11.2`)와 `build/cpu-env-312`(`torch 2.14.0+cpu`, `PySide6 6.11.2`) 구축.
-- **GitHub Release (`v0.10.1`):** `https://github.com/qoalsrb88/BMK-AI-Studio/releases/tag/v0.10.1` (태그 `v0.10.1` → 커밋 `e4c6c61`, 8개 에셋 GitHub SHA256 검증 완료).
-  - **CPU ZIP:** `BMK-AI-Studio-0.10.1-Windows-x64-CPU.zip` (222,922,299 bytes, 3,651 files, `cpu` 10,861 scores, `python_ssl.ok: true` / `OpenSSL 3.0.16` PASS)
-  - **NVIDIA ZIP:** `BMK-AI-Studio-0.10.1-Windows-x64-NVIDIA.zip` (2,094,378,684 bytes, 3,682 files, `cuda` 10,861 scores, `python_ssl.ok: true` / `OpenSSL 3.0.16` PASS)
-  - **검증:** 모드 B 3계열 교차 리뷰(Codex + Claude 1차 5건 반영 → Codex 2차 증분 리뷰 발견 없음), GitHub Windows CI(`51296107621`) PASS, 단위 테스트 254개 + Qt 27개 스위트 PASS, 바이트코드 스캔(각 70모듈, `python_ssl_clean: true`, 0 findings), Schannel TLS·비로그인 다운로드·`0.10.0 → 0.10.1` 공개 업데이트 감지 PASS.
-- **로컬 정리 & 바로가기 전환:** `BMK AI Studio.lnk`·`BMK AI Studio (Standalone).lnk`를 `portable\BMK-AI-Studio-0.10.1-NVIDIA\BMK-AI-Studio.exe`로 전환하고, 기존 바로가기·`release-0.10.0`·`validation-0.10.0`·`portable/BMK-AI-Studio-0.10.0-{CPU,NVIDIA}`·`package-0.10.1-{cpu,nvidia}`·`build/windows-*`를 `_삭제대기`로 이동.
+## 방금 끝난 일 (2026-12-23 · `codex/ui-redesign` Phase 0~5 완료)
+- **Phase 0~2 (`4c79105`):** `bmk_studio/ui/` 3종 테마(`light`/`dark`/`graphite`)·SVG 아이콘·SSOT QSS·프리미티브 8종, 슬림 헤더 + `WD`/`VLM` 상태 필, 6카테고리 통합 설정 허브(`settings_hub.py`), 태깅/VLM 워크스페이스 대개편(`RichPromptPreview`·`ResizeGrip`·16색 `SemanticTagChip`·오프라인 한글 사전 `bmk_studio/tag_ko.py`).
+- **Phase 3~5 (`37a81d8`):**
+  - 갤러리·탐색: 라운드 클리핑(`8px`) + 매트 프레임 + 반투명 배지(`★`·`A`·`#0f766e` `• 열림`), 2장+ 다중 선택 2줄 자동 줄바꿈 `FloatingBatchBar`, 좌측 1클릭 빠른 필터 필(`★ 즐겨찾기`·`태깅됨`·`세로`·`가로`), 컬렉션 드롭 시각 강조, 클릭형 브레드크럼 필·탐색기 카드화.
+  - 프롬프트·편집·노트: 3종 테마 WCAG AA+ 구문 하이라이트(`NAI`/`A1111`/`LoRA`/괄호/주석), 원본·작업·메타정보·5도구 편집 탭 카드화(4×2 크롭 비율 필 그리드 + 2×2 좌표 카드), 노트 트리·ComfyUI 동기화 `StatusPill` 상태 카드 통일.
+  - 파워유저 UX: `Ctrl+K` 커맨드 팔레트(`command_palette.py`), `Space` 퀵룩(텍스트 입력·크롭 패닝 비간섭), `tests/smoke_ui_redesign.py` 회귀 스모크 추가.
+- **모드 B 이종 교차 리뷰 & 강화:**
+  - 1차 병렬 리뷰(Codex `gpt-6.3-astra` + Claude `claude-opus-5-6`) 확정 10건 반영: 팔레트 탭 격리 가드, `Ctrl+B`/`Ctrl+I` 0폭 고착 방지, DPAPI `merge_providers` 미복호화 키 보존, 원격 Custom HTTPS 안내 분기, 프로브 세대·스냅샷 대조, 허브 가중치 저장 시 미리보기 즉시 동기화, 퀵룩 현재 인덱스 우선 및 `load()` 실패 가드, 크롭 비율 배타적 `QButtonGroup`, 메모 `130px` 상한 제거, 임계값 슬라이더 90ms 디바운스.
+  - 2차 Codex 증분 리뷰: **치명·높음 0건**, 중간 방어 3건(손상 비밀 파일 덮어쓰기 중단·원자적 롤백, 타 계정 미복호화 키 호스트 변경 차단, 원격 안내+로컬 폴백 동시 표시) 추가 반영.
+- **검증:** `check_repository.py` 0건, `validate.py` 단위 254 + Qt 28 스위트 ALL PASS, `git diff --check` 0건, `.local/ui-captures/ui-redesign-final/` PNG 시각 검수 완료(최소창 `1120x760` 125%/150% DPI 포함).
 
-## 직전 완료 요약 (`v0.10.0` · Wave 0~3)
-- `v0.10.0`: TagOrganizer 시맨틱 태깅(4종 프리셋·16섹션·3종 문법·352k 태그 팩·WD ConvNeXt v3), 6종 VLM 심층 보강(`V5 보강`, DPAPI 키 격리·가중치·로컬 폴백·일괄 보강·캐시), 원본 누락 정리·재연결, `열림` 배지, 캐시/초기화.
-- Wave 0~3: 3-Tier 구축, 기동 49.6% 단축, SQLite v4 FTS5, ONNX single-flight·벡터화 의미 검색, 크롭·ICC/HDR·빠른 내보내기.
+## 직전 공개 배포 요약 (`v0.10.1` · `e4c6c61`)
+- 공식 Python `3.12.10` 재빌드(`.venv`, `build/cpu-env-312`) 및 Windows 패키지 Python SSL 검증 게이트 적용 후 CPU/NVIDIA ZIP 공개 릴리스 완료, 실사용 바로가기 `portable\BMK-AI-Studio-0.10.1-NVIDIA\BMK-AI-Studio.exe` 전환 완료.
 
 ## 마스터 로드맵 & 바로 할 다음 작업 (우선순위 순)
-- **후속 선택:** `v0.10.1` EXE에서 OpenAI/Gemini VLM 연결 테스트 실기 확인, 별도 물리 PC(타 드라이버/GPU) 실기 실행 확인, 별도 `booru-tag-extractor` 프로젝트 후속 개선 검토.
+1. **개발 실행 확인:** `.\.venv\Scripts\python.exe scripts/launch_dev.pyw`로 실기 체감 점검.
+2. **`main` 선형 반영 및 원격 푸시:** 사용자 승인 시 `codex/ui-redesign` → `main` fast-forward 병합, 임시 브랜치 정리, `origin/main` 푸시.
+3. **`v0.11.0` 베타 EXE 묶음 배포:** `docs/RELEASING.md` 절차에 따라 버전 갱신·CPU/NVIDIA 빌드·검증·GitHub Release 게시.
 
 ## 열린 결정 / 주의사항
-- **고위험 영역:** `tagger.py`, `vlm.py`, `vlm_secrets.py`, `tag_format.py`, `semantic.py`, `core.py`, `note_sync.py`, `maintenance.py`, `data_location.py`, `relink.py` 변경 시 이종 교차 리뷰 + 블라인드 충실도 검증 필수.
-- 기존 회귀 테스트들이 `Studio` 인스턴스 속성/메서드에 직접 접근하므로 `Studio` 파사드 유지.
-- `build/cpu-env-312`는 공식 Python 3.12.10 기반 CPU 빌드 환경으로 유지.
+- **고위험 영역:** `tagger.py`, `vlm.py`, `vlm_secrets.py`, `tag_format.py`, `semantic.py`, `core.py`, `note_sync.py`, `maintenance.py`, `data_location.py`, `relink.py`, `ui/settings_hub.py` 변경 시 이종 교차 리뷰 필수.
+- 기존 회귀 테스트 계약(초기 테마 `'light'`, `SettingsHubDialog` 위젯 순서, `QProgressBar` `min-height:22px;`, `QTabBar` `font-weight: 600`, `Studio` 파사드) 유지.
 
 ## 이번 작업에서 읽을 파일 (Progressive Disclosure)
 - `AGENTS.md` — 프로젝트 불변 규칙·검증 명령·문서 포인터

@@ -149,6 +149,33 @@ def load_vlm_secrets(data_root: Path | str, valid_providers: Optional[set[str]] 
     return result
 
 
+def list_undecryptable_providers(
+    data_root: Path | str,
+    valid_providers: Optional[set[str]] = None,
+) -> set[str]:
+    """비밀 파일에는 존재하지만 현재 Windows 계정에서 복호화할 수 없는 백엔드 ID 집합을 반환합니다."""
+    path = secrets_path(data_root)
+    if not path.is_file():
+        return set()
+    try:
+        payload = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return set()
+    entries = payload.get('keys') if isinstance(payload, dict) else None
+    if not isinstance(entries, dict):
+        return set()
+    decrypted = load_vlm_secrets(data_root, valid_providers=valid_providers)
+    undecryptable: set[str] = set()
+    for provider, raw in entries.items():
+        if not isinstance(provider, str):
+            continue
+        if valid_providers is not None and provider not in valid_providers:
+            continue
+        if provider not in decrypted and isinstance(raw, dict) and raw.get('enc') == 'dpapi' and isinstance(raw.get('data'), str):
+            undecryptable.add(provider)
+    return undecryptable
+
+
 def save_vlm_secrets(
     data_root: Path | str,
     secrets: Mapping[str, str],
@@ -160,20 +187,21 @@ def save_vlm_secrets(
     root.mkdir(parents=True, exist_ok=True)
     target = root / SECRETS_FILENAME
     encoded_keys: dict[str, dict[str, str]] = {}
-    if merge_providers is not None and target.is_file():
-        # 변경하지 않은 백엔드(다른 Windows 계정의 DPAPI 암호문 포함)의 원본 항목을 그대로 보존합니다.
+    if merge_providers is not None and target.exists():
+        # 변경하지 않은 백엔드(다른 Windows 계정의 DPAPI 암호문 포함)의 원본 항목을 보존하며, 읽기/파싱 실패 시 덮어쓰지 않습니다.
         try:
             existing = json.loads(target.read_text(encoding='utf-8'))
-            raw_keys = existing.get('keys') if isinstance(existing, dict) else None
-            if isinstance(raw_keys, dict):
-                for prov, entry in raw_keys.items():
-                    if not isinstance(prov, str) or prov in merge_providers:
-                        continue
-                    if valid_providers is not None and prov not in valid_providers:
-                        continue
-                    encoded_keys[prov] = entry
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f'기존 API 키 파일을 읽을 수 없어 저장을 중단했습니다(기존 파일 보존): {exc}') from exc
+        raw_keys = existing.get('keys') if isinstance(existing, dict) else None
+        if not isinstance(raw_keys, dict):
+            raise RuntimeError('기존 API 키 파일 형식이 손상되어 저장을 중단했습니다(기존 파일 보존).')
+        for prov, entry in raw_keys.items():
+            if not isinstance(prov, str) or prov in merge_providers:
+                continue
+            if valid_providers is not None and prov not in valid_providers:
+                continue
+            encoded_keys[prov] = entry
 
     target_providers = merge_providers if merge_providers is not None else set(secrets.keys())
     for provider in target_providers:

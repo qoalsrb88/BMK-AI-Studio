@@ -207,15 +207,40 @@ try:
     hub.vlm_base_url_edit.setText('http://127.0.0.1:8080/v1')
     app.processEvents()
     assert '로컬' in hub.vlm_fallback_hint.text()
-    # 가중치만 변경해 저장 -> 복호화 불가했던 openai DPAPI 원문 보존 + tag_preview 렌더링 즉시 반영
+    # 가중치 + gemini 키를 함께 변경해 저장 -> merge_providers가 미복호화 openai DPAPI 원문을 보존 + tag_preview 렌더링 즉시 반영
     hub.vlm_provider_combo.setCurrentIndex(hub.vlm_provider_combo.findData('gemini'))
+    hub.vlm_api_key_edit.setText('AIzaSyTestKeyForMergeCheck1234567890')
     hub.vlm_weight_slider.set_value(1.4, emit=True)
     assert hub._save_vlm_changes() is True
     hub.close()
     raw_after = _json.loads(sec_file.read_text(encoding='utf-8'))
     assert raw_after['keys']['openai']['data'] == 'INVALID_OTHER_USER_BLOB=='
+    assert 'gemini' in raw_after['keys']
     assert '1.4::soft rim light' in w.tag_preview.document().toPlainText()
     assert w.tag_preview.toPlainText() == w.tag_preview.document().toPlainText()
+
+    # 로컬 Ollama 설정이 있어도 Custom 원격 HTTPS 입력 시 원격 전송 안내와 로컬 폴백 안내가 함께 표시됨
+    hub2 = SettingsHubDialog(w, initial_tab='vlm')
+    hub2.vlm_provider_combo.setCurrentIndex(hub2.vlm_provider_combo.findData('ollama'))
+    hub2.vlm_model_edit.setText('qwen2.5vl:7b')
+    hub2.vlm_provider_combo.setCurrentIndex(hub2.vlm_provider_combo.findData('custom'))
+    hub2.vlm_base_url_edit.setText('https://remote.example.com/v1')
+    app.processEvents()
+    assert '원격' in hub2.vlm_fallback_hint.text() and '로컬 폴백' in hub2.vlm_fallback_hint.text()
+    hub2.close()
+
+    # 손상된 비밀 파일에 merge_providers 저장 시 기존 파일을 덮어쓰지 않고 예외로 중단
+    from bmk_studio.vlm_secrets import save_vlm_secrets
+    corrupted_root = root / 'corrupted-secrets-test'
+    corrupted_root.mkdir(parents=True, exist_ok=True)
+    corrupted_file = secrets_path(corrupted_root)
+    corrupted_file.write_text('{broken-json', encoding='utf-8')
+    failed_merge = False
+    try:
+        save_vlm_secrets(corrupted_root, {'gemini': 'AIzaSyTestKey1234567890'}, merge_providers={'gemini'})
+    except RuntimeError:
+        failed_merge = True
+    assert failed_merge and corrupted_file.read_text(encoding='utf-8') == '{broken-json'
 
     # 3종 테마 전환 후 구문 하이라이트 재실행 오류 없음 확인
     w.draft.setPlainText('// comment\n1.2::silver hair::, (cinematic:1.1), <lora:style:0.8>, {glow}')

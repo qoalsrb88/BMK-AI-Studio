@@ -46,7 +46,7 @@ from ..vlm import (
     normalize_vlm_base_url,
     validate_vlm_api_key_format,
 )
-from ..vlm_secrets import load_vlm_secrets, save_vlm_secrets, secrets_path
+from ..vlm_secrets import list_undecryptable_providers, load_vlm_secrets, save_vlm_secrets, secrets_path
 from ..workspace import bar
 from .widgets import CardFrame, SliderField, StatusPill
 
@@ -115,6 +115,7 @@ class SettingsHubDialog(QDialog):
         # VLM 초안 상태 (열기 시 1회 로드, 저장 시에만 DPAPI 암호화 반영)
         self._orig_vlm_settings = merge_vlm_settings(getattr(owner, 'vlm_settings', None))
         self._orig_vlm_secrets = load_vlm_secrets(owner.store.root, valid_providers=set(VLM_PROVIDER_SET))
+        self._undecryptable_providers = list_undecryptable_providers(owner.store.root, valid_providers=set(VLM_PROVIDER_SET))
         self._draft_profiles = copy.deepcopy(self._orig_vlm_settings['profiles'])
         self._draft_secrets = dict(self._orig_vlm_secrets)
         self._dirty_secret_providers: set[str] = set()
@@ -567,19 +568,20 @@ class SettingsHubDialog(QDialog):
         else:
             self.vlm_ready_pill.set_state('설정 필요', 'idle')
         fb = find_configured_local_fallback_provider(pid, tmp, self._draft_secrets)
-        if fb:
-            self.vlm_fallback_hint.setText(
-                f"로컬 폴백 준비됨: 클라우드 안전 필터 거절 시 {VLM_PROVIDER_METAS[fb]['short_label']}로 즉시 재시도할 수 있습니다."
-            )
-        elif cur_url and is_loopback_url(cur_url):
-            self.vlm_fallback_hint.setText('로컬 백엔드(localhost/루프백)는 외부 업로드 없이 내 PC에서 직접 실행됩니다.')
-        elif meta['kind'] == 'cloud' or (cur_url and not is_loopback_url(cur_url)):
-            self.vlm_fallback_hint.setText(
-                '원격 서버 전송: V5 보강 실행 시 이미지와 입력한 API 키가 지정한 원격 주소로 전송됩니다. '
-                '로컬 Ollama/LM Studio도 설정해 두면 거절 시 1클릭 폴백이 가능합니다.'
-            )
+        is_local_url = bool(cur_url and is_loopback_url(cur_url))
+        is_remote = (meta['kind'] == 'cloud' and not is_local_url) or (bool(cur_url) and not is_local_url)
+        parts: list[str] = []
+        if is_remote:
+            parts.append('원격 서버 전송: V5 보강 실행 시 이미지와 입력한 API 키가 지정한 원격 주소로 전송됩니다.')
+        elif is_local_url:
+            parts.append('로컬 백엔드(localhost/루프백)는 외부 업로드 없이 내 PC에서 직접 실행됩니다.')
         else:
-            self.vlm_fallback_hint.setText('로컬 주소(localhost)를 입력하면 외부 업로드 없이 내 PC에서 직접 실행됩니다.')
+            parts.append('로컬 주소(localhost)를 입력하면 외부 업로드 없이 내 PC에서 직접 실행됩니다.')
+        if fb:
+            parts.append(f"로컬 폴백 준비됨: 거절 시 {VLM_PROVIDER_METAS[fb]['short_label']}로 1클릭 재시도 가능.")
+        elif is_remote:
+            parts.append('로컬 Ollama/LM Studio도 설정해 두면 거절 시 1클릭 폴백이 가능합니다.')
+        self.vlm_fallback_hint.setText(' '.join(parts))
         if self.nav.count():
             self._refresh_nav_labels()
 
@@ -733,6 +735,20 @@ class SettingsHubDialog(QDialog):
                 'base_url': norm_url,
                 'model': str(prof.get('model', '')).strip(),
             }
+            if prov_id in self._undecryptable_providers and prov_id not in self._dirty_secret_providers:
+                from urllib.parse import urlsplit
+                orig_url = str((self._orig_vlm_settings.get('profiles') or {}).get(prov_id, {}).get('base_url', '')).strip()
+                orig_host = (urlsplit(orig_url).netloc or '').casefold()
+                new_host = (urlsplit(norm_url).netloc or '').casefold()
+                if new_host != orig_host:
+                    QMessageBox.warning(
+                        self,
+                        '다른 계정의 API 키 보호',
+                        f"{VLM_PROVIDER_METAS[prov_id]['short_label']}에는 다른 Windows 계정으로 암호화된 API 키가 남아 있습니다.\n"
+                        '서버 주소를 변경하면 해당 키가 새 서버로 전송될 수 있으므로, 먼저 키를 삭제하거나 새 키를 입력한 뒤 저장하세요.',
+                    )
+                    self.nav.setCurrentRow(TAB_KEYS.index('vlm'))
+                    return False
             raw_key = self._draft_secrets.get(prov_id, '')
             if raw_key:
                 try:
@@ -753,13 +769,16 @@ class SettingsHubDialog(QDialog):
             'custom_instruction': self.vlm_custom_edit.toPlainText()[:600],
         })
         sec_file = secrets_path(self.owner.store.root)
+        sec_file_existed = sec_file.exists()
         prev_sec_bytes: bytes | None = None
         wrote_secrets = False
         if self._dirty_secret_providers:
-            try:
-                prev_sec_bytes = sec_file.read_bytes() if sec_file.is_file() else None
-            except OSError:
-                prev_sec_bytes = None
+            if sec_file_existed:
+                try:
+                    prev_sec_bytes = sec_file.read_bytes()
+                except OSError as exc:
+                    QMessageBox.critical(self, 'API 키 파일 읽기 실패', f'기존 비밀 파일을 읽을 수 없어 저장을 중단했습니다: {exc}')
+                    return False
             try:
                 save_vlm_secrets(
                     self.owner.store.root,
@@ -777,8 +796,14 @@ class SettingsHubDialog(QDialog):
             if wrote_secrets:
                 try:
                     if prev_sec_bytes is not None:
-                        sec_file.write_bytes(prev_sec_bytes)
-                    else:
+                        import uuid as _uuid
+                        tmp_rb = sec_file.with_name(f'.{sec_file.name}.{_uuid.uuid4().hex}.rb')
+                        try:
+                            tmp_rb.write_bytes(prev_sec_bytes)
+                            os.replace(tmp_rb, sec_file)
+                        finally:
+                            tmp_rb.unlink(missing_ok=True)
+                    elif not sec_file_existed:
                         sec_file.unlink(missing_ok=True)
                 except Exception:
                     pass
