@@ -1,33 +1,34 @@
 # 현재 작업 상태 (Working Memory — 덮어쓰기 전용, ≤ 100줄)
 
-- **갱신:** 2026-12-23 · **작업 브랜치:** `main` (`origin/main` 동기화) · **최신 공개 배포:** **`v0.11.0` 베타** (`f7445cd`)
-- **현재 단계:** **`v0.11.0` 베타 공개 릴리스(CPU/NVIDIA ZIP 8종 자산) 게시 · 비로그인 공개 검증 · 실사용 바로가기 `0.11.0-NVIDIA` 전환 · `0.10.1` 로컬 산출물 정리 모두 완료**
+- **갱신:** 2026-12-24 · **작업 브랜치:** `main` (`origin/main` 대비 Phase 1 선형 반영, 미푸시) · **최신 공개 배포:** **`v0.11.0` 베타** (`f7445cd`)
+- **현재 단계:** **Prompt Remix 3단계 확장팩 로드맵 착수 — Phase 1(VLM 멀티모달·한글 번역·V5 개별 가중치·줄바꿈 3단·원본↔AI 비교·영↔한 대조 바) 완료 및 `main` 선형 통합** → 다음 작업: **Phase 2(Prompt Remix MVP — 순수 Python 코어 + SQLite v5 + 4번째 탭 `프롬프트 리믹스`)**
 
-## 방금 끝난 일 (2026-12-23 · `v0.11.0` 베타 배포 완료)
-- **UI/UX 대개편 및 공용 레이아웃 마감 (`4c79105..f7445cd`, `main` 선형 반영 및 `codex/ui-redesign` 정리):**
-  - 3종 테마(`light`/`dark`/`graphite`) 디자인 시스템·SVG 아이콘·SSOT QSS·슬림 헤더(`WD`/`VLM` 필)·6카테고리 통합 설정 허브(`settings_hub.py`).
-  - Windows DirectWrite 안티앨리어싱(`PreferNoHinting` + `PreferAntialias`), 기본 `14px` 타이포 스케일(11px 제거), `13/14/15/16px` 전체 비례 글꼴 크기 설정.
-  - 태깅/VLM 워크스페이스(`RichPromptPreview`·드래그 리사이즈 그립·16색 `SemanticTagChip`·오프라인 `EN/한·영/한글` 사전 `tag_ko.py`), 라운드 매트 갤러리 카드·`FloatingBatchBar`·빠른 필터 필·3종 테마 구문 하이라이트·4×2 크롭 비율 필·`Ctrl+K` 커맨드 팔레트·`Space` 퀵룩.
-  - 모드 B 2회 이종 교차 리뷰(Codex + Claude `cc1`, 2차 치명/높음 0건) + 공용 레이아웃 마감(`on_grid()` `keepGrid` 보호·`Flow` 2패스 수직 중앙 정렬·`bar()` 정렬·노트 탭 `lora_off` `heightForWidth()` 팽창 해소).
-- **`v0.11.0` 베타 빌드·검증·게시 (`https://github.com/qoalsrb88/BMK-AI-Studio/releases/tag/v0.11.0`):**
-  - 소스 커밋 `f7445cd6d1c631bcbd37bd0f3d703636b780910e`, 단위 254 + Qt 28 스위트 ALL PASS, GitHub Actions Windows CI(`51359008717`) 성공.
-  - 공식 Python `3.12.10` / PySide6·Qt `6.11.2` 기반 CPU(3,651파일, 223,044,229 bytes)·NVIDIA(3,682파일, 2,094,502,213 bytes) 빌드 → 압축 해제 전수 SHA256 대조 → 격리·네이티브·실제 WD EVA02 Large v3 모델(`cpu`/`cuda` 각 10,861점수)·`python_ssl`·`schannel` 통과 → 컴파일 EXE 스캔(각 79모듈, 위반 0건).
-  - 8종 자산 업로드·GitHub SHA256 검증·게시 → `verify_public.py` 비로그인 공개 검증(이전 Release 자산 불변 포함) 및 `probe_public_updates.py` Schannel 업데이트 조회 통과.
-- **로컬 산출물 정리 및 실사용 바로가기 전환:**
-  - `BMK AI Studio.lnk`, `BMK AI Studio (Standalone).lnk` 기존 바로가기 백업 후 `portable\BMK-AI-Studio-0.11.0-NVIDIA\BMK-AI-Studio.exe`로 전환 완료.
-  - `portable/BMK-AI-Studio-0.10.1-{CPU,NVIDIA}`, `release-0.10.1`, `validation-0.10.1`, `package-0.11.0-{cpu,nvidia}`, `build/windows-*`를 `H:\_삭제대기`로 이동.
-  - 보존: `.venv`, `build/cpu-env-312`, `portable/BMK-AI-Studio-0.11.0-{CPU,NVIDIA}`, `release-0.11.0`, `validation-0.11.0`, `.backups/`.
+## 방금 끝난 일 (2026-12-24 · Prompt Remix Phase 1 완료)
+- **VLM 멀티모달 전송 계층 & 한글 번역 동시 수신 (`0c2ab59..5e6d888`):**
+  - `bmk_studio/vlm.py`에 `call_vlm_multimodal()` 신설(이미지 0장 텍스트 전용 LLM + 1~N장 멀티 이미지 VLM 공용, Phase 2 리믹스 전송 기반) 및 기존 `_call_gemini_vision`/`_call_openai_vision` 하위 호환 래퍼화.
+  - `include_korean`(기본 `True`) 설정·Gemini `responseSchema` `"ko"` 필드·`build_vlm_cache_key` `ko1` 분리·`core.py`/`relink.py` `searchable_vlm_text()` 통일(한글 번역 DB 색인 및 검색 지원).
+  - OpenAI `"must contain the word 'json'"` 400 응답의 엔드포인트 캐시 오염 차단 및 `vlm_url_origin()`(스킴·호스트·유효 포트) 기반 타 계정 미복호화 DPAPI 키 보호(`tagging_ui.py`·`settings_hub.py` 통일).
+- **V5 개별 가중치·줄바꿈 3단·원본↔AI 비교·하단 대조 바 (`tag_format.py`, `tagging_ui.py`, `ui/tag_widgets.py`):**
+  - `build_vlm_output_segments()`(개별 가중치 오버라이드·인접 동일 가중치 자동 병합·`weight`/`sentence`/`block` 3단 줄바꿈) + 인라인 가중치 드로어(`0.7~1.4` 퀵 프리셋) + `RichPromptPreview` HTML 줄바꿈 일치.
+  - `parse_prompt_tags()` / `compare_source_and_ai_tags()`(NAI V4 캐릭터 긍정 캡션 포함, 카오모지·이모티콘·`artist:` 보존, 연속 LoRA·혼합 중첩 가중치 정리) + 비교 모드와 AI 추정 태그(`_last_ai_partition`)·VLM 앵커 완전 분리.
+  - 태깅 탭 하단 고정 1줄 영↔한 즉시 대조 바(`tag_hover_bar`) + `SemanticTagChip` 호버 시그널.
+- **검증 및 모드 B 2회 이종 교차 리뷰:** Codex(`gpt-6.3-astra`) + Claude(`cc1`, `claude-opus-5-6`) 1·2차 교차 리뷰 지적 전체 반영, 오프스크린 UI 캡처(100%/125%, 라이트/다크) 시각 확인, 전체 단위 + 28개 Qt 스위트 통과.
 
 ## 마스터 로드맵 & 바로 할 다음 작업 (우선순위 순)
-1. **타 물리 PC 실기 호환성 확인:** 별도 PC에서 `v0.11.0` CPU/NVIDIA ZIP 다운로드·실행·드라이버 호환 확인(릴리스 노트에 미실시로 명시됨).
-2. **후속 유지보수·기능 개선:** `main` 기준 순차 유지보수 진행(대형 변경 시 임시 브랜치 사용).
+1. **Prompt Remix Phase 2 (MVP — 새 세션 인계 권장, `.local/handoff.md` 참조):**
+   - `bmk_studio/remix_core/` 순수 Python 이식(`types`, `slots`, `prompt_compiler`, `history_tree`, `presets`, `engine` — `booru-tag-extractor` 레시피 JSON `schemaVersion: 1` 호환).
+   - SQLite `SCHEMA_VERSION` 4→5(`remix_cards`, `remix_history`, `remix_recipes`) + `remix_store.py`.
+   - 상단 4번째 메인 탭 `프롬프트 리믹스` (`Ctrl+4`, 3컬럼 `QSplitter`, 심플↔고급 토글, 4단계 창의성, 내장 5종 레시피) + 라이브러리 다중 선택(`FloatingBatchBar`)·태깅·노트 유입 및 노트 저장·작업 프롬프트 배출.
+2. **Prompt Remix Phase 3 (고급 완성):** 멀티 레퍼런스 이미지(최대 6장·역할 라벨·카드 이미지 참조 ON), 3안 동시 비교 탭, 결과 칩 개별 ON/OFF, Git-Graph 분기 트리·상세 Diff·별표 필터, 커스텀 레시피 CRUD·JSON Export/Import.
+3. **타 물리 PC 실기 호환성 확인 & 다음 EXE 묶음 배포:** Phase 1~3 완료 후 통합 검증 및 릴리스 진행.
 
 ## 열린 결정 / 주의사항
-- **고위험 영역:** `tagger.py`, `vlm.py`, `vlm_secrets.py`, `tag_format.py`, `semantic.py`, `core.py`, `note_sync.py`, `maintenance.py`, `data_location.py`, `relink.py`, `ui/settings_hub.py` 변경 시 이종 교차 리뷰 필수.
-- 기존 회귀 테스트 계약(초기 테마 `'light'`, `SettingsHubDialog` 위젯 순서, `QProgressBar` `min-height:22px;`, `QTabBar` `font-weight: 600`, `Studio` 파사드, DirectWrite AA·14px 스케일·`keepGrid` 레이아웃) 유지.
+- **고위험 영역:** `tagger.py`, `vlm.py`, `vlm_secrets.py`, `tag_format.py`, `semantic.py`, `core.py`, `schema.py`, `note_sync.py`, `maintenance.py`, `data_location.py`, `relink.py`, `ui/settings_hub.py` 변경 시 이종 교차 리뷰 필수.
+- **기존 회귀 계약 유지:** 초기 테마 `'light'`, `MainTabsMixin` 인덱스 `0/1/2` 불변(4번째 탭은 `3`), `SettingsHubDialog` 위젯 순서, `QProgressBar` `min-height:22px;`, `QTabBar` `font-weight: 600`, `Studio` 파사드, DirectWrite AA·14px 스케일·`keepGrid` 레이아웃.
+- **참고 안내:** `include_korean` 기본값이 `True`로 도입되어 기존 `ko` 미포함 VLM 캐시와 키가 분리됨(릴리스 노트에 1줄 안내 권장).
 
 ## 이번 작업에서 읽을 파일 (Progressive Disclosure)
+- `.local/handoff.md` — Phase 2 새 세션 인계서(상세 설계·파일 지도·다음 명령)
 - `AGENTS.md` — 프로젝트 불변 규칙·검증 명령·문서 포인터
 - `docs/HANDOFF.md` — 개발/실사용 실행 분리·브랜치/배포 제안 기준·코드 맵
-- `docs/RELEASING.md` — 공개 ZIP 빌드·`scripts/release/` 검증·산출물 정리 절차
 - `docs/decisions.md` — 확정된 제품·아키텍처 결정 기록
