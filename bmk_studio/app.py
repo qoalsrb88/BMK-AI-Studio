@@ -24,7 +24,8 @@ from .image_edit_ui import ImageEditMixin
 from .tagging_ui import TaggingMixin
 from .ui_helpers import button, row, replace_text, fit_to_screen
 from .viewer import Viewer
-from .appearance import apply_theme, decorate, icon, ghost, caption, tokens, on_grid, ElidedLabel, CANVAS, CANVAS_TEXT, CONTROL
+from .appearance import apply_theme, decorate, icon, ghost, caption, tokens, on_grid, ElidedLabel, CANVAS, CANVAS_DARK, CANVAS_TEXT, CONTROL
+from .ui.widgets import StatusPill, ToastOverlay
 from .hints import HintListWidget
 from .background import JobCenter
 from .prompt_highlight import PromptEdit, format_prompt_stats, refresh_all as refresh_highlighting
@@ -281,7 +282,8 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
 
     def apply_appearance(self,refresh_notes=True):
         changed=apply_theme(QApplication.instance(),self.appearance.get('theme','light'))
-        self.viewer.setBackgroundBrush(QColor(CANVAS))
+        canvas_color = CANVAS_DARK if self.appearance.get('canvas_bg') == 'dark' else CANVAS
+        self.viewer.setBackgroundBrush(QColor(canvas_color))
         if changed:
             refresh_highlighting()
             if hasattr(self,'tag_chips_host'):self.render_tags()
@@ -299,6 +301,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.crop_snap.setCurrentIndex(max(0,self.crop_snap.findData(self.appearance.get('crop_snap',1))))
         for i,name in enumerate(('image','note','tag','edit','info')):self.tabs.setTabIcon(i,icon(name))
         self.tabs.fit()
+        if hasattr(self,'update_header_status_pills'):self.update_header_status_pills()
 
     def resize_thumbnails(self,size):
         self.library.set_thumbnail_size(96 if getattr(self,'active_workspace',None)=='work' else size);self.thumbnail_label.setText(f'{size}px')
@@ -309,97 +312,45 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.appearance['interpolation']=mode;self.store.state('appearance',self.appearance)
         self.statusBar().showMessage('미리보기 보간 설정 저장 · 원본과 내보내기 픽셀은 변경되지 않습니다.',5000)
 
-    def open_settings(self):
-        dialog=QDialog(self);dialog.setWindowTitle('전역 설정');dialog.setMinimumWidth(520);outer=QVBoxLayout(dialog)
-        # The rows scroll when the screen is shorter than the form; save and cancel stay in view below them.
-        page=QWidget();layout=QFormLayout(page);layout.setContentsMargins(0,0,18,0);area=QScrollArea();area.setWidgetResizable(True);area.setWidget(page)
-        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff);outer.addWidget(area,1)
-        def note(text):
-            label=caption(text);label.setWordWrap(True);return label
-        theme=QComboBox();theme.addItem('라이트 (기본)','light');theme.addItem('다크','dark');theme.setCurrentIndex(max(0,theme.findData(self.appearance.get('theme','light'))))
-        interpolation=QComboBox();interpolation.addItem('부드럽게 · 일반 이미지','smooth');interpolation.addItem('필터 적용 안 함 · 도트 이미지','nearest');interpolation.setCurrentIndex(max(0,interpolation.findData(self.viewer.interpolation)))
-        margin=QSpinBox();margin.setRange(0,50);margin.setSuffix(' %');margin.setValue(self.viewer.overscroll)
-        recovery=QCheckBox('10초마다 편집 복구본 자동 저장');recovery.setToolTip('10초마다 변경된 편집을 백그라운드 복구본으로 저장합니다.');recovery.setChecked(self.appearance.get('auto_checkpoint',True))
-        # Rows are grouped by what they change; each group opens with a section caption.
-        layout.addRow(caption('화면','section'))
-        layout.addRow('화면 테마',theme);layout.addRow('미리보기 보간',interpolation);layout.addRow('가장자리 이동 여유',margin)
-        layout.addRow(note('이동 여유는 화면 크기 기준이며 이미지 크기의 절반을 넘지 않습니다. 미리보기 우클릭으로도 보간을 변경할 수 있습니다. 설정은 다음 실행에도 유지됩니다.'))
-        layout.addRow(caption('노트','section'))
-        tab_limit=QSpinBox();tab_limit.setRange(0,50);tab_limit.setSpecialValueText('제한 없음');tab_limit.setSuffix('개');tab_limit.setAccessibleName('열린 노트 탭 최대 개수')
-        try:tab_limit.setValue(int(self.appearance.get('note_tab_limit',0)))
-        except (TypeError,ValueError):pass
-        tab_limit.setToolTip('넘치면 오래 사용하지 않은 노트 탭부터 닫습니다. Ctrl+Shift+T로 다시 열 수 있습니다.');layout.addRow('열린 노트 탭 최대 개수',tab_limit)
-        layout.addRow(caption('편집과 내보내기','section'));layout.addRow('비정상 종료 복구',recovery)
-        export_fmt=QComboBox()
-        export_fmt.addItem('PNG · 무손실 (알파 보존)','PNG')
-        export_fmt.addItem('WebP · 고압축 (알파 보존)','WEBP')
-        export_fmt.addItem('JPEG · 범용 손실','JPEG')
-        export_fmt.setCurrentIndex(max(0,export_fmt.findData(str(self.appearance.get('export_format','PNG')).upper())))
-        export_quality=QSpinBox();export_quality.setRange(1,100);export_quality.setSuffix(' %')
-        try:export_quality.setValue(max(1,min(100,int(self.appearance.get('export_quality',92)))))
-        except (TypeError,ValueError):export_quality.setValue(92)
-        export_lossless=QCheckBox('WebP 무손실 모드');export_lossless.setChecked(bool(self.appearance.get('export_lossless',False)))
-        def _sync_export_fmt():
-            cur=export_fmt.currentData()
-            export_lossless.setEnabled(cur=='WEBP')
-            export_quality.setEnabled(cur!='PNG' and not (cur=='WEBP' and export_lossless.isChecked()))
-            preview_name()
-        layout.addRow('기본 내보내기 형식',export_fmt);layout.addRow('내보내기 품질',export_quality);layout.addRow('',export_lossless)
-        naming=QLineEdit(self.appearance.get('export_pattern','{source}_edited'));layout.addRow('내보내기 이름 규칙',naming)
-        name_preview=QLabel();name_preview.setWordWrap(True);layout.addRow('이름 미리보기',name_preview)
-        def preview_name():
-            ext={'PNG':'.png','WEBP':'.webp','JPEG':'.jpg'}.get(export_fmt.currentData(),'.png')
-            try:name_preview.setText(_lazy('export_stem')(naming.text(),self.path or 'image.png',self.current.size if self.current else (1024,1024),self.note_title.text())+ext)
-            except ValueError as exc:name_preview.setText(str(exc))
-        naming.textChanged.connect(preview_name)
-        export_fmt.currentIndexChanged.connect(_sync_export_fmt)
-        export_lossless.toggled.connect(_sync_export_fmt)
-        _sync_export_fmt()
-        layout.addRow(note('{source} {date} {time} {width} {height} {note} · 금지 문자는 자동 정리'))
-        layout.addRow(caption('AI 태깅과 VLM','section'))
-        layout.addRow('VLM 심층 보강',bar(button('VLM 백엔드·API 키 설정…',lambda:self.open_vlm_settings(dialog)),None))
-        layout.addRow(note('Gemini·OpenAI·OpenRouter(클라우드)와 Ollama·LM Studio·Custom(로컬)을 지원합니다. API 키는 DB와 분리된 로컬 비밀 파일에 보관됩니다.'))
-        layout.addRow(caption('데이터와 업데이트','section'))
-        current_data=QLineEdit(str(self.store.root));current_data.setReadOnly(True);layout.addRow('사용자 데이터 폴더',current_data)
-        change_data=button('사용자 데이터 폴더 변경…',lambda:dialog.reject() if self.change_data_directory() else None);layout.addRow('',bar(change_data,None))
-        if data_location.session_directory or os.environ.get('BMK_STUDIO_DATA','').strip():
-            change_data.setEnabled(False);layout.addRow(note('실행 옵션 또는 BMK_STUDIO_DATA로 경로를 지정했습니다. 설정에서 변경하려면 해당 경로 지정을 해제하고 실행하세요.'))
-        clear_thumbs_on_exit=QCheckBox('종료 시 썸네일 캐시 초기화')
-        clear_thumbs_on_exit.setChecked(bool(self.appearance.get('clear_thumbnails_on_exit',False)))
-        clear_thumbs_on_exit.setToolTip('프로그램을 종료할 때 모든 썸네일(탐색·라이브러리 160px/512px)을 비우고 DB를 압축합니다. 다음 실행 시 화면에 보이는 이미지부터 자동으로 다시 생성합니다.')
-        layout.addRow('썸네일 캐시',clear_thumbs_on_exit)
-        cleanup_btn=button('캐시·임시 데이터 정리…',lambda:self.cleanup_cache_dialog(dialog))
-        reset_btn=button('사용자 데이터 초기화…',lambda:dialog.reject() if self.reset_data_dialog(dialog) else None)
-        layout.addRow('캐시 정리',bar(cleanup_btn,None))
-        layout.addRow('데이터 초기화',bar(reset_btn,None))
-        layout.addRow(note('캐시 정리는 노트·설정·라이브러리를 유지합니다. 초기화는 기존 데이터를 .reset-backup 폴더로 백업 이동한 뒤 앱을 종료합니다.'))
-        def updates():
-            from .update_dialog import UpdateDialog
-            UpdateDialog(dialog).exec()
-        layout.addRow('업데이트',bar(button('업데이트 확인 / 배포 페이지…',updates),None))
-        layout.addRow(caption('ComfyUI 노트 폴더 동기화','section'))
-        sync_values,sync_problem=self.note_sync_settings_rows(layout,dialog)
-        controls=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel)
-        controls.button(QDialogButtonBox.StandardButton.Save).setText('저장');controls.button(QDialogButtonBox.StandardButton.Cancel).setText('취소')
-        def accept_settings():
-            try:_lazy('export_stem')(naming.text(),'image.png',(1024,1024))
-            except ValueError as exc:self.error(str(exc));return
-            if sync_problem():self.error(sync_problem());return
-            dialog.accept()
-        controls.accepted.connect(accept_settings);controls.rejected.connect(dialog.reject);outer.addWidget(controls)
-        on_grid(dialog)
-        need_w=max(620,page.minimumSizeHint().width()+56)
-        fit_to_screen(dialog,need_w,page.sizeHint().height()+controls.sizeHint().height()+48,margin_y=80)
-        if dialog.exec()==QDialog.DialogCode.Accepted:
-            self.appearance.update(theme=theme.currentData(),interpolation=interpolation.currentData(),overscroll=margin.value())
-            self.appearance['auto_checkpoint']=recovery.isChecked()
-            self.appearance['export_pattern']=naming.text();self.appearance['note_tab_limit']=tab_limit.value()
-            self.appearance['export_format']=export_fmt.currentData()
-            self.appearance['export_quality']=export_quality.value()
-            self.appearance['export_lossless']=export_lossless.isChecked()
-            self.appearance['clear_thumbnails_on_exit']=clear_thumbs_on_exit.isChecked()
-            self.store.state('appearance',self.appearance);self.apply_appearance();self.enforce_note_tab_limit()
-            self.apply_note_sync_settings(*sync_values())
+    def open_settings(self, initial_tab=None):
+        from .ui.settings_hub import SettingsHubDialog
+        SettingsHubDialog(self, initial_tab=initial_tab).exec()
+
+    def show_toast(self, message, *, action_text='', action_callback=None, duration_ms=4200):
+        if hasattr(self, 'toast'):
+            self.toast.show_toast(message, action_text=action_text, action_callback=action_callback, duration_ms=duration_ms)
+
+    def update_header_status_pills(self):
+        if hasattr(self, 'header_wd_pill'):
+            raw = self.model_path.text().strip() if hasattr(self, 'model_path') else ''
+            if raw and Path(raw).is_dir():
+                self.header_wd_pill.set_state('WD 준비됨', 'ok', f'WD v3 모델 준비됨: {raw} (클릭해 설정 열기)')
+            elif raw:
+                self.header_wd_pill.set_state('WD 확인', 'warn', f'WD v3 모델 폴더를 찾을 수 없습니다: {raw}')
+            else:
+                self.header_wd_pill.set_state('WD 미설정', 'idle', 'WD v3 모델 폴더 설정 (클릭)')
+        if hasattr(self, 'header_vlm_pill') and hasattr(self, 'vlm_settings'):
+            from .vlm import VLM_PROVIDER_METAS, VLM_PROVIDER_SET, is_provider_configured
+            from .vlm_secrets import load_vlm_secrets
+            pid = self.vlm_settings.get('active_provider', 'gemini')
+            meta = VLM_PROVIDER_METAS.get(pid, VLM_PROVIDER_METAS['gemini'])
+            secrets = load_vlm_secrets(self.store.root, valid_providers=set(VLM_PROVIDER_SET))
+            if is_provider_configured(pid, self.vlm_settings, secrets):
+                prof = self.vlm_settings.get('profiles', {}).get(pid, {})
+                model_id = prof.get('model') or meta['short_label']
+                self.header_vlm_pill.set_state(f"{meta['short_label']} 준비됨", 'vlm', f"VLM 백엔드: {meta['short_label']} · {model_id} (클릭해 설정 열기)")
+            else:
+                self.header_vlm_pill.set_state('VLM 미설정', 'idle', 'VLM 심층 보강 설정 (클릭)')
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, 'toast') and self.toast.isVisible():
+            self.toast.reposition()
+        show_pills = self.width() >= 1260
+        if hasattr(self, 'header_wd_pill'):
+            self.header_wd_pill.setVisible(show_pills)
+        if hasattr(self, 'header_vlm_pill'):
+            self.header_vlm_pill.setVisible(show_pills)
 
     def cleanup_cache_dialog(self,parent=None):
         if self.jobs:
@@ -550,26 +501,41 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
     def build(self):
         host = QWidget()
         outer = QVBoxLayout(host)
-        outer.setContentsMargins(12,8,12,8);outer.setSpacing(8)
-        title = QLabel('BMK AI Studio')
-        title.setObjectName('brand')
+        outer.setContentsMargins(0,0,0,0);outer.setSpacing(0)
+        brand_wrap = QWidget()
+        brand_row = QHBoxLayout(brand_wrap);brand_row.setContentsMargins(0,0,8,0);brand_row.setSpacing(8)
+        brand_mark = QLabel('B');brand_mark.setObjectName('brandMark');brand_mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title = QLabel('BMK AI Studio');title.setObjectName('brand')
+        brand_row.addWidget(brand_mark);brand_row.addWidget(title)
         self.workspace_mode=QComboBox();self.workspace_mode.addItem('탐색 · 갤러리','browse');self.workspace_mode.addItem('작업 · 미리보기','work');self.workspace_mode.addItem('폴더 탐색','disk')
         self.workspace_mode.setAccessibleName('화면 모드');self.workspace_mode.currentIndexChanged.connect(self.switch_workspace)
+        self.header_wd_pill=StatusPill('WD 미설정','idle',clickable=True)
+        self.header_wd_pill.clicked.connect(lambda:self.open_settings('tagging'))
+        self.header_vlm_pill=StatusPill('VLM 미설정','idle',clickable=True)
+        self.header_vlm_pill.clicked.connect(lambda:self.open_settings('vlm'))
         self.settings_button=button('',self.open_settings);decorate(self.settings_button,'settings');ghost(self.settings_button);self.settings_button.setFixedSize(CONTROL,CONTROL)
-        self.settings_button.setToolTip('전역 설정 · 테마 / 미리보기');self.settings_button.setAccessibleName('전역 설정')
-        # One header row: brand, main navigation (inserted by build_main_tabs), then natural-width global actions.
-        header=QFrame();header.setObjectName('header');self.header_layout=QHBoxLayout(header);self.header_layout.setContentsMargins(0,0,0,8);self.header_layout.setSpacing(8)
-        self.header_layout.addWidget(title);self.header_layout.addWidget(self.workspace_mode);self.header_layout.addStretch(1)
-        # Adding images is the header's main job; paste and the data folder stay one click away without a frame.
-        # The image actions are hidden on the note page (apply_main_visibility), where they have nothing to act on.
+        self.settings_button.setToolTip('설정 · 테마 / AI 모델 / VLM / 내보내기');self.settings_button.setAccessibleName('전역 설정')
+        # One header row: brand(index 0), main navigation (inserted at index 1 by build_main_tabs), actions, AI status pills, settings.
+        header=QFrame();header.setObjectName('header');self.header_layout=QHBoxLayout(header);self.header_layout.setContentsMargins(12,8,12,8);self.header_layout.setSpacing(8)
+        self.header_layout.addWidget(brand_wrap);self.header_layout.addWidget(self.workspace_mode);self.header_layout.addStretch(1)
         self.image_actions=[]
-        for text,fn,name,tip in (('이미지 추가',self.open_file,'image','Ctrl+O'),('폴더 추가',self.open_folder,'folder',''),('붙여넣기',self.paste,'paste','클립보드 이미지 붙여넣기 · Ctrl+Shift+V'),
-                             ('작업 폴더',lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.store.root))),'external','사용자 데이터 폴더 열기 · 내보내기 기본 위치')):
-            item=button(text,fn);ghost(item,True) if name in ('paste','external') else None;decorate(item,name);item.setToolTip(tip);self.header_layout.addWidget(item)
+        for text,fn,name,tip,primary in (
+            ('이미지 추가',self.open_file,'image','Ctrl+O',True),
+            ('폴더 추가',self.open_folder,'folder','',False),
+            ('붙여넣기',self.paste,'paste','클립보드 이미지 붙여넣기 · Ctrl+Shift+V',False),
+            ('작업 폴더',lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.store.root))),'external','사용자 데이터 폴더 열기 · 내보내기 기본 위치',False),
+        ):
+            item=button(text,fn,primary)
+            if not primary and name in ('paste','external'): ghost(item,True)
+            decorate(item,name);item.setToolTip(tip);self.header_layout.addWidget(item)
             if name!='external':self.image_actions.append(item)
+        self.header_layout.addWidget(self.header_wd_pill)
+        self.header_layout.addWidget(self.header_vlm_pill)
         self.header_layout.addWidget(self.settings_button);outer.addWidget(header)
+        body_host = QWidget();body_outer = QVBoxLayout(body_host);body_outer.setContentsMargins(10,8,10,6);body_outer.setSpacing(8)
+        outer.addWidget(body_host,1)
         splitter = QSplitter();self.main_splitter=splitter
-        outer.addWidget(splitter,1)
+        body_outer.addWidget(splitter,1)
         left = QWidget(); ll = QVBoxLayout(left); ll.setContentsMargins(0,8,8,0)
         self.search = QLineEdit(); self.search.setPlaceholderText('파일명·메타·작업·추정 태그 검색')
         self.search.textChanged.connect(self.search_changed)
@@ -636,12 +602,14 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.sort_order.currentIndexChanged.connect(self.apply_library_sort)
         self.pin_button=button('A 고정',self.pin_compare);self.pin_button.setCheckable(True);self.pin_button.setToolTip('현재 이미지를 비교 기준 A로 고정')
         self.compare_button=button('A/B 비교',self.compare_selection)
-        self.inspector_toggle=QPushButton();self.inspector_toggle.setCheckable(True);self.inspector_toggle.setChecked(True);ghost(self.inspector_toggle);decorate(self.inspector_toggle,'info');self.inspector_toggle.setFixedSize(CONTROL,CONTROL)
-        self.inspector_toggle.setToolTip('정보 패널 표시 / 숨기기');self.inspector_toggle.setAccessibleName('정보 패널')
+        self.sidebar_toggle=QPushButton();self.sidebar_toggle.setCheckable(True);self.sidebar_toggle.setChecked(True);ghost(self.sidebar_toggle);decorate(self.sidebar_toggle,'sidebar-left');self.sidebar_toggle.setFixedSize(CONTROL,CONTROL)
+        self.sidebar_toggle.setToolTip('좌측 필터 패널 표시 / 숨기기 · Ctrl+B');self.sidebar_toggle.setAccessibleName('필터 패널')
+        self.sidebar_toggle.toggled.connect(lambda on:self.sidebar.setVisible(on))
+        self.inspector_toggle=QPushButton();self.inspector_toggle.setCheckable(True);self.inspector_toggle.setChecked(True);ghost(self.inspector_toggle);decorate(self.inspector_toggle,'sidebar-right');self.inspector_toggle.setFixedSize(CONTROL,CONTROL)
+        self.inspector_toggle.setToolTip('우측 정보 패널 표시 / 숨기기 · Ctrl+I');self.inspector_toggle.setAccessibleName('정보 패널')
         self.inspector_toggle.toggled.connect(lambda on:self.tabs.setVisible(on))
-        # Toolbar: view-mode tabs (inserted by build_main_tabs), then actions. Counts and view options sit in the footer
-        # under the cards, so the row still fits the centre column at the minimum window width.
-        self.gallery_toolbar=bar(None,self.selection_actions,self.pin_button,self.compare_button,self.inspector_toggle)
+        # Toolbar: sidebar toggle, view-mode tabs (inserted by build_main_tabs), then actions.
+        self.gallery_toolbar=bar(self.sidebar_toggle,None,self.selection_actions,self.pin_button,self.compare_button,self.inspector_toggle)
         self.gallery_footer=bar(self.browser_count,self.selection_label,None,self.sort_order,self.thumbnail_label,self.thumbnail_slider)
         center_layout.addWidget(self.gallery_toolbar)
         center = QWidget();self.preview_panel=center;cl=QVBoxLayout(center);cl.setContentsMargins(0,0,0,0)
@@ -828,11 +796,12 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         bl.addWidget(button('선택 분기의 정적 텍스트를 작업 프롬프트로 복사',self.use_branch));self.branch_box.hide();ml.addWidget(self.branch_box)
         self.raw=QPlainTextEdit();self.raw.setReadOnly(True);ml.addWidget(caption('전체 메타데이터','field'));ml.addWidget(self.raw,1);self.tabs.addTab(metadata_panel,'메타정보')
         from .disk_browser import DiskBrowser
-        self.disk_browser=DiskBrowser(self,Viewer);self.disk_browser.hide();outer.addWidget(self.disk_browser,1)
-        self.build_main_tabs(outer)
+        self.disk_browser=DiskBrowser(self,Viewer);self.disk_browser.hide();body_outer.addWidget(self.disk_browser,1)
+        self.build_main_tabs(body_outer)
         self.disk_browser.side_layout.addWidget(button('프롬프트를 노트에 저장…',lambda:self.save_image_to_note(True)))
         on_grid(host)
         self.setCentralWidget(host)
+        self.toast = ToastOverlay(self)
         self.autosave=QTimer(self);self.autosave.setSingleShot(True);self.autosave.setInterval(600);self.autosave.timeout.connect(self.save_draft)
         def _mark_draft_dirty(*args):
             if not self.loading:
@@ -855,6 +824,8 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             ('Ctrl+=',['Ctrl+=','Ctrl++'],lambda:self.zoom_active_viewer('in')),
             ('Ctrl+-',['Ctrl+-'],lambda:self.zoom_active_viewer('out')),
             ('Ctrl+0',['Ctrl+0'],lambda:self.zoom_active_viewer('fit')),
+            ('Ctrl+B',['Ctrl+B'],lambda:self.sidebar_toggle.toggle() if self.main_tabs.currentIndex()==1 else None),
+            ('Ctrl+I',['Ctrl+I'],lambda:self.inspector_toggle.toggle() if self.main_tabs.currentIndex()==1 else None),
         ]:
             action=QAction(self);action.setShortcuts([QKeySequence(seq) for seq in sequences]);action.triggered.connect(fn);self.addAction(action);self.app_shortcuts[key]=action
         self.note_shortcuts={}
@@ -1611,6 +1582,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
             try:self.load(path)
             except Exception as exc:self.source.setText('마지막 이미지 복원 실패: '+str(exc))
         elif isinstance(path,str):self.source.setText('마지막 원본 이미지가 없습니다. 보관 작업과 데이터는 유지됩니다: '+path)
+        if hasattr(self,'update_header_status_pills'):self.update_header_status_pills()
     def confirm_image_change(self):
         if not self.image_dirty():return True
         box=QMessageBox(self);box.setWindowTitle('저장하지 않은 이미지 편집');box.setText('현재 이미지의 편집 결과를 내보내시겠어요?')

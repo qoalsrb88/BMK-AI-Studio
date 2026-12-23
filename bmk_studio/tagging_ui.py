@@ -32,11 +32,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .appearance import caption, on_grid, tokens
+from .appearance import caption, decorate, ghost, on_grid, tokens
 from .chips import Flow, flow
 from .core import file_stamp, json_text, searchable_tags, unique_path
 from .hints import HintListWidget
 from .section import Section
+from .tag_ko import lookup_tag_ko
+from .ui.tokens import rgba
+from .ui.widgets import CardFrame, CollapsibleCard, ResizeGrip, SegmentedBar, SliderField, StatusPill
+from .ui.tag_widgets import RichPromptPreview, SemanticTagChip
 from .tag_format import (
     EXTRACTION_PRESETS,
     SYNTAX_MODES,
@@ -83,24 +87,27 @@ from .workspace import bar
 
 def _chip_stylesheet(accent_color: str, *, active: bool, excluded_style: bool = False) -> str:
     t = tokens()
+    is_dark = bool(t.get('is_dark', False))
     if not active:
         return (
             f"QPushButton {{ background: transparent; color: {t['muted']}; "
-            f"border: 1px dashed {t['border']}; border-radius: 6px; "
-            f"padding: 2px 8px; text-decoration: line-through; min-height: 22px; }}"
+            f"border: 1px dashed {t['border']}; border-left: 3px solid {rgba(accent_color, 0.38)}; border-radius: 7px; "
+            f"padding: 4px 9px; text-decoration: line-through; min-height: 22px; text-align: left; }}"
             f"QPushButton:hover {{ border-color: {accent_color}; color: {t['fg']}; }}"
         )
     if excluded_style:
         return (
             f"QPushButton {{ background: {t['surface2']}; color: {t['muted']}; "
-            f"border: 1px solid {t['border']}; border-radius: 6px; padding: 2px 8px; min-height: 22px; }}"
+            f"border: 1px solid {t['border']}; border-radius: 7px; padding: 3px 9px; min-height: 22px; font-size: 12px; }}"
             f"QPushButton:hover {{ border-color: {accent_color}; color: {t['fg']}; }}"
         )
+    bg_a = 0.13 if is_dark else 0.09
+    hv_a = 0.22 if is_dark else 0.16
     return (
-        f"QPushButton {{ background: {t['surface']}; color: {t['fg']}; "
-        f"border: 1px solid {t['border']}; border-left: 3px solid {accent_color}; "
-        f"border-radius: 6px; padding: 2px 8px; min-height: 22px; }}"
-        f"QPushButton:hover {{ background: {t['selected']}; border-color: {accent_color}; }}"
+        f"QPushButton {{ background: {rgba(accent_color, bg_a)}; color: {t['fg']}; "
+        f"border: 1px solid {rgba(accent_color, 0.34)}; border-left: 3px solid {accent_color}; "
+        f"border-radius: 7px; padding: 4px 9px; min-height: 22px; text-align: left; font-size: 12px; }}"
+        f"QPushButton:hover {{ background: {rgba(accent_color, hv_a)}; border-color: {rgba(accent_color, 0.62)}; border-left: 3px solid {accent_color}; }}"
     )
 
 
@@ -504,125 +511,251 @@ class TaggingMixin:
         self._excluded_rendered = False
         self._classifications_cache_key = None
         self._classifications_cache: dict = {}
+        self._syncing_tag_ui = False
+        saved_app = self.store.state('appearance') or {}
+        self.tag_lang_mode = saved_app.get('tag_lang', 'en') if saved_app.get('tag_lang') in ('en', 'both', 'ko') else 'en'
 
         tags = QWidget()
         tl = QVBoxLayout(tags)
+        tl.setContentsMargins(4, 6, 8, 12)
+        tl.setSpacing(10)
 
-        # 1. WD v3 모델 설정 (접이식)
-        self.model_path = QLineEdit(self._initial_model_path())
+        # ── 호환 상태 모델 위젯 (실제 설정은 통합 설정 허브의 'AI 태깅 (WD v3)' 탭에서 편집) ──
+        self._hidden_tag_controls = QWidget(tags)
+        self._hidden_tag_controls.hide()
+        self.model_path = QLineEdit(self._initial_model_path(), self._hidden_tag_controls)
         self.model_path.setPlaceholderText('WD v3 모델 폴더')
-        self.precision = QComboBox()
+        self.precision = QComboBox(self._hidden_tag_controls)
         self.precision.addItem('FP32 · 기본 / CPU·CUDA', 'fp32')
         self.precision.addItem('FP16 · CUDA 혼합 정밀도', 'fp16')
         self.precision.addItem('BF16 · 지원 CUDA GPU', 'bf16')
         self.precision.currentIndexChanged.connect(self.refresh_saved_tags)
-        self.batch_size = QSpinBox()
+        self.batch_size = QSpinBox(self._hidden_tag_controls)
         self.batch_size.setRange(1, 16)
         self.batch_size.setValue(4)
-        model = self.add_section(tl, 'tag_model', '모델 설정 (WD v3)', expanded=not self.model_path.text().strip())
-        self.model_path.setMinimumWidth(80)
-        model.add(
-            bar((self.model_path, 1), button('찾기', self.choose_model), button('다운로드', self.download_model)),
-            self.precision,
-            flow(bar(QLabel('추론 배치 크기'), self.batch_size), button('태깅 모델 메모리 해제', self.unload_tagger)),
-            caption('추정 태그와 VLM 보강은 원본 프롬프트와 별도로 보관됩니다.'),
-        )
 
-        # 2. 실행 버튼 행 (WD 태깅 + V5 보강 + VLM 설정 + 일괄/대기열)
-        self.tag_button = button('현재 원본 태깅', self.run_tags, True)
+        self.threshold = QDoubleSpinBox(self._hidden_tag_controls)
+        self.threshold.setRange(0, 1)
+        self.threshold.setSingleStep(0.05)
+        self.threshold.setValue(float(self.tag_format.get('general_threshold', 0.35)))
+        self.char_threshold = QDoubleSpinBox(self._hidden_tag_controls)
+        self.char_threshold.setRange(0, 1)
+        self.char_threshold.setSingleStep(0.05)
+        self.char_threshold.setValue(float(self.tag_format.get('character_threshold', 0.75)))
+
+        self.preset_combo = QComboBox(self._hidden_tag_controls)
+        for preset in EXTRACTION_PRESETS:
+            self.preset_combo.addItem(preset['label'], preset['id'])
+        self.preset_combo.setCurrentIndex(max(0, self.preset_combo.findData(self.tag_format['extraction_preset'])))
+
+        self.syntax_combo = QComboBox(self._hidden_tag_controls)
+        for sid, label, tip in SYNTAX_MODES:
+            self.syntax_combo.addItem(label, sid)
+            self.syntax_combo.setItemData(self.syntax_combo.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+        self.syntax_combo.setCurrentIndex(max(0, self.syntax_combo.findData(self.tag_format['syntax_mode'])))
+
+        # ── 카드 1: AI 태깅 · V5 보강 액션 카드 ──
+        action_card = CardFrame()
+        self.tag_wd_pill = StatusPill('WD 미설정', 'idle', clickable=True)
+        self.tag_wd_pill.clicked.connect(lambda: self.open_settings('tagging'))
+        self.tag_vlm_pill = StatusPill('VLM 미설정', 'idle', clickable=True)
+        self.tag_vlm_pill.clicked.connect(lambda: self.open_settings('vlm'))
+        self.vlm_provider_badge = self.tag_vlm_pill
+        self.vlm_settings_button = button('설정', lambda: self.open_settings('vlm'))
+        ghost(self.vlm_settings_button, True)
+        decorate(self.vlm_settings_button, 'settings')
+        self.vlm_settings_button.setToolTip('WD v3 태거 및 VLM 심층 보강 설정 열기')
+        action_card.add(bar(self.tag_wd_pill, self.tag_vlm_pill, None, self.vlm_settings_button))
+
+        self.tag_button = button('원본 태깅', self.run_tags, True)
+        decorate(self.tag_button, 'tag')
         self.vlm_button = button('V5 보강', self.run_vlm)
+        self.vlm_button.setProperty('vlm', True)
+        decorate(self.vlm_button, 'sparkle')
         self.vlm_button.setToolTip('클라우드 또는 로컬 VLM으로 태그가 놓친 재질·조명·표정·배경 디테일을 자연어로 보강합니다.')
-        self.vlm_settings_button = button('VLM 설정…', self.open_vlm_settings)
-        self.batch_button = button('선택 일괄 태깅', self.run_selected_tags)
-        self.queue_button = QPushButton('대기열 / 일괄')
+        self.batch_button = button('일괄 태깅', self.run_selected_tags)
+        self.queue_button = QPushButton('대기열')
         queue_menu = QMenu(self.queue_button)
         queue_menu.addAction('선택 이미지 일괄 태깅', self.run_selected_tags)
         queue_menu.addAction('선택 이미지 일괄 VLM 보강…', self.run_selected_vlm)
         queue_menu.addSeparator()
         queue_menu.addAction('선택 이미지를 태깅 대기열에 추가', self.enqueue_selected)
         queue_menu.addAction('태깅 대기열 관리…', self.open_queue)
+        queue_menu.addSeparator()
+        queue_menu.addAction('WD v3 모델 폴더 설정…', lambda: self.open_settings('tagging'))
+        queue_menu.addAction('VLM 백엔드·API 키 설정…', lambda: self.open_settings('vlm'))
+        queue_menu.addAction('태깅 모델 메모리 해제', self.unload_tagger)
         self.queue_button.setMenu(queue_menu)
-        tl.addWidget(flow(self.tag_button, self.vlm_button, self.vlm_settings_button, self.batch_button, self.queue_button))
+        action_card.add(flow(self.tag_button, self.vlm_button, self.batch_button, self.queue_button))
 
         self.vlm_scope_combo = QComboBox()
         self.vlm_scope_combo.addItem('VLM 대상: 원본 전체', 'source')
         self.vlm_scope_combo.addItem('VLM 대상: 현재 작업본(크롭 반영)', 'current')
         self.vlm_scope_combo.setToolTip('크롭·회전된 현재 작업본 영역만 VLM으로 집중 분석할 수 있습니다.')
-        self.vlm_provider_badge = caption('', 'muted')
-        tl.addWidget(bar((self.vlm_scope_combo, 1), self.vlm_provider_badge))
+        action_card.add(self.vlm_scope_combo)
 
-        # 3. 진행률 / 취소 행 (WD 또는 VLM 진행 시 표시)
-        self.cancel_button = button('작업 취소', self._cancel_active_tag_or_vlm)
+        # 진행률 / 취소 행 (WD 또는 VLM 진행 시 표시)
+        self.cancel_button = button('취소', self._cancel_active_tag_or_vlm)
+        self.cancel_button.setProperty('danger', True)
         self.cancel_button.setEnabled(False)
         self.tag_progress = QProgressBar()
         self.tag_progress.setRange(0, 1)
         self.tag_progress.setValue(0)
         self.tag_progress_row = bar((self.tag_progress, 1), self.cancel_button)
         self.tag_progress_row.hide()
-        tl.addWidget(self.tag_progress_row)
+        action_card.add(self.tag_progress_row)
+        tl.addWidget(action_card)
 
-        # 4. 클라우드 안전 필터 거절 시 로컬 폴백 배너
-        self.vlm_refusal_banner = QFrame()
-        self.vlm_refusal_banner.setFrameShape(QFrame.Shape.StyledPanel)
-        ref_layout = QVBoxLayout(self.vlm_refusal_banner)
-        ref_layout.setContentsMargins(8, 8, 8, 8)
+        # 클라우드 안전 필터 거절 시 로컬 폴백 배너
+        self.vlm_refusal_banner = CardFrame(variant='warn')
         self.vlm_refusal_label = QLabel('')
         self.vlm_refusal_label.setWordWrap(True)
         self.vlm_fallback_btn = button('로컬 VLM으로 재시도', self._retry_vlm_with_local_fallback, True)
         self.vlm_refusal_close_btn = button('닫기', lambda: self.vlm_refusal_banner.hide())
-        ref_layout.addWidget(self.vlm_refusal_label)
-        ref_layout.addWidget(bar(self.vlm_fallback_btn, self.vlm_refusal_close_btn, None))
+        self.vlm_refusal_banner.add(self.vlm_refusal_label, bar(self.vlm_fallback_btn, self.vlm_refusal_close_btn, None))
         self.vlm_refusal_banner.hide()
         tl.addWidget(self.vlm_refusal_banner)
 
-        # 5. 임계값 + 추출 프리셋 + 문법 + 제외 태그
-        self.threshold = QDoubleSpinBox()
-        self.threshold.setRange(0, 1)
-        self.threshold.setSingleStep(0.05)
-        self.threshold.setValue(float(self.tag_format.get('general_threshold', 0.35)))
-        self.char_threshold = QDoubleSpinBox()
-        self.char_threshold.setRange(0, 1)
-        self.char_threshold.setSingleStep(0.05)
-        self.char_threshold.setValue(float(self.tag_format.get('character_threshold', 0.75)))
-        self.threshold.valueChanged.connect(self._on_tag_controls_changed)
-        self.char_threshold.valueChanged.connect(self._on_tag_controls_changed)
-        tl.addWidget(row(QLabel('일반'), self.threshold, QLabel('캐릭터'), self.char_threshold))
+        # ── 카드 2: 접이식 임계값 조절 카드 (booru-tag-extractor 슬라이더 패턴) ──
+        self.threshold_card = self.add_section(tl, 'tag_thresholds', '임계값 조절', expanded=False)
+        self.general_slider = SliderField(
+            'General 임계값', 0.0, 1.0, 0.01, self.threshold.value(), decimals=2, default_value=0.35
+        )
+        self.char_slider = SliderField(
+            'Character 임계값', 0.0, 1.0, 0.01, self.char_threshold.value(), decimals=2, default_value=0.75
+        )
+        self.threshold_card.add(self.general_slider, self.char_slider)
 
-        self.preset_combo = QComboBox()
-        for preset in EXTRACTION_PRESETS:
-            self.preset_combo.addItem(preset['label'], preset['id'])
-        self.preset_combo.setCurrentIndex(max(0, self.preset_combo.findData(self.tag_format['extraction_preset'])))
-        self.preset_combo.currentIndexChanged.connect(self._on_tag_controls_changed)
+        def _sync_threshold_summary():
+            self.threshold_card.set_summary(f'General {self.threshold.value():.2f} · Character {self.char_threshold.value():.2f}')
 
-        self.syntax_combo = QComboBox()
-        for sid, label, tip in SYNTAX_MODES:
-            self.syntax_combo.addItem(label, sid)
-            self.syntax_combo.setItemData(self.syntax_combo.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
-        self.syntax_combo.setCurrentIndex(max(0, self.syntax_combo.findData(self.tag_format['syntax_mode'])))
-        self.syntax_combo.currentIndexChanged.connect(self._on_tag_controls_changed)
-        tl.addWidget(bar(QLabel('프리셋'), (self.preset_combo, 1), QLabel('문법'), (self.syntax_combo, 1)))
+        def _from_general_slider(val: float):
+            if self._syncing_tag_ui:
+                return
+            self._syncing_tag_ui = True
+            try:
+                self.threshold.setValue(val)
+            finally:
+                self._syncing_tag_ui = False
+            _sync_threshold_summary()
+            self._on_tag_controls_changed()
+
+        def _from_char_slider(val: float):
+            if self._syncing_tag_ui:
+                return
+            self._syncing_tag_ui = True
+            try:
+                self.char_threshold.setValue(val)
+            finally:
+                self._syncing_tag_ui = False
+            _sync_threshold_summary()
+            self._on_tag_controls_changed()
+
+        def _from_spin_threshold():
+            if self._syncing_tag_ui:
+                return
+            self._syncing_tag_ui = True
+            try:
+                self.general_slider.set_value(self.threshold.value(), emit=False)
+                self.char_slider.set_value(self.char_threshold.value(), emit=False)
+            finally:
+                self._syncing_tag_ui = False
+            _sync_threshold_summary()
+            self._on_tag_controls_changed()
+
+        self.general_slider.valueChanged.connect(_from_general_slider)
+        self.char_slider.valueChanged.connect(_from_char_slider)
+        self.threshold.valueChanged.connect(_from_spin_threshold)
+        self.char_threshold.valueChanged.connect(_from_spin_threshold)
+        _sync_threshold_summary()
+
+        # ── 카드 3: 추출 프리셋 4분할 & 문법/언어 컨트롤 카드 ──
+        controls_card = CardFrame()
+        self.preset_seg = SegmentedBar([(p['id'], p['label'], p['description']) for p in EXTRACTION_PRESETS])
+        self.preset_seg.set_current_data(self.preset_combo.currentData())
+        controls_card.add(self.preset_seg)
+
+        def _from_preset_seg(pid):
+            if self._syncing_tag_ui:
+                return
+            self._syncing_tag_ui = True
+            try:
+                idx = self.preset_combo.findData(pid)
+                if idx >= 0:
+                    self.preset_combo.setCurrentIndex(idx)
+            finally:
+                self._syncing_tag_ui = False
+            self._on_tag_controls_changed()
+
+        def _from_preset_combo():
+            if self._syncing_tag_ui:
+                return
+            self._syncing_tag_ui = True
+            try:
+                self.preset_seg.set_current_data(self.preset_combo.currentData())
+            finally:
+                self._syncing_tag_ui = False
+            self._on_tag_controls_changed()
+
+        self.preset_seg.currentDataChanged.connect(_from_preset_seg)
+        self.preset_combo.currentIndexChanged.connect(_from_preset_combo)
+
+        self.syntax_seg = SegmentedBar([(sid, label, tip) for sid, label, tip in SYNTAX_MODES], compact=True)
+        self.syntax_seg.set_current_data(self.syntax_combo.currentData())
+
+        def _from_syntax_seg(sid):
+            if self._syncing_tag_ui:
+                return
+            self._syncing_tag_ui = True
+            try:
+                idx = self.syntax_combo.findData(sid)
+                if idx >= 0:
+                    self.syntax_combo.setCurrentIndex(idx)
+            finally:
+                self._syncing_tag_ui = False
+            self._on_tag_controls_changed()
+
+        def _from_syntax_combo():
+            if self._syncing_tag_ui:
+                return
+            self._syncing_tag_ui = True
+            try:
+                self.syntax_seg.set_current_data(self.syntax_combo.currentData())
+            finally:
+                self._syncing_tag_ui = False
+            self._on_tag_controls_changed()
+
+        self.syntax_seg.currentDataChanged.connect(_from_syntax_seg)
+        self.syntax_combo.currentIndexChanged.connect(_from_syntax_combo)
+
+        self.lang_seg = SegmentedBar(
+            [
+                ('en', 'EN', '영문 원문으로 태그 칩 표시'),
+                ('both', '한·영', '한글과 영문을 함께 표시'),
+                ('ko', '한글', '오프라인 한글 사전으로 태그 칩 표시 (복사는 항상 영문)'),
+            ],
+            compact=True,
+        )
+        self.lang_seg.set_current_data(self.tag_lang_mode)
+        self.lang_seg.currentDataChanged.connect(self._on_tag_lang_changed)
 
         self.design_props_check = QCheckBox('+ 소품·무기')
         self.design_props_check.setChecked(bool(self.tag_format.get('include_design_props', False)))
         self.design_props_check.toggled.connect(self._on_tag_controls_changed)
 
-        self.line_break_check = QCheckBox('섹션 줄바꿈')
-        self.line_break_check.setChecked(bool(self.tag_format.get('line_break_by_category', True)))
-        self.line_break_check.toggled.connect(self._on_tag_controls_changed)
-
         self.reset_toggles_btn = button('선택 복원', self._reset_tag_toggles)
-        self.view_mode_btn = button('목록 보기', self._toggle_tag_view_mode)
-        self.view_mode_btn.setCheckable(True)
-        self.options_flow = flow(self.design_props_check, self.line_break_check, self.reset_toggles_btn, self.view_mode_btn)
-        tl.addWidget(self.options_flow)
+        self.reset_toggles_btn.setProperty('link', True)
+
+        self.options_flow = flow(self.syntax_seg, self.lang_seg, self.design_props_check, self.reset_toggles_btn)
+        controls_card.add(self.options_flow)
 
         self.tag_pack_notice = caption('', 'muted')
         self.tag_pack_notice.setWordWrap(True)
-        self.tag_pack_notice.setStyleSheet('color: #d97706;')
+        self.tag_pack_notice.setStyleSheet('color: #f59e0b;')
         self.tag_pack_notice.hide()
-        tl.addWidget(self.tag_pack_notice)
+        controls_card.add(self.tag_pack_notice)
 
-        self.raw_cat_row = Flow(4)
+        self.raw_cat_row = Flow(6)
         self.raw_cat_checks: dict[str, QCheckBox] = {}
         for cat in TAG_CATEGORIES:
             chk = QCheckBox(CATEGORY_LABELS[cat])
@@ -630,20 +763,32 @@ class TaggingMixin:
             chk.toggled.connect(self._on_tag_controls_changed)
             self.raw_cat_checks[cat] = chk
             self.raw_cat_row.add(chk)
-        tl.addWidget(self.raw_cat_row)
+        controls_card.add(self.raw_cat_row)
+        tl.addWidget(controls_card)
 
-        self.exclude = QLineEdit(', '.join(self.tag_format.get('blacklist') or ()))
-        self.exclude.setPlaceholderText('영구 제외 태그 (콤마 구분 · 칩 우클릭 추가 가능)')
-        self.exclude.textChanged.connect(self._on_tag_controls_changed)
-        tl.addWidget(self.exclude)
+        # ── 카드 4: 복사 프롬프트 카드 (시맨틱 컬러 하이라이트 + 드래그 리사이즈 그립) ──
+        copy_card = CardFrame(variant='accent', margins=(10, 10, 10, 4), spacing=7)
+        preview_head_label = QLabel('복사 프롬프트')
+        preview_head_label.setProperty('role', 'cardTitle')
+        self.tag_preview_count = QLabel('태그 0개')
+        self.tag_preview_count.setProperty('role', 'countPill')
 
-        # 6. 실시간 복사 프롬프트 미리보기 카드
-        preview_head_label = caption('복사 프롬프트', 'section')
-        self.tag_preview_count = caption('0개 선택', 'muted')
-        copy_main_btn = button('표시 태그 복사', lambda: self.copy_text(self.combined_tag_prompt_text()), True)
+        self.line_break_check = QCheckBox('줄바꿈')
+        self.line_break_check.setToolTip('카테고리/섹션별 줄바꿈 적용')
+        self.line_break_check.setChecked(bool(self.tag_format.get('line_break_by_category', True)))
+        self.line_break_check.toggled.connect(self._on_tag_controls_changed)
+
+        self.copy_main_btn = button('태그 복사', self._copy_tag_prompt_with_feedback, True)
+        decorate(self.copy_main_btn, 'copy')
         append_btn = button('작업 칸 추가', self.append_tags)
         append_btn.setToolTip('선택한 태그(또는 현재 조합 프롬프트)를 작업 프롬프트 끝에 추가')
+        self.view_mode_btn = button('목록 보기', self._toggle_tag_view_mode)
+        self.view_mode_btn.setCheckable(True)
+        ghost(self.view_mode_btn, True)
+
         tag_more = QPushButton('더 보기')
+        ghost(tag_more, True)
+        tag_more.setToolTip('복사 형식 및 내보내기 옵션')
         more_tags = QMenu(tag_more)
         more_tags.addAction('노트에 저장…', self.save_image_to_note)
         more_tags.addAction('현재 추정 태그 JSON 내보내기…', self.export_tags)
@@ -662,36 +807,47 @@ class TaggingMixin:
         self.act_space_sep.toggled.connect(self._on_tag_controls_changed)
         tag_more.setMenu(more_tags)
 
-        tl.addWidget(bar(preview_head_label, self.tag_preview_count, None))
-        tl.addWidget(flow(copy_main_btn, append_btn, tag_more))
-        self.tag_preview = QPlainTextEdit()
-        self.tag_preview.setReadOnly(True)
-        self.tag_preview.setMaximumHeight(92)
-        self.tag_preview.setPlaceholderText('추출된 태그와 VLM 보강 텍스트가 여기에 실시간으로 조합됩니다.')
-        tl.addWidget(self.tag_preview)
+        copy_card.add(bar(preview_head_label, self.tag_preview_count, None, self.copy_main_btn))
+        copy_card.add(flow(append_btn, self.line_break_check, self.view_mode_btn, tag_more))
 
-        # 7. VLM 심층 보강 결과 카드
-        self.vlm_card = QFrame()
-        self.vlm_card.setFrameShape(QFrame.Shape.StyledPanel)
-        vlm_layout = QVBoxLayout(self.vlm_card)
-        vlm_layout.setContentsMargins(8, 8, 8, 8)
-        self.vlm_meta_label = caption('V5 보강', 'section')
+        self.tag_preview = RichPromptPreview()
+        copy_card.add(self.tag_preview)
+        self.tag_preview_grip = ResizeGrip(self.tag_preview, min_h=72, max_h=380)
+        copy_card.add(self.tag_preview_grip)
+        tl.addWidget(copy_card)
+
+        # ── 카드 5: VLM 심층 보강 결과 바이올렛 카드 ──
+        self.vlm_card = CardFrame(variant='vlm')
+        self.vlm_meta_label = QLabel('V5 보강')
+        self.vlm_meta_label.setProperty('role', 'cardTitle')
         self.vlm_toggle_all_btn = button('전체 끄기', self._toggle_all_vlm_chips)
+        self.vlm_toggle_all_btn.setProperty('link', True)
         self.vlm_copy_only_btn = button('보강만 복사', lambda: self.copy_text(self.vlm_only_text()))
+        self.vlm_copy_only_btn.setProperty('link', True)
         self.vlm_regen_btn = button('다시 생성', lambda: self.run_vlm(force_refresh=True))
-        vlm_layout.addWidget(self.vlm_meta_label)
-        vlm_layout.addWidget(flow(self.vlm_toggle_all_btn, self.vlm_copy_only_btn, self.vlm_regen_btn))
+        self.vlm_regen_btn.setProperty('link', True)
+        self.vlm_card.add(self.vlm_meta_label, flow(self.vlm_toggle_all_btn, self.vlm_copy_only_btn, self.vlm_regen_btn))
 
         self.vlm_weight_slider = QSlider(Qt.Orientation.Horizontal)
+        self.vlm_weight_slider.setProperty('vlm', True)
         self.vlm_weight_slider.setRange(1, 20)
         self.vlm_weight_slider.setValue(int(round(normalize_vlm_weight(self.vlm_settings.get('weight', 1.0)) * 10)))
         self.vlm_weight_val = QLabel('1.0')
+        self.vlm_weight_val.setProperty('role', 'summary')
+        self.vlm_weight_val.setMinimumWidth(28)
+        self.vlm_weight_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.vlm_weight_dec_btn = button('−', lambda: self._step_vlm_weight(-1))
+        self.vlm_weight_dec_btn.setFixedSize(24, 24)
+        self.vlm_weight_dec_btn.setStyleSheet('padding: 0; font-weight: 700;')
         self.vlm_weight_inc_btn = button('+', lambda: self._step_vlm_weight(1))
+        self.vlm_weight_inc_btn.setFixedSize(24, 24)
+        self.vlm_weight_inc_btn.setStyleSheet('padding: 0; font-weight: 700;')
         self.vlm_weight_reset_btn = button('기본', lambda: self.vlm_weight_slider.setValue(10))
+        self.vlm_weight_reset_btn.setFixedHeight(24)
+        self.vlm_weight_reset_btn.setStyleSheet('padding: 0 7px; font-size: 11px;')
         self.vlm_weight_slider.valueChanged.connect(self._on_vlm_weight_changed)
-        vlm_layout.addWidget(bar(
-            QLabel('가중치'),
+        self.vlm_card.add(bar(
+            caption('가중치', 'muted'),
             self.vlm_weight_dec_btn,
             (self.vlm_weight_slider, 1),
             self.vlm_weight_inc_btn,
@@ -700,36 +856,49 @@ class TaggingMixin:
         ))
         self.vlm_stale_hint = caption('', 'muted')
         self.vlm_stale_hint.setWordWrap(True)
+        self.vlm_stale_hint.setStyleSheet('color: #fbbf24;')
         self.vlm_stale_hint.hide()
-        vlm_layout.addWidget(self.vlm_stale_hint)
+        self.vlm_card.add(self.vlm_stale_hint)
         self.vlm_chip_flow = Flow(6)
-        vlm_layout.addWidget(self.vlm_chip_flow)
+        self.vlm_card.add(self.vlm_chip_flow)
         self.vlm_card.hide()
         tl.addWidget(self.vlm_card)
 
-        # 8. 시맨틱 태그 칩 컨테이너 + 제외 태그 접이식 섹션 + 호환 목록(tag_list)
+        # ── 카드 6: 시맨틱 태그 칩 카드 + 영구 제외 + 프리셋 제외 접이식 ──
+        chips_card = CardFrame()
+        chips_title = QLabel('단부루 추출 태그')
+        chips_title.setProperty('role', 'cardTitle')
+        chips_hint = caption('호버: 영문↔한글 대조 · ×: 영구 제외', 'micro')
+        chips_card.add(bar(chips_title, None, chips_hint))
+
         self.tag_chips_host = QWidget()
         self.tag_chips_layout = QVBoxLayout(self.tag_chips_host)
         self.tag_chips_layout.setContentsMargins(0, 0, 0, 0)
-        self.tag_chips_layout.setSpacing(6)
-        tl.addWidget(self.tag_chips_host)
+        self.tag_chips_layout.setSpacing(7)
+        chips_card.add(self.tag_chips_host)
 
-        self.excluded_section = Section('tag_excluded', '프리셋 제외 태그 (클릭해 예외 포함)', expanded=False)
+        self.tag_list = HintListWidget(
+            '아직 추정 태그가 없습니다.\n원본 태깅을 누르면 결과가 여기에 표시됩니다.'
+        )
+        self.tag_list.setMinimumHeight(120)
+        self.tag_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.tag_list.hide()
+        chips_card.add(self.tag_list)
+
+        self.exclude = QLineEdit(', '.join(self.tag_format.get('blacklist') or ()))
+        self.exclude.setPlaceholderText('영구 제외 태그 (콤마 구분 · 칩 × 버튼 또는 우클릭 추가)')
+        self.exclude.textChanged.connect(self._on_tag_controls_changed)
+        chips_card.add(self.exclude)
+        tl.addWidget(chips_card)
+
+        self.excluded_section = Section('tag_excluded', '프리셋으로 제외됨', expanded=False, summary='클릭해 예외 포함', variant='subtle')
         self.excluded_flow = Flow(6)
         self.excluded_section.add(self.excluded_flow)
         self.excluded_section.toggled.connect(self._on_excluded_section_toggled)
         self.excluded_section.hide()
         tl.addWidget(self.excluded_section)
 
-        self.tag_list = HintListWidget(
-            '아직 추정 태그가 없습니다.\n모델 폴더를 지정하고 현재 원본 태깅을 누르면 결과가 여기에 표시됩니다.'
-        )
-        self.tag_list.setMinimumHeight(110)
-        self.tag_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.tag_list.hide()
-        tl.addWidget(self.tag_list, 1)
-
-        self.tag_status = QLabel('WD v3 · GPU 자동 선택 · 임계값/프리셋 변경 시 재추론 없음')
+        self.tag_status = caption('WD v3 · GPU 자동 선택 · 임계값/프리셋 변경 시 재추론 없음', 'micro')
         self.tag_status.setWordWrap(True)
         tl.addWidget(self.tag_status)
 
@@ -741,7 +910,7 @@ class TaggingMixin:
         tl.addWidget(self.job_log)
         self.job_log.hide()
         self.job_log.textChanged.connect(lambda: self.job_log.setVisible(bool(self.job_log.toPlainText())))
-        self.model_path.textChanged.connect(self.refresh_saved_tags)
+        self.model_path.textChanged.connect(self._on_model_path_changed)
         tl.addStretch(1)
 
         tag_scroll = QScrollArea()
@@ -753,6 +922,31 @@ class TaggingMixin:
         self._update_vlm_controls_state()
         self._update_preset_visibility()
         return tag_scroll
+
+    def _on_model_path_changed(self):
+        self.refresh_saved_tags()
+        self._update_vlm_controls_state()
+        if hasattr(self, 'update_header_status_pills'):
+            self.update_header_status_pills()
+
+    def _on_tag_lang_changed(self, lang_mode):
+        if lang_mode not in ('en', 'both', 'ko'):
+            return
+        self.tag_lang_mode = lang_mode
+        if hasattr(self, 'appearance') and isinstance(self.appearance, dict):
+            self.appearance['tag_lang'] = lang_mode
+            self.store.state('appearance', self.appearance)
+        self.render_tags()
+
+    def _copy_tag_prompt_with_feedback(self):
+        text = self.combined_tag_prompt_text()
+        if not text:
+            return
+        self.copy_text(text)
+        self.copy_main_btn.setText('복사됨 ✓')
+        QTimer.singleShot(1300, lambda: self.copy_main_btn.setText('태그 복사'))
+        if hasattr(self, 'show_toast'):
+            self.show_toast('조합된 태그 프롬프트를 클립보드에 복사했습니다.', duration_ms=2600)
 
     def _ensure_tag_pack(self):
         if not self._tag_pack_checked:
@@ -825,16 +1019,30 @@ class TaggingMixin:
         self._refresh_tag_preview()
 
     def _update_vlm_controls_state(self):
+        if hasattr(self, 'tag_wd_pill'):
+            raw = self.model_path.text().strip()
+            if raw and Path(raw).is_dir():
+                self.tag_wd_pill.set_state('WD v3 준비됨', 'ok', f'WD 모델 폴더: {raw} (클릭해 설정 열기)')
+            elif raw:
+                self.tag_wd_pill.set_state('WD 폴더 확인', 'warn', raw)
+            else:
+                self.tag_wd_pill.set_state('WD 미설정', 'idle', 'WD v3 모델 폴더 설정 (클릭)')
         pid = self.vlm_settings.get('active_provider', 'gemini')
         meta = VLM_PROVIDER_METAS.get(pid, VLM_PROVIDER_METAS['gemini'])
         secrets = load_vlm_secrets(self.store.root, valid_providers=set(VLM_PROVIDER_SET))
         configured = is_provider_configured(pid, self.vlm_settings, secrets)
         model = (self.vlm_settings.get('profiles') or {}).get(pid, {}).get('model', '')
         if configured:
-            short_model = model if len(model) <= 24 else model[:21] + '…'
-            self.vlm_provider_badge.setText(f"{meta['short_label']} · {short_model}")
+            short_model = model if len(model) <= 22 else model[:19] + '…'
+            self.tag_vlm_pill.set_state(
+                f"{meta['short_label']} · {short_model}",
+                'vlm',
+                f"VLM 백엔드 준비됨: {meta['label']} ({model})",
+            )
         else:
-            self.vlm_provider_badge.setText(f"{meta['short_label']} 미설정")
+            self.tag_vlm_pill.set_state(f"{meta['short_label']} 미설정", 'idle', 'VLM 심층 보강 설정 열기')
+        if hasattr(self, 'update_header_status_pills'):
+            self.update_header_status_pills()
 
     def open_vlm_settings(self, parent=None):
         dialog = VlmSettingsDialog(self, parent=parent or self)
@@ -875,10 +1083,37 @@ class TaggingMixin:
         tag_count = sum(len(g.tags) for g in groups)
         vlm_count = len(self._active_vlm_texts())
         if vlm_count:
-            self.tag_preview_count.setText(f'태그 {tag_count}개 + VLM {vlm_count}개')
+            self.tag_preview_count.setText(f'{tag_count}개 + V5 {vlm_count}개')
         else:
-            self.tag_preview_count.setText(f'태그 {tag_count}개')
-        self.tag_preview.setPlainText(self.combined_tag_prompt_text())
+            self.tag_preview_count.setText(f'{tag_count}개 선택')
+        combined = self.combined_tag_prompt_text()
+        settings = self._current_tag_format_settings()
+        sep = ' ' if settings['separator'] == 'space' else ', '
+        trailing = ',' if settings['trailing_comma'] and settings['separator'] != 'space' else ''
+        line_break = bool(settings['line_break_by_category'])
+
+        segments: list[tuple[str, str, bool]] = []
+        active_groups = [g for g in groups if g.formatted_tags]
+        for idx, grp in enumerate(active_groups):
+            body = sep.join(grp.formatted_tags)
+            is_last_group = idx == len(active_groups) - 1
+            if line_break:
+                seg_text = body + (trailing if (trailing and (not is_last_group or not vlm_count)) else (',' if (not is_last_group or vlm_count) and settings['separator'] != 'space' else ''))
+                segments.append((seg_text, grp.color, True))
+            else:
+                suffix = (sep if not is_last_group else (trailing if not vlm_count else sep))
+                segments.append((body, grp.color, False))
+                if suffix:
+                    segments.append((suffix, '', False))
+
+        vlm_text = self.vlm_only_text()
+        if vlm_text:
+            segments.append((vlm_text, '#c084fc', True))
+
+        if isinstance(self.tag_preview, RichPromptPreview):
+            self.tag_preview.set_colored_segments(segments, combined)
+        else:
+            self.tag_preview.setPlainText(combined)
 
     def _toggle_tag_chip(self, norm_name: str):
         if norm_name in self.disabled_tag_names:
@@ -1076,32 +1311,56 @@ class TaggingMixin:
             entry.setData(Qt.ItemDataRole.UserRole, formatted)
             self.tag_list.addItem(entry)
 
-        # 시맨틱 섹션 / 카테고리 그룹별 칩 렌더링
+        # 시맨틱 섹션 / 카테고리 그룹별 칩 렌더링 (SemanticTagChip: 좌측 컬러바 + 신뢰도 + 원클릭 × + 한·영 대조)
         ui_groups = partition['ui_groups']
         if not ui_groups:
             empty_lbl = caption('현재 임계값·프리셋 조건에 해당하는 태그가 없습니다.')
             empty_lbl.setWordWrap(True)
             self.tag_chips_layout.addWidget(empty_lbl)
         else:
+            lang = getattr(self, 'tag_lang_mode', 'en')
             for grp in ui_groups:
-                hdr = caption(f'{grp.label} ({len(grp.tags)})', 'field')
-                hdr.setStyleSheet(f'color: {grp.color}; font-weight: 600;')
-                self.tag_chips_layout.addWidget(hdr)
-                chip_row = Flow(6)
+                hdr_row = QHBoxLayout()
+                hdr_row.setContentsMargins(0, 2, 0, 0)
+                hdr_row.setSpacing(6)
+                dot = QLabel('●')
+                dot.setStyleSheet(f'color: {grp.color}; font-size: 10px; background: transparent;')
+                hdr = QLabel(f'{grp.label} ({len(grp.tags)})')
+                hdr.setStyleSheet(f'color: {tokens()["muted"]}; font-size: 11px; font-weight: 700; background: transparent;')
+                hdr_row.addWidget(dot)
+                hdr_row.addWidget(hdr)
+                hdr_row.addStretch(1)
+                hdr_wrap = QWidget()
+                hdr_wrap.setLayout(hdr_row)
+                self.tag_chips_layout.addWidget(hdr_wrap)
+
+                chip_row = Flow(5)
                 for tag, formatted in zip(grp.tags, grp.formatted_tags):
                     norm = normalize_tag_name(tag.name)
                     active = norm not in self.disabled_tag_names
-                    score_suffix = f' {int(round(tag.confidence * 100))}%' if tag.confidence is not None else ''
-                    chip = QPushButton(formatted)
-                    chip.setCursor(Qt.CursorShape.PointingHandCursor)
-                    chip.setProperty('_chip_label', formatted)
-                    chip.setProperty('_chip_suffix', '')
-                    chip.setToolTip(f'{formatted}{score_suffix} · 클릭: 토글 · 우클릭: 제외/복사')
-                    chip.setStyleSheet(_chip_stylesheet(grp.color, active=active))
-                    chip.clicked.connect(lambda _checked=False, n=norm: self._toggle_tag_chip(n))
-                    chip.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-                    chip.customContextMenuRequested.connect(
-                        lambda pos, btn=chip, n=norm, txt=formatted: self._show_tag_chip_menu(btn, n, txt, pos)
+                    is_override = norm in self.included_tag_names
+                    score_pct = int(round(tag.confidence * 100)) if tag.confidence is not None else None
+                    ko = lookup_tag_ko(tag.name, tag.category)
+                    if lang == 'ko' and ko:
+                        display = ko
+                    elif lang == 'both' and ko:
+                        display = f'{ko} · {formatted}'
+                    else:
+                        display = formatted
+                    tip_lines = [formatted + (f'  ({score_pct}%)' if score_pct is not None else '')]
+                    if ko:
+                        tip_lines.append(f'한글: {ko}')
+                    tip_lines.append('클릭: 토글 · ×: 영구 제외 · 우클릭: 메뉴')
+                    chip = SemanticTagChip(
+                        display,
+                        accent_color=grp.color,
+                        score_pct=score_pct,
+                        active=active,
+                        override=is_override,
+                        tooltip='\n'.join(tip_lines),
+                        on_toggle=lambda n=norm: self._toggle_tag_chip(n),
+                        on_ban=lambda n=norm: self._add_tag_to_blacklist(n),
+                        on_context_menu=lambda w_chip, pos, n=norm, txt=formatted: self._show_tag_chip_menu(w_chip, n, txt, pos),
                     )
                     chip_row.add(chip)
                 self.tag_chips_layout.addWidget(chip_row)
@@ -1109,7 +1368,7 @@ class TaggingMixin:
         excluded = partition['excluded_by_preset']
         if excluded:
             self._pending_excluded_tags = list(excluded)
-            self.excluded_section.header.setText(f'프리셋 제외 태그 {len(excluded)}개 (클릭해 예외 포함)')
+            self.excluded_section.header.setText(f'프리셋으로 제외됨 ({len(excluded)})')
             if self.excluded_section.header.isChecked():
                 self._render_excluded_chips()
             self.excluded_section.show()

@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUT_ROOT = ROOT / '.local' / 'ui-captures'
-ALL_SCREENS = ('explorer', 'library', 'work', 'notes', 'settings')
+ALL_SCREENS = ('explorer', 'library', 'work', 'tagging', 'edit', 'notes', 'settings', 'settings_vlm')
 
 
 def create_synthetic_images(folder: Path) -> list[Path]:
@@ -304,13 +304,70 @@ def run_worker(args: argparse.Namespace) -> int:
                                 pump(app, 0.2)
                                 pix = win.grab()
                                 pix.save(str(dest))
+                            elif screen == 'tagging':
+                                win.main_tabs.setCurrentIndex(1)
+                                win.image_view_modes.setCurrentIndex(0)
+                                win.load(image_paths[0])
+                                win.tabs.setCurrentIndex(2)
+                                win.scores = {
+                                    'device': 'cuda',
+                                    'model': 'wd-eva02-large-tagger-v3',
+                                    'precision': 'fp32',
+                                    'scores': [
+                                        {'tag': '1girl', 'category': 0, 'score': 0.99},
+                                        {'tag': 'solo', 'category': 0, 'score': 0.97},
+                                        {'tag': 'witch_hat', 'category': 0, 'score': 0.95},
+                                        {'tag': 'coat', 'category': 0, 'score': 0.92},
+                                        {'tag': 'black_coat', 'category': 0, 'score': 0.89},
+                                        {'tag': 'long_sleeves', 'category': 0, 'score': 0.86},
+                                        {'tag': 'short_shorts', 'category': 0, 'score': 0.84},
+                                        {'tag': 'pantyhose', 'category': 0, 'score': 0.93},
+                                        {'tag': 'black_gloves', 'category': 0, 'score': 0.81},
+                                        {'tag': 'eyepatch', 'category': 0, 'score': 0.90},
+                                        {'tag': 'black_eyes', 'category': 0, 'score': 0.78},
+                                        {'tag': 'brown_hair', 'category': 0, 'score': 0.85},
+                                        {'tag': 'medium_hair', 'category': 0, 'score': 0.72},
+                                        {'tag': 'looking_at_viewer', 'category': 0, 'score': 0.88},
+                                        {'tag': 'simple_background', 'category': 0, 'score': 0.91},
+                                        {'tag': 'general', 'category': 9, 'score': 0.98},
+                                    ],
+                                }
+                                win.vlm_result = {
+                                    'provider': 'openai',
+                                    'model': 'gpt-6.3-astra',
+                                    'style': 'phrases',
+                                    'depth': 'standard',
+                                    'elapsed_ms': 920,
+                                    'items': [
+                                        {'id': 'd1', 'category': 'material', 'text': 'heavy matte wool coat texture with fine metallic buttons'},
+                                        {'id': 'd2', 'category': 'lighting', 'text': 'soft cool rim lighting along coat shoulders and hair edges'},
+                                        {'id': 'd3', 'category': 'pose', 'text': 'relaxed standing posture with subtle tilt of the head'},
+                                    ],
+                                }
+                                if hasattr(win, 'preset_seg'):
+                                    win.preset_seg.set_current_data('character-design', emit=True)
+                                if hasattr(win, 'lang_seg'):
+                                    win.lang_seg.set_current_data('ko', emit=True)
+                                win.render_tags()
+                                pump(app, 0.2)
+                                # 시맨틱 칩까지 한눈에 보이도록 약간 아래로 스크롤하지 않고 기본 상단 뷰와 칩 확인
+                                pix = win.grab()
+                                pix.save(str(dest))
+                            elif screen == 'edit':
+                                win.main_tabs.setCurrentIndex(1)
+                                win.image_view_modes.setCurrentIndex(1)
+                                win.load(image_paths[0])
+                                win.tabs.setCurrentIndex(3)
+                                pump(app, 0.2)
+                                pix = win.grab()
+                                pix.save(str(dest))
                             elif screen == 'notes':
                                 win.main_tabs.setCurrentIndex(2)
                                 win.open_note_id(lora_note_id)
                                 pump(app, 0.2)
                                 pix = win.grab()
                                 pix.save(str(dest))
-                            elif screen == 'settings':
+                            elif screen in ('settings', 'settings_vlm'):
                                 captured = {}
 
                                 def capture_exec(dlg):
@@ -324,7 +381,7 @@ def run_worker(args: argparse.Namespace) -> int:
                                     return QDialog.DialogCode.Rejected
 
                                 with patch.object(QDialog, 'exec', capture_exec):
-                                    win.open_settings()
+                                    win.open_settings('vlm' if screen == 'settings_vlm' else None)
                                 records.append({
                                     'file': filename,
                                     'scale': args.scale,

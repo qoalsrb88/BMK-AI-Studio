@@ -21,7 +21,7 @@ class MainTabsMixin:
         self.saved_note_banner.hide();outer.addWidget(self.saved_note_banner)
         self.saved_note_timer=QTimer(self);self.saved_note_timer.setSingleShot(True);self.saved_note_timer.setInterval(12000);self.saved_note_timer.timeout.connect(self.dismiss_saved_note)
         self.image_view_modes=QTabBar();self.image_view_modes.setObjectName('segment');self.image_view_modes.setExpanding(False);self.image_view_modes.setDrawBase(False);self.image_view_modes.setUsesScrollButtons(False);self.image_view_modes.addTab('갤러리');self.image_view_modes.addTab('큰 미리보기');self.image_view_modes.currentChanged.connect(lambda i:self.workspace_mode.setCurrentIndex(i));self.image_work_layout.insertWidget(0,caption('이미지에 연결된 작업 프롬프트'))
-        self.gallery_toolbar.layout().insertWidget(0,self.image_view_modes)
+        self.gallery_toolbar.layout().insertWidget(1,self.image_view_modes)
         # The transfer action sits last in the editor, mirroring '노트에 저장…' in image mode.
         self.note_send_button=action('현재 이미지의 작업 프롬프트로 보내기…',self.note_to_image);self.note_actions.layout().insertWidget(1,self.note_send_button);self.note_only_controls.append(self.note_send_button)
         self.main_tabs.currentChanged.connect(self.change_main_tab);self.workspace_mode.hide();self.apply_main_visibility()
