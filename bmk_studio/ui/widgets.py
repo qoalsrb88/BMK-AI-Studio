@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -435,3 +436,147 @@ class ToastOverlay(QFrame):
         margin_x = 18
         margin_y = 36
         self.setGeometry(max(12, parent.width() - w - margin_x), max(12, parent.height() - h - margin_y), w, h)
+
+
+class FloatingBatchBar(QFrame):
+    """갤러리 2장 이상 다중 선택 시 하단 중앙에 뜨는 플로팅 일괄 액션 바 (좁은 폭 자동 줄바꿈)."""
+
+    def __init__(self, owner, parent: QWidget):
+        super().__init__(parent)
+        self.owner = owner
+        self.setObjectName('floatingBatchBar')
+        self.setWindowFlags(Qt.WindowType.SubWindow)
+
+        self.count_label = QLabel('0장 선택', self)
+        self.count_label.setProperty('role', 'countPill')
+        self.count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.tag_btn = QPushButton('일괄 태깅', self)
+        self.tag_btn.setProperty('primary', True)
+        self.tag_btn.setToolTip('선택한 이미지를 로컬 WD 모델로 일괄 태깅')
+        self.tag_btn.clicked.connect(owner.run_selected_tags)
+
+        self.vlm_btn = QPushButton('V5 보강', self)
+        self.vlm_btn.setProperty('vlm', True)
+        self.vlm_btn.setToolTip('선택한 이미지를 VLM으로 일괄 보강')
+        self.vlm_btn.clicked.connect(owner.run_selected_vlm)
+
+        self.collection_btn = QPushButton('컬렉션', self)
+        self.collection_btn.setToolTip('선택한 이미지를 컬렉션에 추가')
+        self.collection_btn.clicked.connect(self._open_collection_menu)
+
+        self.fav_btn = QPushButton('즐겨찾기', self)
+        self.fav_btn.setToolTip('선택한 이미지 즐겨찾기 토글 (F)')
+        self.fav_btn.clicked.connect(owner.toggle_selection_favorite)
+
+        self.compare_btn = QPushButton('A/B 비교', self)
+        self.compare_btn.setToolTip('선택한 2개 이미지를 즉시 나란히 비교')
+        self.compare_btn.clicked.connect(owner.compare_selection)
+
+        self.remove_btn = QPushButton('제거', self)
+        self.remove_btn.setProperty('danger', True)
+        self.remove_btn.setToolTip('목록에서만 제거 · 원본 파일은 유지됩니다 (Del)')
+        self.remove_btn.clicked.connect(owner.remove_library_selection)
+
+        self.clear_btn = QPushButton('×', self)
+        self.clear_btn.setProperty('ghost', True)
+        self.clear_btn.setFixedSize(26, 26)
+        self.clear_btn.setToolTip('선택 해제')
+        self.clear_btn.setAccessibleName('다중 선택 해제')
+        self.clear_btn.clicked.connect(self._clear_selection)
+
+        self._items = [
+            self.count_label,
+            self.tag_btn,
+            self.vlm_btn,
+            self.collection_btn,
+            self.fav_btn,
+            self.compare_btn,
+            self.remove_btn,
+            self.clear_btn,
+        ]
+        self.hide()
+
+    def _clear_selection(self) -> None:
+        if hasattr(self.owner, 'library'):
+            self.owner.library.clearSelection()
+
+    def _open_collection_menu(self) -> None:
+        menu = QMenu(self)
+        names = [name for name, in self.owner.store.db.execute('SELECT name FROM collections ORDER BY name')]
+        if names:
+            for name in names:
+                menu.addAction(name, lambda _checked=False, target=name: self.owner.assign_collection(target, True))
+        else:
+            empty = menu.addAction('컬렉션이 없습니다')
+            empty.setEnabled(False)
+        menu.addSeparator()
+        menu.addAction('새 컬렉션 만들기…', self.owner.new_collection)
+        pos = self.collection_btn.mapToGlobal(QPoint(0, -menu.sizeHint().height() - 4))
+        menu.exec(pos)
+
+    def sync_selection(self, count: int, *, visible_mode: bool = True) -> None:
+        show = bool(visible_mode and count >= 2)
+        if not show:
+            if self.isVisible():
+                self.hide()
+            return
+        self.count_label.setText(f'{count}장 선택')
+        self.compare_btn.setVisible(count == 2)
+        self.reposition()
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+
+    def reposition(self) -> None:
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        pad_x, pad_y, gap_x, gap_y = 10, 7, 6, 5
+        max_outer_w = max(220, parent.width() - 24)
+        max_inner_w = max(180, max_outer_w - pad_x * 2)
+
+        visible_items = [w for w in self._items if not w.isHidden()]
+        if not visible_items:
+            return
+
+        rows: list[list[tuple[QWidget, int, int]]] = []
+        cur_row: list[tuple[QWidget, int, int]] = []
+        cur_w = 0
+        for w in visible_items:
+            hint = w.sizeHint()
+            iw = min(hint.width(), max_inner_w)
+            ih = max(26, hint.height())
+            needed = iw if not cur_row else (cur_w + gap_x + iw)
+            if cur_row and needed > max_inner_w:
+                rows.append(cur_row)
+                cur_row = [(w, iw, ih)]
+                cur_w = iw
+            else:
+                cur_row.append((w, iw, ih))
+                cur_w = needed
+        if cur_row:
+            rows.append(cur_row)
+
+        row_widths = [sum(iw for _, iw, _ in r) + gap_x * (len(r) - 1) for r in rows]
+        row_heights = [max(ih for _, _, ih in r) for r in rows]
+        inner_w = max(row_widths) if row_widths else 0
+        inner_h = sum(row_heights) + gap_y * max(0, len(rows) - 1)
+
+        outer_w = min(max_outer_w, inner_w + pad_x * 2)
+        outer_h = inner_h + pad_y * 2
+
+        y = pad_y
+        for r, rw, rh in zip(rows, row_widths, row_heights):
+            x = pad_x + max(0, (outer_w - pad_x * 2 - rw) // 2)
+            for widget, iw, ih in r:
+                wy = y + (rh - ih) // 2
+                widget.setGeometry(x, wy, iw, ih)
+                x += iw + gap_x
+            y += rh + gap_y
+
+        px = max(12, (parent.width() - outer_w) // 2)
+        sb = parent.horizontalScrollBar() if hasattr(parent, 'horizontalScrollBar') else None
+        sb_h = sb.height() if (sb is not None and sb.isVisible()) else 0
+        py = max(12, parent.height() - outer_h - 14 - sb_h)
+        self.setGeometry(px, py, outer_w, outer_h)

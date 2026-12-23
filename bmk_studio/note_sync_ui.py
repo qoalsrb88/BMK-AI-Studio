@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog, QDialogBut
                                QSplitter, QStackedWidget, QTextEdit, QVBoxLayout, QWidget)
 
 from .appearance import caption, tokens
+from .ui.widgets import CardFrame, StatusPill
 from .chips import flow
 from .core import Store
 from .note_sync import (RESOLVABLE, SETTINGS_KEY, NoteFolderSync, backup_folder, compute_side_by_side_diff,
@@ -107,9 +108,17 @@ def apply_unified_diff_highlights(editor):
 class NoteSyncMixin:
     # ---- setup -------------------------------------------------------------------------------------------
     def build_note_sync(self, layout):
-        self.note_sync_panel = QWidget()
-        panel = QVBoxLayout(self.note_sync_panel)
-        panel.setContentsMargins(0, 4, 0, 0)
+        self.note_sync_panel = CardFrame(variant='subtle', margins=(9, 8, 9, 8), spacing=6)
+        panel = self.note_sync_panel.body_layout
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(6)
+        title = caption('ComfyUI 동기화', 'cardTitle')
+        self.note_sync_pill = StatusPill('대기', 'idle')
+        head.addWidget(title)
+        head.addStretch(1)
+        head.addWidget(self.note_sync_pill)
+        panel.addLayout(head)
         self.note_sync_label = caption('노트 폴더 동기화')
         self.note_sync_label.setWordWrap(True)
         self.note_sync_now = QPushButton('지금 동기화')
@@ -122,6 +131,7 @@ class NoteSyncMixin:
         buttons = QWidget()
         line = QHBoxLayout(buttons)
         line.setContentsMargins(0, 0, 0, 0)
+        line.setSpacing(6)
         line.addWidget(self.note_sync_now)
         line.addWidget(self.note_sync_conflict_button)
         panel.addWidget(self.note_sync_label)
@@ -170,6 +180,22 @@ class NoteSyncMixin:
         count = len(self.note_sync_conflicts)
         self.note_sync_conflict_button.setVisible(enabled and bool(count or self.note_sync_problems))
         self.note_sync_conflict_button.setText(f'충돌 {count}개…' if count else f'건너뜀 {len(self.note_sync_problems)}개…')
+        if hasattr(self, 'note_sync_pill'):
+            msg = text or self.note_sync_label.text()
+            if not enabled:
+                self.note_sync_pill.set_state('꺼짐', 'idle')
+            elif '실패' in msg:
+                self.note_sync_pill.set_state('오류', 'warn')
+            elif getattr(self, 'note_sync_paused', False) or '일시 중지' in msg or '보류' in msg:
+                self.note_sync_pill.set_state('일시 중지', 'warn')
+            elif '동기화 중' in msg or '해결하는 중' in msg:
+                self.note_sync_pill.set_state('동기화 중', 'info')
+            elif count:
+                self.note_sync_pill.set_state(f'충돌 {count}', 'warn')
+            elif self.note_sync_problems:
+                self.note_sync_pill.set_state(f'건너뜀 {len(self.note_sync_problems)}', 'warn')
+            else:
+                self.note_sync_pill.set_state('연결됨', 'ok')
 
     # ---- settings ----------------------------------------------------------------------------------------
     def note_sync_settings_rows(self, layout, dialog):
@@ -633,6 +659,7 @@ class NoteSyncMixin:
         left_l.addWidget(caption('앱 내용 (현재 저장됨)', 'field'))
         app_diff = QPlainTextEdit()
         app_diff.setReadOnly(True)
+        app_diff.setProperty('well', True)
         app_diff.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         left_l.addWidget(app_diff, 1)
         right_box = QWidget()
@@ -641,6 +668,7 @@ class NoteSyncMixin:
         right_l.addWidget(caption('폴더 파일 (ComfyUI)', 'field'))
         file_diff = QPlainTextEdit()
         file_diff.setReadOnly(True)
+        file_diff.setProperty('well', True)
         file_diff.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         right_l.addWidget(file_diff, 1)
         side_split.addWidget(left_box)
@@ -668,6 +696,7 @@ class NoteSyncMixin:
 
         unified_diff = QPlainTextEdit()
         unified_diff.setReadOnly(True)
+        unified_diff.setProperty('well', True)
         unified_diff.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         diff_stack.addWidget(side_split)
         diff_stack.addWidget(unified_diff)

@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QComboBox,QLabel,
     QLineEdit,QCheckBox,QInputDialog,QMenu,QListView,QDialog,QListWidget,QListWidgetItem,QPlainTextEdit,QDialogButtonBox)
 from .organize import set_favorites,set_rating
 from .section import Section
-from .chips import ChipRow
+from .chips import ChipRow, flow
 from .cards import caption_height
 from .ui_helpers import fit_to_screen
 from . import shell_actions
@@ -203,9 +203,23 @@ class WorkspaceMixin:
         for n in range(1,6):self.rating_filter.addItem(f'★ {n} 이상',n)
         for widget in (self.source_filter,self.models_filter,self.aspect_filter,self.pixels_filter,self.days_filter,self.tagged_filter,self.favorite_filter,self.rating_filter):form.addWidget(widget)
         self.filter_panel.hide();toggle=action('상세 필터',lambda:self.filter_panel.setVisible(not self.filter_panel.isVisible()))
+        # 1클릭 빠른 필터 필 (상세 필터와 양방향 동기화)
+        self._quick_fav_pill=QPushButton('★ 즐겨찾기');self._quick_fav_pill.setCheckable(True);self._quick_fav_pill.setProperty('pillToggle','amber')
+        self._quick_fav_pill.setCursor(Qt.CursorShape.PointingHandCursor);self._quick_fav_pill.setToolTip('즐겨찾기 이미지만 보기')
+        self._quick_tagged_pill=QPushButton('태깅됨');self._quick_tagged_pill.setCheckable(True);self._quick_tagged_pill.setProperty('pillToggle','true')
+        self._quick_tagged_pill.setCursor(Qt.CursorShape.PointingHandCursor);self._quick_tagged_pill.setToolTip('태깅 완료 이미지만 보기')
+        self._quick_portrait_pill=QPushButton('세로');self._quick_portrait_pill.setCheckable(True);self._quick_portrait_pill.setProperty('pillToggle','true')
+        self._quick_portrait_pill.setCursor(Qt.CursorShape.PointingHandCursor);self._quick_portrait_pill.setToolTip('세로 비율 이미지만 보기')
+        self._quick_landscape_pill=QPushButton('가로');self._quick_landscape_pill.setCheckable(True);self._quick_landscape_pill.setProperty('pillToggle','true')
+        self._quick_landscape_pill.setCursor(Qt.CursorShape.PointingHandCursor);self._quick_landscape_pill.setToolTip('가로 비율 이미지만 보기')
+        self._quick_fav_pill.clicked.connect(lambda checked:self.favorite_filter.setChecked(checked))
+        self._quick_tagged_pill.clicked.connect(lambda checked:self.tagged_filter.setCurrentIndex(max(0,self.tagged_filter.findData('yes' if checked else ''))))
+        self._quick_portrait_pill.clicked.connect(lambda checked:self.aspect_filter.setCurrentIndex(max(0,self.aspect_filter.findData('portrait' if checked else ''))))
+        self._quick_landscape_pill.clicked.connect(lambda checked:self.aspect_filter.setCurrentIndex(max(0,self.aspect_filter.findData('landscape' if checked else ''))))
+        self.quick_filter_row=flow(self._quick_fav_pill,self._quick_tagged_pill,self._quick_portrait_pill,self._quick_landscape_pill)
         # Active conditions show as removable chips under the search field.
         self.filter_chips=ChipRow('전체 이미지')
-        self.add_section(layout,'search','검색').add(self.search,self.scope,self.filter_chips,line(toggle,action('모두 해제',self.clear_browser_filters)),self.filter_panel)
+        self.add_section(layout,'search','검색').add(self.search,self.scope,self.quick_filter_row,self.filter_chips,line(toggle,action('모두 해제',self.clear_browser_filters)),self.filter_panel)
         self.collection_filter=QComboBox();self.refresh_collections()
         self.add_section(layout,'collections','컬렉션').add(self.collection_filter,line(action('컬렉션 만들기',self.new_collection),action('관리',self.collection_menu)))
         self.saved_search=QComboBox();self.saved_search.addItem('저장된 검색 선택',None);self.refresh_saved_searches()
@@ -238,6 +252,11 @@ class WorkspaceMixin:
         if self.date_filters:chips.append((('생성일' if self.date_filters.get('date_kind')=='generated' else '수정일')+' '+('미상' if self.date_filters.get('date_unknown') else self.date_filters.get('date_from','')+' ~ '+self.date_filters.get('date_to','')),self.clear_date_filter))
         if self.library.transient_paths is not None:chips.append((f'발견 결과 {len(self.library.transient_paths)}개 안에서 검색',self.clear_transient_scope))
         self.filter_chips.set_chips(chips)
+        if hasattr(self,'_quick_fav_pill'):
+            self._quick_fav_pill.setChecked(self.favorite_filter.isChecked())
+            self._quick_tagged_pill.setChecked(self.tagged_filter.currentData()=='yes')
+            self._quick_portrait_pill.setChecked(self.aspect_filter.currentData()=='portrait')
+            self._quick_landscape_pill.setChecked(self.aspect_filter.currentData()=='landscape')
 
     def clear_date_filter(self):
         self.date_filters={};self.apply_browser_filters()
@@ -412,6 +431,9 @@ class WorkspaceMixin:
         mode=self.workspace_mode.currentData();self.active_workspace=mode;browsing=mode=='browse'
         self.main_splitter.setVisible(mode!='disk');self.disk_browser.setVisible(mode=='disk');self.disk_browser.set_active(mode=='disk')
         self.workspace_to_main(mode)
+        if hasattr(self,'floating_batch_bar'):
+            sel_cnt=len(self.library.selectionModel().selectedIndexes()) if hasattr(self,'library') else 0
+            self.floating_batch_bar.sync_selection(sel_cnt,visible_mode=(mode=='browse'))
         if mode=='disk':
             self.library.large.pause()
             if self.library.small:self.library.small.pause()
@@ -477,6 +499,8 @@ class WorkspaceMixin:
                 self.compare_button.setToolTip('A: '+str(self.compare_path))
             else:
                 self.compare_button.setToolTip('2장 다중 선택 즉시 비교 또는 A 고정 후 비교')
+        if hasattr(self,'floating_batch_bar'):
+            self.floating_batch_bar.sync_selection(selected_count,visible_mode=(getattr(self,'active_workspace',None)=='browse'))
         count_text=f'{self.library.proxy.rowCount()} / {self.library.count()}개'+(' · 검색 중' if self.library.search_pending else '')
         if self.browser_count.text()!=count_text:self.browser_count.setText(count_text)
         autosave_active=self.autosave.isActive()

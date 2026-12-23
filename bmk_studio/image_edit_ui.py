@@ -77,21 +77,22 @@ class ImageEditMixin:
                     badge.setText('원본 보는 중 · 작업본으로')
                     badge.setToolTip('현재 원본을 보고 있습니다. 클릭하면 작업본 보기로 돌아갑니다.')
                     badge.setStyleSheet(
-                        f"QPushButton {{ background:{t['accent']}; color:{t['on_accent']}; border:none; border-radius:10px; padding:2px 10px; font-weight:600; }}"
+                        f"QPushButton {{ background:{t['accent']}; color:{t['on_accent']}; border:1px solid {t['accent']}; border-radius:11px; padding:2px 10px; font-size:11px; font-weight:700; }}"
                         f"QPushButton:hover {{ background:{t['accent_hover']}; }}"
                     )
                 elif self.operations:
                     badge.setText(f'작업본 · 편집 {len(self.operations)}건')
                     badge.setToolTip('현재 작업본을 보고 있습니다. 클릭하면 원본 보기로 전환합니다.')
                     badge.setStyleSheet(
-                        f"QPushButton {{ background:{t['surface2']}; color:{t['fg']}; border:1px solid {t['border']}; border-radius:10px; padding:2px 10px; }}"
+                        f"QPushButton {{ background:{t.get('accent_bg', t['surface2'])}; color:{t.get('accent_fg', t['fg'])}; border:1px solid {t.get('accent_border', t['border'])}; border-radius:11px; padding:2px 10px; font-size:11px; font-weight:700; }}"
                         f"QPushButton:hover {{ border-color:{t['accent']}; }}"
                     )
                 else:
                     badge.setText('작업본 (원본과 동일)')
                     badge.setToolTip('편집 전 상태입니다. 클릭하면 원본 보기로 전환합니다.')
                     badge.setStyleSheet(
-                        f"QPushButton {{ background:{t['surface2']}; color:{t['muted']}; border:1px solid {t['border']}; border-radius:10px; padding:2px 10px; }}"
+                        f"QPushButton {{ background:{t['surface2']}; color:{t['muted']}; border:1px solid {t['border']}; border-radius:11px; padding:2px 10px; font-size:11px; font-weight:600; }}"
+                        f"QPushButton:hover {{ color:{t['fg']}; border-color:{t.get('border_strong', t['border'])}; }}"
                     )
                 badge.show()
         if hasattr(self,'undo_button'):
@@ -313,11 +314,12 @@ class ImageEditMixin:
         # 실시간 미리보기 영역(원본 vs 변환 결과)
         preview_row=QHBoxLayout();preview_row.setSpacing(8)
         def _make_preview_box(title):
+            t=tokens()
             box=QWidget();bl=QVBoxLayout(box);bl.setContentsMargins(0,0,0,0);bl.setSpacing(4)
             bl.addWidget(QLabel(title))
             lbl=QLabel('미리보기 준비 중…');lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lbl.setMinimumSize(180,120);lbl.setMaximumHeight(165)
-            lbl.setStyleSheet('QLabel { background:#181a1f; color:#9aa4b2; border:1px solid #3a404c; border-radius:6px; }')
+            lbl.setStyleSheet(f"QLabel {{ background:{t.get('well', t['bg'])}; color:{t['muted']}; border:1px solid {t['border']}; border-radius:8px; }}")
             bl.addWidget(lbl,1)
             return box,lbl
         before_box,before_lbl=_make_preview_box('현재 표시본')

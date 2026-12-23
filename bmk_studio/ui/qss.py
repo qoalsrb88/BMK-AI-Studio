@@ -131,6 +131,82 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         border: 1px solid {accent_border};
         border-radius: 10px;
     }}
+    QDialog#commandPalette {{
+        background: {surface};
+        border: 1px solid {accent_border};
+    }}
+    QLineEdit#paletteSearch {{
+        background: {well};
+        border: 1px solid {accent_border};
+        border-radius: 8px;
+        padding: 8px 11px;
+        font-size: 14px;
+    }}
+    QListWidget#paletteList {{
+        background: {well};
+        border: 1px solid {border};
+        border-radius: 8px;
+        padding: 4px;
+    }}
+    QListWidget#paletteList::item {{
+        padding: 7px 10px;
+        border-radius: 6px;
+        margin: 1px 0;
+    }}
+    QListWidget#paletteList::item:selected {{
+        background: {accent_bg};
+        color: {fg};
+        border: 1px solid {accent_border};
+    }}
+    QFrame#floatingBatchBar {{
+        background: {surface};
+        border: 1px solid {accent_border};
+        border-radius: 14px;
+    }}
+    QFrame#floatingBatchBar QPushButton {{
+        padding: 4px 10px;
+        min-height: 18px;
+        font-size: 12px;
+        border-radius: 8px;
+    }}
+    QPushButton[breadcrumb="true"] {{
+        background: transparent;
+        color: {muted};
+        border: 1px solid transparent;
+        border-radius: 9px;
+        padding: 2px 8px;
+        min-height: 18px;
+        font-size: 12px;
+        font-weight: 600;
+    }}
+    QPushButton[breadcrumb="true"]:hover {{
+        background: {surface2};
+        color: {fg};
+        border-color: {border};
+    }}
+    QPushButton[breadcrumb="current"] {{
+        background: {accent_bg};
+        color: {accent_fg};
+        border: 1px solid {accent_border};
+        border-radius: 9px;
+        padding: 2px 9px;
+        min-height: 18px;
+        font-size: 12px;
+        font-weight: 700;
+    }}
+    QPushButton[breadcrumb="current"]:hover {{
+        border-color: {accent};
+    }}
+    QListWidget[dropTarget="true"] {{
+        background: {well};
+        border: 1px dashed {border_strong};
+        border-radius: 8px;
+        padding: 4px;
+    }}
+    QListWidget[dropTarget="true"][dropActive="true"] {{
+        background: {accent_bg};
+        border: 2px dashed {accent};
+    }}
 
     /* === 타이포그래피 라벨 === */
     QLabel {{ background: transparent; }}

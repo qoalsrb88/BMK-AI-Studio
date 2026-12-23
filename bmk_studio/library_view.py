@@ -207,7 +207,11 @@ class LibraryView(QListView):
         self.remove_button=QPushButton('×',self.viewport());self.remove_button.setFixedSize(26,26)
         self.remove_button.setAccessibleName('이 이미지를 목록에서 제거')
         self.remove_button.setToolTip('목록에서만 제거 · 원본 파일은 유지됩니다')
-        self.remove_button.setStyleSheet('QPushButton { padding:0; font-size:22px; background:#303030; color:white; border:1px solid #888; border-radius:4px; } QPushButton:hover { background:#a4262c; }')
+        self.remove_button.setStyleSheet(
+            'QPushButton { padding:0; font-size:17px; font-weight:700; background:rgba(15,23,42,0.82); color:#f8fafc; '
+            'border:1px solid rgba(148,163,184,0.45); border-radius:13px; } '
+            'QPushButton:hover { background:#dc2626; border-color:#f87171; }'
+        )
         self.remove_button.hide();self.hover_path=None
         self.remove_button.clicked.connect(self.remove_hovered)
         self.verticalScrollBar().valueChanged.connect(self.hide_remove)
@@ -241,6 +245,9 @@ class LibraryView(QListView):
         self.hide_remove();super().leaveEvent(event)
     def resizeEvent(self,event):
         self.hide_remove();super().resizeEvent(event)
+        bar=getattr(self,'floating_batch_bar',None)
+        if bar is not None and bar.isVisible():
+            bar.reposition()
     def wheelEvent(self,event):
         # Ctrl+wheel resizes gallery thumbnails like the file browser; the large-preview strip keeps its fixed size.
         if event.modifiers()&Qt.KeyboardModifier.ControlModifier and self.owner and getattr(self.owner,'active_workspace',None)=='browse':
@@ -256,6 +263,8 @@ class LibraryView(QListView):
         # The keypad Del arrives with KeypadModifier; only user-held modifiers disable removal.
         mods=event.modifiers()&~Qt.KeyboardModifier.KeypadModifier
         if self.hasFocus() and mods==Qt.KeyboardModifier.NoModifier:
+            if event.key()==Qt.Key.Key_Space and self.owner and hasattr(self.owner,'toggle_quick_look'):
+                self.owner.toggle_quick_look();event.accept();return
             if event.key()==Qt.Key.Key_Delete:
                 self.removeSelectionRequested.emit();event.accept();return
             if self.owner and Qt.Key.Key_0<=event.key()<=Qt.Key.Key_5 and self.selectionModel().hasSelection():

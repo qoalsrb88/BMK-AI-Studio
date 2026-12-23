@@ -182,10 +182,10 @@ class NoteFindReplaceBar(QFrame):
         self._on_status = on_status
         self._last_batch_undo = []
         self._replacing_batch = False
-        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setProperty('card', 'accent')
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(6, 4, 6, 4)
-        outer.setSpacing(4)
+        outer.setContentsMargins(8, 6, 8, 6)
+        outer.setSpacing(5)
 
         row1 = QHBoxLayout()
         row1.setContentsMargins(0, 0, 0, 0)

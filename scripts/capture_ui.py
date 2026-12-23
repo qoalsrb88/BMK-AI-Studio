@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUT_ROOT = ROOT / '.local' / 'ui-captures'
-ALL_SCREENS = ('explorer', 'library', 'work', 'tagging', 'edit', 'notes', 'settings', 'settings_vlm')
+ALL_SCREENS = ('explorer', 'library', 'library_batch', 'work', 'tagging', 'edit', 'notes', 'settings', 'settings_vlm', 'palette')
 
 
 def create_synthetic_images(folder: Path) -> list[Path]:
@@ -293,9 +293,51 @@ def run_worker(args: argparse.Namespace) -> int:
                             elif screen == 'library':
                                 win.main_tabs.setCurrentIndex(1)
                                 win.image_view_modes.setCurrentIndex(0)
+                                win.library.clearSelection()
                                 pump(app, 0.2)
                                 pix = win.grab()
                                 pix.save(str(dest))
+                            elif screen == 'library_batch':
+                                from PySide6.QtCore import QItemSelectionModel
+                                win.main_tabs.setCurrentIndex(1)
+                                win.image_view_modes.setCurrentIndex(0)
+                                sel = win.library.selectionModel()
+                                sel.clear()
+                                for row_idx in range(min(2, win.library.proxy.rowCount())):
+                                    sel.select(win.library.proxy.index(row_idx, 0), QItemSelectionModel.SelectionFlag.Select)
+                                pump(app, 0.2)
+                                pix = win.grab()
+                                pix.save(str(dest))
+                                sel.clear()
+                            elif screen == 'palette':
+                                win.main_tabs.setCurrentIndex(1)
+                                win.image_view_modes.setCurrentIndex(0)
+                                captured = {}
+
+                                def capture_palette(dlg):
+                                    dlg.show()
+                                    dlg.search_input.setText('테마')
+                                    pump(app, 0.12)
+                                    p = dlg.grab()
+                                    p.save(str(dest))
+                                    captured['dialog_size'] = [dlg.width(), dlg.height()]
+                                    captured['pixel_size'] = [p.width(), p.height()]
+                                    dlg.reject()
+                                    return QDialog.DialogCode.Rejected
+
+                                with patch.object(QDialog, 'exec', capture_palette):
+                                    win.open_command_palette()
+                                records.append({
+                                    'file': filename,
+                                    'scale': args.scale,
+                                    'theme': theme,
+                                    'screen': screen,
+                                    'requested_window': [width, height],
+                                    'actual_window': captured.get('dialog_size', [0, 0]),
+                                    'pixel_size': captured.get('pixel_size', [0, 0]),
+                                    'min_size_clamped': False,
+                                })
+                                continue
                             elif screen == 'work':
                                 win.main_tabs.setCurrentIndex(1)
                                 win.image_view_modes.setCurrentIndex(1)

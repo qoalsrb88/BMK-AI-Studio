@@ -14,7 +14,7 @@ class MainTabsMixin:
         self.main_tabs.setCurrentIndex(1);self.header_layout.insertWidget(1,self.main_tabs)
         self.notes_page=QSplitter();self.notes_page.addWidget(self.note_browser);self.note_editor_host=QWidget();self.note_editor_layout=QVBoxLayout(self.note_editor_host);self.note_editor_scroll=QScrollArea();self.note_editor_scroll.setWidgetResizable(True);self.note_editor_scroll.setWidget(self.note_editor_host);self.notes_page.addWidget(self.note_editor_scroll);self.notes_page.setSizes([300,1000]);self.notes_page.hide();outer.addWidget(self.notes_page,1)
         self.open_saved_note=action('저장한 노트 열기',self.open_transferred_note);self.open_saved_note.setProperty('primary',True)
-        self.saved_note_banner=QFrame();banner_layout=QHBoxLayout(self.saved_note_banner);banner_layout.setContentsMargins(8,4,8,4);banner_layout.setSpacing(8)
+        self.saved_note_banner=QFrame();self.saved_note_banner.setProperty('card','accent');banner_layout=QHBoxLayout(self.saved_note_banner);banner_layout.setContentsMargins(10,6,8,6);banner_layout.setSpacing(8)
         self.saved_note_label=caption('노트에 저장했습니다. 현재 이미지 작업은 유지됩니다.');self.saved_note_close=action('',self.dismiss_saved_note)
         decorate(self.saved_note_close,'close');ghost(self.saved_note_close);self.saved_note_close.setFixedSize(CONTROL,CONTROL);self.saved_note_close.setToolTip('닫기');self.saved_note_close.setAccessibleName('저장 알림 닫기')
         banner_layout.addWidget(self.saved_note_label,1);banner_layout.addWidget(self.open_saved_note);banner_layout.addWidget(self.saved_note_close)

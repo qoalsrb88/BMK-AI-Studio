@@ -3,8 +3,9 @@ from pathlib import Path
 import os
 from PySide6.QtCore import Qt,QSize,QDir,QModelIndex,QStandardPaths,QEvent
 from PySide6.QtGui import QIcon,QKeySequence,QShortcut
-from PySide6.QtWidgets import (QListView,QStyledItemDelegate,QStyleOptionViewItem,QStyle,QWidget,QVBoxLayout,QLabel,QTreeView,QFileSystemModel,QAbstractItemView,QListWidget,QListWidgetItem,QToolTip)
+from PySide6.QtWidgets import (QListView,QStyledItemDelegate,QStyleOptionViewItem,QStyle,QWidget,QVBoxLayout,QLabel,QTreeView,QFileSystemModel,QAbstractItemView,QListWidget,QListWidgetItem,QToolTip,QSizePolicy)
 from .appearance import caption,icon as line_icon,pixmap,tokens
+from .ui.widgets import CardFrame
 from .hints import paint_hint
 from .cards import paint_card
 from . import shell_actions
@@ -70,10 +71,14 @@ class TreeDelegate(QStyledItemDelegate):
 
 class NavigationPane(QWidget):
     def __init__(self,panel):
-        super().__init__();self.panel=panel;self.setMinimumWidth(150);layout=QVBoxLayout(self);layout.setContentsMargins(0,0,4,0)
-        layout.addWidget(caption('빠른 이동 / 즐겨찾기','section'));self.quick=QListWidget();self.quick.setMaximumHeight(185);layout.addWidget(self.quick)
+        super().__init__();self.panel=panel;self.setMinimumWidth(150);layout=QVBoxLayout(self);layout.setContentsMargins(0,0,4,0);layout.setSpacing(8)
+        quick_card=CardFrame(variant='default',margins=(8,8,8,8),spacing=6)
+        quick_card.add(caption('빠른 이동 / 즐겨찾기','cardTitle'));self.quick=QListWidget();self.quick.setMaximumHeight(175);quick_card.add(self.quick)
+        layout.addWidget(quick_card)
         self.quick.itemClicked.connect(lambda item:panel.navigate(item.data(Qt.ItemDataRole.UserRole)))
-        layout.addWidget(caption('내 PC · 폴더','section'));self.tree=QTreeView();layout.addWidget(self.tree,1)
+        tree_card=CardFrame(variant='default',margins=(8,8,8,8),spacing=6);tree_card.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Expanding)
+        tree_card.add(caption('내 PC · 폴더','cardTitle'));self.tree=QTreeView();tree_card.body_layout.addWidget(self.tree,1)
+        layout.addWidget(tree_card,1)
         self.fs=QFileSystemModel(self);self.fs.setReadOnly(True);self.fs.setOption(QFileSystemModel.Option.DontUseCustomDirectoryIcons,True);self.fs.setFilter(QDir.Filter.AllDirs|QDir.Filter.NoDotAndDotDot|QDir.Filter.Drives);self.fs.setRootPath('')
         self.tree.setModel(self.fs);self.tree.setItemDelegate(TreeDelegate(self.tree));self.tree.setHeaderHidden(True);self.tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers);self.tree.setDragEnabled(False);self.tree.setAcceptDrops(False);self.tree.setUniformRowHeights(True);self.tree.setIndentation(14);self.tree.setColumnWidth(0,320);self.tree.setExpandsOnDoubleClick(True)
         for column in (1,2,3):self.tree.hideColumn(column)

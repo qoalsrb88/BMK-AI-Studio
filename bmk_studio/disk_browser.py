@@ -9,6 +9,7 @@ from .core import EXTENSIONS,load_image,inspect_image,json_text,file_stamp
 from .metadata import format_key_params_summary
 from .workspace import line,action,bar
 from .appearance import CANVAS,caption,ElidedLabel,decorate,ghost
+from .ui.widgets import CardFrame
 from .prompt_highlight import PromptEdit
 from .cards import caption_height
 from .explorer_navigation import ExplorerView,NavigationPane
@@ -130,13 +131,11 @@ class BreadcrumbBar(QWidget):
                 continue
             shown=label if len(label)<=24 else label[:21]+'…'
             btn=QPushButton(shown)
-            ghost(btn)
-            btn.setFlat(True)
+            is_last=(idx==len(display)-1)
+            btn.setProperty('breadcrumb','current' if is_last else 'true')
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setToolTip(full_path)
             btn.setProperty('full_path',full_path)
-            if idx==len(display)-1:
-                font=btn.font();font.setBold(True);btn.setFont(font)
             btn.clicked.connect(lambda _checked=False,target=full_path:self.navigateRequested.emit(target))
             self._layout.addWidget(btn)
             self._buttons.append(btn)
@@ -320,10 +319,10 @@ class DiskBrowser(QWidget):
         self.model=DiskModel(self);self.proxy=DiskProxy(self);self.proxy.setSourceModel(self.model);self.view.setModel(self.proxy);self.navigation=NavigationPane(self);self.split.addWidget(self.navigation);self.split.addWidget(self.view)
         side=QWidget();right=QVBoxLayout(side);right.setContentsMargins(0,0,0,0);self.side_layout=right
         self.right_split=QSplitter(Qt.Orientation.Vertical)
-        top_pane=QWidget();top_l=QVBoxLayout(top_pane);top_l.setContentsMargins(0,0,0,0)
+        top_pane=CardFrame(variant='default',margins=(8,8,8,8),spacing=6);top_pane.setSizePolicy(top_pane.sizePolicy().horizontalPolicy(),self.sizePolicy().verticalPolicy());top_l=top_pane.body_layout
         self.label=ElidedLabel('원본 미리보기','field',lines=2);top_l.addWidget(self.label)  # name and size, then the path shortened in the middle
         self.viewer=viewer_class();self.viewer.placeholder='이미지를 선택하면 원본을 여기에서 미리 봅니다.';self.viewer.display(None);top_l.addWidget(self.viewer,1);top_l.addWidget(line(action('화면 맞춤',self.viewer.fit),action('100%',self.viewer.actual_size)))
-        bottom_pane=QWidget();bot_l=QVBoxLayout(bottom_pane);bot_l.setContentsMargins(0,4,0,0)
+        bottom_pane=CardFrame(variant='default',margins=(8,8,8,8),spacing=6);bottom_pane.setSizePolicy(bottom_pane.sizePolicy().horizontalPolicy(),self.sizePolicy().verticalPolicy());bot_l=bottom_pane.body_layout
         self.meta_summary=ElidedLabel('',role='muted')
         self.meta_copy_button=ghost(action('요약 복사',lambda:self.owner.copy_text(self.meta_summary.full)))
         self.meta_copy_button.setEnabled(False)
@@ -333,7 +332,7 @@ class DiskBrowser(QWidget):
         self.info_tabs=QTabWidget();bot_l.addWidget(self.info_tabs,1)
         self.positive=PromptEdit();self.negative=PromptEdit();self.metadata=QPlainTextEdit()
         for title,editor in [('프롬프트',self.positive),('네거티브',self.negative),('전체 정보',self.metadata)]:
-            editor.setReadOnly(True);editor.setPlaceholderText('원본에 기록된 '+title+'가 없습니다.');page=QWidget();form=QVBoxLayout(page);form.setContentsMargins(0,8,0,0);form.addWidget(owner.prompt_header(title,editor));form.addWidget(editor);self.info_tabs.addTab(page,title)
+            editor.setReadOnly(True);editor.setProperty('well',True);editor.setPlaceholderText('원본에 기록된 '+title+'가 없습니다.');page=QWidget();form=QVBoxLayout(page);form.setContentsMargins(0,6,0,0);form.addWidget(owner.prompt_header(title,editor));form.addWidget(editor);self.info_tabs.addTab(page,title)
         self.right_split.addWidget(top_pane);self.right_split.addWidget(bottom_pane)
         rsizes=self.state.get('right_split',[420,280])
         if not isinstance(rsizes,list) or len(rsizes)!=2:rsizes=[420,280]
@@ -469,7 +468,7 @@ class DiskBrowser(QWidget):
     def set_active(self,on):
         self.active=on
         if on:
-            self.viewer.set_interpolation(self.owner.viewer.interpolation);self.viewer.overscroll=self.owner.viewer.overscroll;self.viewer.setBackgroundBrush(QColor(CANVAS))
+            self.viewer.set_interpolation(self.owner.viewer.interpolation);self.viewer.overscroll=self.owner.viewer.overscroll;self.viewer.setBackgroundBrush(self.owner.viewer.backgroundBrush())
             if not self.folder and self.state.get('folder'):self.navigate(self.state['folder'])
             elif self.folder and not self.model.rows:self.navigate(self.folder,refresh=True)
             elif self.preview_path and self.viewer.pixmap_item is None:self.preview_timer.start()

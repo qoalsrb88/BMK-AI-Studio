@@ -11,6 +11,7 @@ COMMENT = re.compile(r'^\s*//.*$')
 NAI_WEIGHT = re.compile(r'(?<![\w.])-?\d+(?:\.\d+)?::|::')
 # A1111 style "(tag:1.2)" weights: colour the ":1.2" part.
 A1111_WEIGHT = re.compile(r':\s*-?\d+(?:\.\d+)?(?=\s*[)\]])')
+LORA_TAG = re.compile(r'<lora:[^>\r\n]+>', re.IGNORECASE)
 EMPHASIS = re.compile(r'[{}\[\]()]')
 
 _A1111_WRAPPED = re.compile(r'^\((.+):\s*(-?\d+(?:\.\d+)?)\)$', re.DOTALL)
@@ -322,14 +323,36 @@ class PromptHighlighter(QSyntaxHighlighter):
 
     def highlightBlock(self, text):
         t = tokens()
+        is_dark = bool(t.get('is_dark', False))
         if COMMENT.match(text):
-            comment = QTextCharFormat(); comment.setForeground(QColor(t['muted'])); comment.setFontItalic(True)
-            self.setFormat(0, len(text), comment); return
-        weight = QTextCharFormat(); weight.setForeground(QColor(t['accent'])); weight.setFontWeight(QFont.Weight.Bold)
-        for match in NAI_WEIGHT.finditer(text): self.setFormat(match.start(), match.end() - match.start(), weight)
-        for match in A1111_WEIGHT.finditer(text): self.setFormat(match.start(), match.end() - match.start(), weight)
-        marks = QTextCharFormat(); marks.setForeground(QColor(t['muted']))
-        for match in EMPHASIS.finditer(text): self.setFormat(match.start(), 1, marks)
+            comment = QTextCharFormat()
+            comment.setForeground(QColor('#7f92ad' if is_dark else '#64748b'))
+            comment.setFontItalic(True)
+            self.setFormat(0, len(text), comment)
+            return
+        # 3종 테마(Midnight Slate / Graphite / Crisp Light) well 배경 대비 WCAG AA+ 구문 색상
+        marks = QTextCharFormat()
+        marks.setForeground(QColor('#fbbf24' if is_dark else '#b45309'))
+        for match in EMPHASIS.finditer(text):
+            self.setFormat(match.start(), 1, marks)
+
+        nai_fmt = QTextCharFormat()
+        nai_fmt.setForeground(QColor('#60a5fa' if is_dark else '#1d4ed8'))
+        nai_fmt.setFontWeight(QFont.Weight.Bold)
+        for match in NAI_WEIGHT.finditer(text):
+            self.setFormat(match.start(), match.end() - match.start(), nai_fmt)
+
+        a1111_fmt = QTextCharFormat()
+        a1111_fmt.setForeground(QColor('#c084fc' if is_dark else '#6d28d9'))
+        a1111_fmt.setFontWeight(QFont.Weight.Bold)
+        for match in A1111_WEIGHT.finditer(text):
+            self.setFormat(match.start(), match.end() - match.start(), a1111_fmt)
+
+        lora_fmt = QTextCharFormat()
+        lora_fmt.setForeground(QColor('#34d399' if is_dark else '#047857'))
+        lora_fmt.setFontWeight(QFont.Weight.Bold)
+        for match in LORA_TAG.finditer(text):
+            self.setFormat(match.start(), match.end() - match.start(), lora_fmt)
 
 
 def attach(document):
@@ -361,7 +384,9 @@ def _py_offset_to_utf16(text: str, py_pos: int) -> int:
 class PromptEdit(QPlainTextEdit):
     """QPlainTextEdit whose current document is always highlighted, including swapped-in documents."""
     def __init__(self, *args):
-        super().__init__(*args); attach(self.document())
+        super().__init__(*args)
+        self.setProperty('well', True)
+        attach(self.document())
 
     def setDocument(self, document):
         super().setDocument(document); attach(document)
