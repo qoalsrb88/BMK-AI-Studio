@@ -57,6 +57,7 @@ from bmk_studio.vlm import (
     searchable_vlm_text,
     test_vlm_connection,
     validate_vlm_api_key_format,
+    vlm_url_origin,
 )
 from bmk_studio.vlm_batch import VlmSingleJob
 from bmk_studio.vlm_secrets import load_vlm_secrets, sanitize_error_snippet, save_vlm_secrets, secrets_path
@@ -681,35 +682,42 @@ class VlmPersistenceSearchAndMaintenanceTests(unittest.TestCase):
 
     def test_parse_prompt_tags_and_source_ai_compare(self):
         prompt = (
-            '1.2::1girl, score_9::, {{silver hair, solo}}, {{{{{masterpiece}}}}}, '
+            '1.2::1girl::0.8::solo::, 1.2::score 9::, {[blue_ribbon], silver hair}, {{{{{masterpiece}}}}}, '
             '(white shirt, pleated skirt:1.15), hatsune miku \\(append\\), '
-            'artist:wlop, @naga_u, ^_^, <o>_<o>, ._., @_@, ;), '
+            'artist:wlop, @naga_u, ^_^, <o>_<o>, ._., @_@, ;), >_>, <_>, <_>, T_T, >:), '
             'artoria pendragon (alter swimsuit rider) (fate), '
-            '<lora:test:0.8>, // ignored comment\n'
+            'best quality <lora:a:0.8> <lora:b:0.6>, // ignored comment\n'
         )
         src = parse_prompt_tags(prompt)
         names = [t.name for t in src]
-        self.assertIn('1girl', names)
-        self.assertIn('score_9', names)
-        self.assertIn('silver_hair', names)
-        self.assertIn('solo', names)
-        self.assertIn('masterpiece', names)
-        self.assertIn('white_shirt', names)
-        self.assertIn('pleated_skirt', names)
-        self.assertIn('hatsune_miku_(append)', names)
-        self.assertIn('wlop', names)
-        self.assertIn('naga_u', names)
-        self.assertIn('^_^', names)
-        self.assertIn('<o>_<o>', names)
-        self.assertIn('._.', names)
-        self.assertIn('@_@', names)
-        self.assertIn(';)', names)
-        self.assertIn('artoria_pendragon_(alter_swimsuit_rider)_(fate)', names)
-        self.assertNotIn('<lora:test:0.8>', names)
+        for expected in (
+            '1girl', 'solo', 'score_9', 'blue_ribbon', 'silver_hair', 'masterpiece',
+            'white_shirt', 'pleated_skirt', 'hatsune_miku_(append)', 'wlop', 'naga_u',
+            '^_^', '<o>_<o>', '._.', '@_@', ';)', '>_>', 'T_T', '>:)',
+            'artoria_pendragon_(alter_swimsuit_rider)_(fate)', 'best_quality',
+        ):
+            self.assertIn(expected, names)
+        self.assertFalse(any('lora:' in n for n in names))
         self.assertFalse(any('ignored' in n for n in names))
-        # NAI/로컬 문법에서 artist 카테고리 접두사 보존, Anima는 @ 변환
+        # NAI/로컬 문법에서 artist 카테고리 접두사 보존, Anima는 @ 변환, 이모티콘 밑줄 보존
         self.assertEqual(format_single_tag('wlop', 'artist', 'nai', True), 'artist:wlop')
         self.assertEqual(format_single_tag('wlop', 'artist', 'anima', True), '@wlop')
+        self.assertEqual(format_single_tag('>_>', 'general', 'nai', True), '>_>')
+        self.assertEqual(format_single_tag('T_T', 'general', 'nai', True), 'T_T')
+        self.assertEqual(format_single_tag('>:)', 'general', 'nai', True), '>:)')
+        # 타 계정 미복호화 키 보호: https -> http 스킴 다운그레이드 및 포트 변경 구분
+        self.assertNotEqual(
+            vlm_url_origin('https://api.example.com/v1'),
+            vlm_url_origin('http://api.example.com/v1'),
+        )
+        self.assertEqual(
+            vlm_url_origin('https://api.example.com:443/v1'),
+            vlm_url_origin('https://api.example.com/v1'),
+        )
+        self.assertNotEqual(
+            vlm_url_origin('https://api.example.com:8443/v1'),
+            vlm_url_origin('https://api.example.com/v1'),
+        )
 
         ai = [
             TagItem('1girl', 'general', 0.99),

@@ -161,7 +161,13 @@ KAOMOJI_TAGS = frozenset({
     '0_0', '(o)_(o)', '+_+', '+_-', '._.', '<o>_<o>', '<|>_<|>',
     '=_=', '>_<', '3_3', '6_9', '>_o', '@_@', '^_^',
     'o_o', 'u_u', 'x_x', '|_|', '||_||',
+    '>_>', '<_<', 'T_T', 't_t', 'o_O', 'O_o',
+    ';)', ':)', ':(', ':d', ':D', ':3', ';d', ';D', '=d', '=D', 'xd', 'xD', 'XD', '>:)',
 })
+
+
+def _is_emoticon_tag(text: str) -> bool:
+    return text in KAOMOJI_TAGS or text.lower() in KAOMOJI_TAGS
 
 _UNESCAPED_PAREN_RE = re.compile(r'(?<!\\)([()])')
 _WS_RE = re.compile(r'\s+')
@@ -253,7 +259,7 @@ def merge_tag_format_settings(raw: Optional[Mapping]) -> dict:
 
 def normalize_tag_name(raw: str) -> str:
     trimmed = _WS_RE.sub('_', str(raw or '').strip())
-    if trimmed in KAOMOJI_TAGS:
+    if _is_emoticon_tag(trimmed):
         return trimmed
     return trimmed.lower()
 
@@ -285,7 +291,7 @@ def format_single_tag(
     replace_underscores: bool = True,
 ) -> str:
     out = str(name or '').strip()
-    if replace_underscores and out not in KAOMOJI_TAGS:
+    if replace_underscores and not _is_emoticon_tag(out):
         out = out.replace('_', ' ')
     if syntax_mode == 'anima':
         if out.startswith('artist:'):
@@ -967,29 +973,22 @@ def build_combined_copy_text(
 
 
 _NAI_WEIGHT_WRAP_RE = re.compile(r'^-?\d+(?:\.\d+)?::(.+?)\s*::\s*$')
-_NAI_OPEN_WEIGHT_RE = re.compile(r'(?<![\w])-?\d+(?:\.\d+)?::')
+_NAI_PAIRED_BLOCK_RE = re.compile(r'(?:^|(?<=[\s,;:{\[\(]))-?\d+(?:\.\d+)?::(.*?)::')
+_NAI_LEADING_WEIGHT_RE = re.compile(r'(?:^|(?<=,))\s*-?\d+(?:\.\d+)?::')
 _SD_WEIGHT_WRAP_RE = re.compile(r'^\((.+):\s*-?\d+(?:\.\d+)?\s*\)$')
 _UNESCAPE_PAREN_RE = re.compile(r'\\([()\[\]{}])')
-_LORA_SYNTAX_RE = re.compile(r'^<(?:lora|lyco|hypernet|embedding):[^>]+>$', re.I)
-_COMMON_EMOTICON_TAGS = KAOMOJI_TAGS | frozenset({
-    ';)', ':)', ':(', ':d', ':3', ';d', '=d', 'xd', 'o_o', 't_t', 'u_u',
-    ';D', ':D', '=D', 'XD', 'xD', 'o_O', 'O_o', 'T_T', '>_>', '<_<',
-})
-
-
-def _is_emoticon_tag(text: str) -> bool:
-    return text in _COMMON_EMOTICON_TAGS or text.lower() in _COMMON_EMOTICON_TAGS
+_LORA_INLINE_RE = re.compile(r'<(?:lora|lyco|hypernet|embedding):[^<>]+>', re.I)
 
 
 def _strip_prompt_tag_weight(raw: str) -> str:
-    """NAI/A1111/ComfyUI 가중치 래퍼를 벗겨 비교 가능한 순수 태그 문자열로 정리합니다."""
+    """NAI/A1111/ComfyUI 가중치 래퍼(혼합 중첩·멀티태그 불균형 조각 포함)를 정리합니다."""
     s = raw.strip()
     if not s:
         return ''
     if _is_emoticon_tag(s):
         return s
 
-    # 중첩 가중치(예: {{{{{masterpiece}}}}}, 1.2::((tag:1.1)) ::)를 변화가 없을 때까지 정리
+    # 균형 래퍼({{{a}}}, (a:1.2))와 멀티태그 불균형 조각({[blue eyes], long hair})을 변화가 없을 때까지 반복 정리
     while True:
         prev = s
         if _is_emoticon_tag(s):
@@ -1008,7 +1007,6 @@ def _strip_prompt_tag_weight(raw: str) -> str:
                 s = inner
                 continue
         if len(s) >= 2 and s[0] == '(' and s[-1] == ')':
-            # 전체를 감싸는 단일 가중치 괄호만 제거 (내부 균형 검사로 'a (b)' 오탐 방지)
             depth = 0
             wraps_whole = True
             for idx, ch in enumerate(s):
@@ -1022,11 +1020,8 @@ def _strip_prompt_tag_weight(raw: str) -> str:
             if wraps_whole and depth == 0:
                 s = s[1:-1].strip()
                 continue
-        if s == prev:
-            break
 
-    # 쉼표로 나뉜 멀티태그 가중치 블록의 불균형 조각(예: '{{1girl', 'solo}}', '(white shirt', 'pleated skirt:1.2)') 정리
-    if not _is_emoticon_tag(s):
+        changed_unbalanced = False
         for open_ch, close_ch in (('{', '}'), ('[', ']')):
             open_c = s.count(open_ch) - s.count('\\' + open_ch)
             close_c = s.count(close_ch) - s.count('\\' + close_ch)
@@ -1034,25 +1029,33 @@ def _strip_prompt_tag_weight(raw: str) -> str:
                 strip_n = min(open_c - close_c, len(s) - len(s.lstrip(open_ch)))
                 if strip_n > 0:
                     s = s[strip_n:].lstrip()
+                    changed_unbalanced = True
             elif close_c > open_c and s.endswith(close_ch):
                 strip_n = min(close_c - open_c, len(s) - len(s.rstrip(close_ch)))
                 if strip_n > 0:
                     s = s[:-strip_n].rstrip()
-        if not _is_emoticon_tag(s):
+                    changed_unbalanced = True
+        if not changed_unbalanced and not _is_emoticon_tag(s):
             open_c = s.count('(') - s.count(r'\(')
             close_c = s.count(')') - s.count(r'\)')
             if open_c > close_c and s.startswith('('):
                 strip_n = min(open_c - close_c, len(s) - len(s.lstrip('(')))
                 if strip_n > 0:
                     s = s[strip_n:].lstrip()
+                    changed_unbalanced = True
             elif close_c > open_c:
                 m_tail = re.match(r'^(.+?):\s*-?\d+(?:\.\d+)?\s*\)+$', s)
                 if m_tail:
                     s = m_tail.group(1).strip()
+                    changed_unbalanced = True
                 elif s.endswith(')'):
                     strip_n = min(close_c - open_c, len(s) - len(s.rstrip(')')))
                     if strip_n > 0:
                         s = s[:-strip_n].rstrip()
+                        changed_unbalanced = True
+        if s == prev:
+            break
+
     s = _UNESCAPE_PAREN_RE.sub(r'\1', s)
     return s.strip()
 
@@ -1067,15 +1070,16 @@ def parse_prompt_tags(prompt_text: str) -> list[TagItem]:
         clean_line = line.split('//', 1)[0].strip()
         if not clean_line:
             continue
-        # NAI 다중 태그 가중치 블록 '1.2::a, b ::'의 앞/뒤 래퍼만 경계 안전하게 정리 ('score_9::'의 '9' 보존)
-        clean_line = _NAI_OPEN_WEIGHT_RE.sub('', clean_line)
-        clean_line = clean_line.replace('::', '')
+        # 1) LoRA/LyCORIS/Hypernet 인라인 구문을 쉼표로 치환해 연속 구문(<lora:a> <lora:b>) 및 태그 뒤 부착 구문 제거
+        clean_line = _LORA_INLINE_RE.sub(',', clean_line)
+        # 2) 짝을 이루는 NAI 가중치 블록(1.2::score 9::, 1.2::a::0.8::b::)을 경계 쉼표로 안전하게 풀기
+        clean_line = _NAI_PAIRED_BLOCK_RE.sub(lambda m: f',{m.group(1)},', clean_line)
+        # 3) 닫히지 않은 잔여 줄 시작/쉼표 뒤 NAI 여는 가중치 및 잔여 '::' 경계 정리
+        clean_line = _NAI_LEADING_WEIGHT_RE.sub('', clean_line)
+        clean_line = clean_line.replace('::', ',')
         for part in clean_line.split(','):
             cleaned = _strip_prompt_tag_weight(part)
             if not cleaned:
-                continue
-            # LoRA/LyCORIS/Hypernet 구문(<lora:...>)만 제외하고 정상 태그·카오모지는 그대로 보존
-            if _LORA_SYNTAX_RE.match(cleaned):
                 continue
             category = 'general'
             if not _is_emoticon_tag(cleaned):

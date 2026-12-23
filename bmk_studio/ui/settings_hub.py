@@ -45,6 +45,7 @@ from ..vlm import (
     merge_vlm_settings,
     normalize_vlm_base_url,
     validate_vlm_api_key_format,
+    vlm_url_origin,
 )
 from ..vlm_secrets import list_undecryptable_providers, load_vlm_secrets, save_vlm_secrets, secrets_path
 from ..workspace import bar
@@ -757,16 +758,13 @@ class SettingsHubDialog(QDialog):
                 'model': str(prof.get('model', '')).strip(),
             }
             if prov_id in self._undecryptable_providers and prov_id not in self._dirty_secret_providers:
-                from urllib.parse import urlsplit
                 orig_url = str((self._orig_vlm_settings.get('profiles') or {}).get(prov_id, {}).get('base_url', '')).strip()
-                orig_host = (urlsplit(orig_url).netloc or '').casefold()
-                new_host = (urlsplit(norm_url).netloc or '').casefold()
-                if new_host != orig_host:
+                if vlm_url_origin(norm_url) != vlm_url_origin(orig_url):
                     QMessageBox.warning(
                         self,
                         '다른 계정의 API 키 보호',
                         f"{VLM_PROVIDER_METAS[prov_id]['short_label']}에는 다른 Windows 계정으로 암호화된 API 키가 남아 있습니다.\n"
-                        '서버 주소를 변경하면 해당 키가 새 서버로 전송될 수 있으므로, 먼저 키를 삭제하거나 새 키를 입력한 뒤 저장하세요.',
+                        '서버 주소나 프로토콜(http/https)·포트를 변경하면 해당 키가 안전하지 않은 대상으로 전송될 수 있으므로, 먼저 키를 삭제하거나 새 키를 입력한 뒤 저장하세요.',
                     )
                     self.nav.setCurrentRow(TAB_KEYS.index('vlm'))
                     return False

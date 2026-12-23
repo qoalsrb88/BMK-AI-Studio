@@ -88,6 +88,7 @@ from .vlm import (
     merge_vlm_settings,
     normalize_vlm_base_url,
     validate_vlm_api_key_format,
+    vlm_url_origin,
 )
 from .vlm_secrets import list_undecryptable_providers, load_vlm_secrets, save_vlm_secrets, secrets_path
 from .workspace import bar
@@ -581,14 +582,13 @@ class VlmSettingsDialog(QDialog):
                 'model': str(prof.get('model', '')).strip(),
             }
             if prov_id in self._undecryptable_providers and prov_id not in self._dirty_secret_providers:
-                from urllib.parse import urlsplit
                 orig_url = str((self.settings.get('profiles') or {}).get(prov_id, {}).get('base_url', '')).strip()
-                if (urlsplit(norm_url).netloc or '').casefold() != (urlsplit(orig_url).netloc or '').casefold():
+                if vlm_url_origin(norm_url) != vlm_url_origin(orig_url):
                     QMessageBox.warning(
                         self,
                         '다른 계정의 API 키 보호',
                         f"{VLM_PROVIDER_METAS[prov_id]['short_label']}에는 다른 Windows 계정으로 암호화된 API 키가 남아 있습니다.\n"
-                        '서버 주소를 변경하면 해당 키가 새 서버로 전송될 수 있으므로, 먼저 키를 삭제하거나 새 키를 입력한 뒤 저장하세요.',
+                        '서버 주소나 프로토콜(http/https)·포트를 변경하면 해당 키가 안전하지 않은 대상으로 전송될 수 있으므로, 먼저 키를 삭제하거나 새 키를 입력한 뒤 저장하세요.',
                     )
                     return
             raw_key = self.draft_secrets.get(prov_id, '')
@@ -1735,14 +1735,18 @@ class TaggingMixin:
         base_positive = str((self.info or {}).get('positive', '') or '').strip()
         if base_positive:
             source_chunks.append(base_positive)
-        # NovelAI V4/V5 다중 캐릭터 긍정 캡션도 원본 비교 대상에 포함 (네거티브 캡션은 제외)
+        # NovelAI V4/V5 다중 캐릭터 긍정 캡션(객체/문자열 형식 모두)을 원본 비교 대상에 포함 (네거티브 캡션은 제외)
         for block in (self.info or {}).get('characters') or ():
             if isinstance(block, dict) and block.get('field') == 'v4_prompt':
                 for ch in block.get('characters') or ():
-                    if isinstance(ch, dict):
+                    if isinstance(ch, str):
+                        cap = ch.strip()
+                    elif isinstance(ch, dict):
                         cap = str(ch.get('char_caption', '') or '').strip()
-                        if cap:
-                            source_chunks.append(cap)
+                    else:
+                        cap = ''
+                    if cap:
+                        source_chunks.append(cap)
         source_prompt = '\n'.join(source_chunks)
         source_tag_items = parse_prompt_tags(source_prompt) if source_prompt.strip() else []
         if source_tag_items and hasattr(self, 'tag_compare_seg'):

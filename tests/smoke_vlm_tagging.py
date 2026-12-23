@@ -181,7 +181,7 @@ def main() -> int:
             w.info = {
                 'positive': '1girl, long hair, blue eyes',
                 'characters': [
-                    {'field': 'v4_prompt', 'characters': [{'char_caption': 'silver ribbon'}]},
+                    {'field': 'v4_prompt', 'characters': [{'char_caption': 'silver ribbon'}, 'golden brooch']},
                     {'field': 'v4_negative_prompt', 'characters': [{'char_caption': 'bad_neg_tag'}]},
                 ],
             }
@@ -190,6 +190,7 @@ def main() -> int:
             w._on_tag_compare_mode_changed('source_only')
             assert 'blue eyes' in w.tag_preview.toPlainText()
             assert 'silver ribbon' in w.tag_preview.toPlainText()
+            assert 'golden brooch' in w.tag_preview.toPlainText()
             assert 'bad neg tag' not in w.tag_preview.toPlainText()
             # 비교 보기 모드('source_only')라도 추정 태그(tag_text(False))와 VLM 앵커는 순수 AI 기준 유지
             assert 'blue eyes' not in w.tag_text(False)

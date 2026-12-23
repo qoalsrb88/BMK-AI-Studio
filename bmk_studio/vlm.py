@@ -348,6 +348,26 @@ def is_insecure_remote_http_url(raw: str) -> bool:
     return parsed.scheme == 'http' and not is_loopback_url(raw)
 
 
+def vlm_url_origin(raw: str) -> tuple[str, str, int]:
+    """타 계정 미복호화 API 키 보호용 정규화 오리진 (scheme, hostname, effective_port)을 반환합니다."""
+    trimmed = str(raw or '').strip()
+    if not trimmed:
+        return ('', '', 0)
+    try:
+        parsed = urlparse(trimmed)
+    except ValueError:
+        return ('', '', 0)
+    scheme = (parsed.scheme or '').lower()
+    host = (parsed.hostname or '').lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if scheme == 'https' else (80 if scheme == 'http' else 0)
+    return (scheme, host, int(port))
+
+
 def is_provider_configured(provider_id: str, settings: Mapping[str, Any], secrets: Mapping[str, str]) -> bool:
     meta = VLM_PROVIDER_METAS.get(provider_id)
     if not meta:
