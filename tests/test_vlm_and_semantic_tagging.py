@@ -403,7 +403,12 @@ class VlmPersistenceSearchAndMaintenanceTests(unittest.TestCase):
             try:
                 store.index_image(img_path, stamp, 'hero.png\n{}', b'')
                 vlm_res = {
-                    'items': [{'id': 'vlm-0-aaa', 'category': 'lighting', 'text': 'iridescent amber rim light'}],
+                    'items': [{
+                        'id': 'vlm-0-aaa',
+                        'category': 'lighting',
+                        'text': 'iridescent amber rim light',
+                        'ko': '무지갯빛 호박색 역광',
+                    }],
                     'provider': 'ollama',
                     'model': 'gemma4:26b',
                     'style': 'phrases',
@@ -412,16 +417,19 @@ class VlmPersistenceSearchAndMaintenanceTests(unittest.TestCase):
                 }
                 store.record_vlm_run(img_path, 'source', stamp, 'ck-1', vlm_res, update_search=True)
                 self.assertEqual(store.saved_vlm_run(img_path, 'source', stamp)['model'], 'gemma4:26b')
-                self.assertIn('iridescent amber rim light', store.search_extras(img_path)[str(img_path)]['vlm'])
+                vlm_idx_text = store.search_extras(img_path)[str(img_path)]['vlm']
+                self.assertIn('iridescent amber rim light', vlm_idx_text)
+                self.assertIn('호박색 역광', vlm_idx_text)
 
-                # SearchJob: scope='vlm' 및 scope='all'
+                # SearchJob: scope='vlm' 및 scope='all' (영문 + 한글 번역 검색)
                 db_path = str(root / 'library.sqlite3')
                 for scope in ('vlm', 'all'):
-                    job = SearchJob(db_path, [(str(img_path), img_path.name)], 'iridescent', 1, filters={'scope': scope})
-                    captured = []
-                    job.result.connect(lambda payload: captured.append(payload))
-                    job.run()
-                    self.assertTrue(captured and str(img_path) in captured[0][1], f'scope={scope} failed')
+                    for query in ('iridescent', '호박색 역광'):
+                        job = SearchJob(db_path, [(str(img_path), img_path.name)], query, 1, filters={'scope': scope})
+                        captured = []
+                        job.result.connect(lambda payload: captured.append(payload))
+                        job.run()
+                        self.assertTrue(captured and str(img_path) in captured[0][1], f'scope={scope} query={query} failed')
 
                 # semantic.search source='vlm'
                 class DummyEncoder:
@@ -472,7 +480,7 @@ class VlmPersistenceSearchAndMaintenanceTests(unittest.TestCase):
                 store.remember_source(old_img, digest)
                 store.index_image(old_img, old_stamp, 'old.png\n{}', b'')
                 ck = f'vlm-v1|source|{digest}|ollama|http://localhost:11434/v1|gemma4|raw-all|0|phrases|standard|1024|auto|h1|h2'
-                vlm_res = {'items': [{'id': 'vlm-0-x', 'category': 'lighting', 'text': 'soft moonlight glow'}]}
+                vlm_res = {'items': [{'id': 'vlm-0-x', 'category': 'lighting', 'text': 'soft moonlight glow', 'ko': '은은한 달빛 광채'}]}
                 store.record_vlm_run(old_img, 'source', old_stamp, ck, vlm_res, update_search=True)
             finally:
                 store.db.close()
@@ -483,7 +491,9 @@ class VlmPersistenceSearchAndMaintenanceTests(unittest.TestCase):
                 restored = store2.saved_vlm_run(new_img, 'source', file_stamp(new_img))
                 self.assertIsNotNone(restored)
                 self.assertEqual(restored['items'][0]['text'], 'soft moonlight glow')
-                self.assertIn('soft moonlight glow', store2.search_extras(new_img)[str(new_img.resolve())]['vlm'])
+                relinked_vlm = store2.search_extras(new_img)[str(new_img.resolve())]['vlm']
+                self.assertIn('soft moonlight glow', relinked_vlm)
+                self.assertIn('은은한 달빛 광채', relinked_vlm)
             finally:
                 store2.db.close()
 
@@ -671,22 +681,35 @@ class VlmPersistenceSearchAndMaintenanceTests(unittest.TestCase):
 
     def test_parse_prompt_tags_and_source_ai_compare(self):
         prompt = (
-            '1.2::1girl, silver hair ::, (white shirt, pleated skirt:1.15), '
-            'hatsune miku \\(append\\), @naga_u, ^_^, <lora:test:0.8>, // ignored comment\n'
-            'A very long natural language sentence describing warm afternoon light.'
+            '1.2::1girl, score_9::, {{silver hair, solo}}, {{{{{masterpiece}}}}}, '
+            '(white shirt, pleated skirt:1.15), hatsune miku \\(append\\), '
+            'artist:wlop, @naga_u, ^_^, <o>_<o>, ._., @_@, ;), '
+            'artoria pendragon (alter swimsuit rider) (fate), '
+            '<lora:test:0.8>, // ignored comment\n'
         )
         src = parse_prompt_tags(prompt)
         names = [t.name for t in src]
         self.assertIn('1girl', names)
+        self.assertIn('score_9', names)
         self.assertIn('silver_hair', names)
+        self.assertIn('solo', names)
+        self.assertIn('masterpiece', names)
         self.assertIn('white_shirt', names)
         self.assertIn('pleated_skirt', names)
         self.assertIn('hatsune_miku_(append)', names)
+        self.assertIn('wlop', names)
         self.assertIn('naga_u', names)
         self.assertIn('^_^', names)
+        self.assertIn('<o>_<o>', names)
+        self.assertIn('._.', names)
+        self.assertIn('@_@', names)
+        self.assertIn(';)', names)
+        self.assertIn('artoria_pendragon_(alter_swimsuit_rider)_(fate)', names)
         self.assertNotIn('<lora:test:0.8>', names)
         self.assertFalse(any('ignored' in n for n in names))
-        self.assertFalse(any('natural_language' in n for n in names))
+        # NAI/로컬 문법에서 artist 카테고리 접두사 보존, Anima는 @ 변환
+        self.assertEqual(format_single_tag('wlop', 'artist', 'nai', True), 'artist:wlop')
+        self.assertEqual(format_single_tag('wlop', 'artist', 'anima', True), '@wlop')
 
         ai = [
             TagItem('1girl', 'general', 0.99),
@@ -698,6 +721,41 @@ class VlmPersistenceSearchAndMaintenanceTests(unittest.TestCase):
         self.assertIn('pleated_skirt', {t.name for t in cmp['source_only']})
         self.assertEqual({t.name for t in cmp['ai_only']}, {'blue_eyes'})
         self.assertTrue({'1girl', 'silver_hair', 'pleated_skirt', 'blue_eyes'}.issubset({t.name for t in cmp['union']}))
+
+    def test_openai_prompt_json_word_400_does_not_poison_capability_cache(self):
+        clear_provider_capability_cache()
+        calls: list[dict] = []
+
+        def fake_transport(url, method, headers, body, timeout):
+            payload = json.loads(body.decode('utf-8'))
+            calls.append(payload)
+            if len(calls) == 1 and 'response_format' in payload:
+                return HttpResponseData(
+                    400,
+                    json.dumps({'error': {'message': "'messages' must contain the word 'json' in some form, to use 'response_format' of type 'json_object'."}}),
+                )
+            return HttpResponseData(200, json.dumps({'choices': [{'message': {'content': '{"ok":true}'}}]}))
+
+        call_vlm_multimodal(
+            provider='openai',
+            base_url='https://api.openai.com/v1',
+            model='gpt-4o-mini',
+            api_key='sk-test',
+            system_prompt='sys',
+            user_prompt='no keyword here',
+            transport=fake_transport,
+        )
+        # 두 번째 정상 호출에서는 여전히 response_format이 전송되어야 함(캐시 오염 없음)
+        call_vlm_multimodal(
+            provider='openai',
+            base_url='https://api.openai.com/v1',
+            model='gpt-4o-mini',
+            api_key='sk-test',
+            system_prompt='Return JSON',
+            user_prompt='valid json prompt',
+            transport=fake_transport,
+        )
+        self.assertIn('response_format', calls[-1])
 
 
 if __name__ == '__main__':

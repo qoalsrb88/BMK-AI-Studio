@@ -89,7 +89,7 @@ from .vlm import (
     normalize_vlm_base_url,
     validate_vlm_api_key_format,
 )
-from .vlm_secrets import load_vlm_secrets, save_vlm_secrets
+from .vlm_secrets import list_undecryptable_providers, load_vlm_secrets, save_vlm_secrets, secrets_path
 from .workspace import bar
 
 
@@ -243,8 +243,12 @@ class VlmSettingsDialog(QDialog):
         self.setWindowTitle('VLM 심층 보강 설정 (클라우드 · 로컬)')
         self.settings = merge_vlm_settings(owner.vlm_settings)
         self.secrets = load_vlm_secrets(owner.store.root, valid_providers=set(VLM_PROVIDER_SET))
+        self._undecryptable_providers = list_undecryptable_providers(
+            owner.store.root, valid_providers=set(VLM_PROVIDER_SET)
+        )
         self.draft_profiles = copy.deepcopy(self.settings['profiles'])
         self.draft_secrets = dict(self.secrets)
+        self._dirty_secret_providers: set[str] = set()
         self._current_provider = self.settings['active_provider']
         self._probe_job = None
         self._probe_seq = 0
@@ -370,6 +374,7 @@ class VlmSettingsDialog(QDialog):
 
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         self.base_url_edit.textChanged.connect(self._update_http_warning)
+        self.api_key_edit.textChanged.connect(self._on_api_key_edited)
         self._load_provider_fields(self._current_provider)
         self._update_fallback_hint()
 
@@ -395,7 +400,9 @@ class VlmSettingsDialog(QDialog):
         self.base_url_edit.setText(prof.get('base_url', ''))
         self.model_edit.setText(prof.get('model', ''))
         self.model_edit.setPlaceholderText(meta['model_placeholder'])
+        self.api_key_edit.blockSignals(True)
         self.api_key_edit.setText(self.draft_secrets.get(pid, ''))
+        self.api_key_edit.blockSignals(False)
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.toggle_key_btn.setText('보기')
         self.model_list_combo.hide()
@@ -437,9 +444,15 @@ class VlmSettingsDialog(QDialog):
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Normal if hidden else QLineEdit.EchoMode.Password)
         self.toggle_key_btn.setText('숨기기' if hidden else '보기')
 
+    def _on_api_key_edited(self):
+        self._dirty_secret_providers.add(self._current_provider)
+
     def _clear_current_key(self):
+        self.api_key_edit.blockSignals(True)
         self.api_key_edit.clear()
+        self.api_key_edit.blockSignals(False)
         self.draft_secrets.pop(self._current_provider, None)
+        self._dirty_secret_providers.add(self._current_provider)
         self.probe_status.setText('현재 백엔드 API 키 입력을 비웠습니다(저장 시 반영).')
 
     def _apply_fetched_model(self):
@@ -567,6 +580,17 @@ class VlmSettingsDialog(QDialog):
                 'base_url': norm_url,
                 'model': str(prof.get('model', '')).strip(),
             }
+            if prov_id in self._undecryptable_providers and prov_id not in self._dirty_secret_providers:
+                from urllib.parse import urlsplit
+                orig_url = str((self.settings.get('profiles') or {}).get(prov_id, {}).get('base_url', '')).strip()
+                if (urlsplit(norm_url).netloc or '').casefold() != (urlsplit(orig_url).netloc or '').casefold():
+                    QMessageBox.warning(
+                        self,
+                        '다른 계정의 API 키 보호',
+                        f"{VLM_PROVIDER_METAS[prov_id]['short_label']}에는 다른 Windows 계정으로 암호화된 API 키가 남아 있습니다.\n"
+                        '서버 주소를 변경하면 해당 키가 새 서버로 전송될 수 있으므로, 먼저 키를 삭제하거나 새 키를 입력한 뒤 저장하세요.',
+                    )
+                    return
             raw_key = self.draft_secrets.get(prov_id, '')
             if raw_key:
                 try:
@@ -587,19 +611,46 @@ class VlmSettingsDialog(QDialog):
             'include_korean': self.include_korean_check.isChecked(),
             'custom_instruction': self.custom_edit.toPlainText()[:600],
         })
-        try:
-            save_vlm_secrets(self.owner.store.root, self.draft_secrets, valid_providers=set(VLM_PROVIDER_SET))
-        except Exception as exc:
-            QMessageBox.critical(self, 'API 키 암호화 저장 실패', str(exc))
-            return
+        sec_file = secrets_path(self.owner.store.root)
+        sec_file_existed = sec_file.exists()
+        prev_sec_bytes: Optional[bytes] = None
+        wrote_secrets = False
+        if self._dirty_secret_providers:
+            if sec_file_existed:
+                try:
+                    prev_sec_bytes = sec_file.read_bytes()
+                except OSError as exc:
+                    QMessageBox.critical(self, 'API 키 파일 읽기 실패', f'기존 비밀 파일을 읽을 수 없어 저장을 중단했습니다: {exc}')
+                    return
+            try:
+                save_vlm_secrets(
+                    self.owner.store.root,
+                    self.draft_secrets,
+                    valid_providers=set(VLM_PROVIDER_SET),
+                    merge_providers=set(self._dirty_secret_providers),
+                )
+                wrote_secrets = True
+            except Exception as exc:
+                QMessageBox.critical(self, 'API 키 암호화 저장 실패', str(exc))
+                return
         try:
             self.owner.store.state('vlm_settings', next_settings)
         except Exception as exc:
             # SQLite 설정 저장 실패 시 비밀 파일을 직전 상태로 롤백해 주소-키 불일치를 방지합니다.
-            try:
-                save_vlm_secrets(self.owner.store.root, self.secrets, valid_providers=set(VLM_PROVIDER_SET))
-            except Exception:
-                pass
+            if wrote_secrets:
+                try:
+                    if prev_sec_bytes is not None:
+                        import os, uuid as _uuid
+                        tmp_rb = sec_file.with_name(f'.{sec_file.name}.{_uuid.uuid4().hex}.rb')
+                        try:
+                            tmp_rb.write_bytes(prev_sec_bytes)
+                            os.replace(tmp_rb, sec_file)
+                        finally:
+                            tmp_rb.unlink(missing_ok=True)
+                    elif not sec_file_existed:
+                        sec_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
             QMessageBox.critical(self, 'VLM 설정 저장 실패', str(exc))
             return
         self.owner.vlm_settings = next_settings
@@ -643,6 +694,7 @@ class TaggingMixin:
         self._tag_pack = None
         self._tag_pack_checked = False
         self._last_partition: Optional[dict] = None
+        self._last_ai_partition: Optional[dict] = None
         self._pending_excluded_tags: list = []
         self._excluded_rendered = False
         self._classifications_cache_key = None
@@ -1395,7 +1447,7 @@ class TaggingMixin:
     def _active_vlm_texts(self) -> list[str]:
         return [entry['text'] for entry in self._active_vlm_entries()]
 
-    def vlm_only_text(self) -> str:
+    def vlm_only_text(self, *, effective_for_combined: bool = False) -> str:
         active = self._active_vlm_entries()
         if not active:
             return ''
@@ -1403,11 +1455,23 @@ class TaggingMixin:
         style = (self.vlm_result or {}).get('style', self.vlm_settings.get('style', 'phrases'))
         weight = normalize_vlm_weight(self.vlm_settings.get('weight', VLM_WEIGHT_DEFAULT))
         lb_mode = self.vlm_settings.get('line_break_mode', 'weight')
+        if effective_for_combined and not settings.get('line_break_by_category', True):
+            lb_mode = 'block'
         return build_vlm_only_copy_text(active, settings, style, weight, lb_mode)
 
     def combined_tag_prompt_text(self) -> str:
         settings = self._current_tag_format_settings()
         groups = (self._last_partition or {}).get('copy_groups') or []
+        active_vlm = self._active_vlm_entries()
+        style = (self.vlm_result or {}).get('style', self.vlm_settings.get('style', 'phrases'))
+        weight = normalize_vlm_weight(self.vlm_settings.get('weight', VLM_WEIGHT_DEFAULT))
+        lb_mode = self.vlm_settings.get('line_break_mode', 'weight')
+        return build_combined_copy_text(groups, active_vlm, settings, style, weight, lb_mode)
+
+    def ai_combined_tag_prompt_text(self) -> str:
+        """비교 보기 모드와 무관하게 순수 WD AI 추정 태그 + V5 보강 조합 문자열을 반환합니다."""
+        settings = self._current_tag_format_settings()
+        groups = (self._last_ai_partition or {}).get('copy_groups') or []
         active_vlm = self._active_vlm_entries()
         style = (self.vlm_result or {}).get('style', self.vlm_settings.get('style', 'phrases'))
         weight = normalize_vlm_weight(self.vlm_settings.get('weight', VLM_WEIGHT_DEFAULT))
@@ -1442,7 +1506,7 @@ class TaggingMixin:
                 if suffix:
                     segments.append((suffix, '', False))
 
-        vlm_text = self.vlm_only_text()
+        vlm_text = self.vlm_only_text(effective_for_combined=True)
         if vlm_text:
             segments.append((vlm_text, '#c084fc', True))
 
@@ -1648,6 +1712,7 @@ class TaggingMixin:
             else:
                 self.tag_pack_notice.hide()
             self._last_partition = None
+            self._last_ai_partition = None
             hint = caption('아직 추정 태그가 없습니다. 모델 폴더를 지정하고 "현재 원본 태깅"을 누르거나 "V5 보강"을 실행하세요.')
             hint.setWordWrap(True)
             self.tag_chips_layout.addWidget(hint)
@@ -1666,7 +1731,19 @@ class TaggingMixin:
             self.tag_pack_notice.hide()
 
         ai_tag_items = wd_scores_to_tag_items(self.scores)
-        source_prompt = str((self.info or {}).get('positive', '') or '')
+        source_chunks: list[str] = []
+        base_positive = str((self.info or {}).get('positive', '') or '').strip()
+        if base_positive:
+            source_chunks.append(base_positive)
+        # NovelAI V4/V5 다중 캐릭터 긍정 캡션도 원본 비교 대상에 포함 (네거티브 캡션은 제외)
+        for block in (self.info or {}).get('characters') or ():
+            if isinstance(block, dict) and block.get('field') == 'v4_prompt':
+                for ch in block.get('characters') or ():
+                    if isinstance(ch, dict):
+                        cap = str(ch.get('char_caption', '') or '').strip()
+                        if cap:
+                            source_chunks.append(cap)
+        source_prompt = '\n'.join(source_chunks)
         source_tag_items = parse_prompt_tags(source_prompt) if source_prompt.strip() else []
         if source_tag_items and hasattr(self, 'tag_compare_seg'):
             # 임계값을 통과한 AI 태그와 원본 프롬프트 태그를 비교해 직관적인 카운트 제공
@@ -1695,9 +1772,10 @@ class TaggingMixin:
             self.tag_compare_mode = 'ai'
             tag_items = ai_tag_items
 
-        cls_key = (id(self.scores), id(pack), self.tag_compare_mode, len(tag_items))
+        all_for_cls = tag_items if self.tag_compare_mode == 'ai' else [*ai_tag_items, *tag_items]
+        cls_key = (id(self.scores), id(pack), self.tag_compare_mode, tuple((t.category, t.name) for t in all_for_cls))
         if self._classifications_cache_key != cls_key:
-            self._classifications_cache = classify_tags(tag_items, pack) if pack_available else {}
+            self._classifications_cache = classify_tags(all_for_cls, pack) if pack_available else {}
             self._classifications_cache_key = cls_key
 
         partition = partition_tags_for_ui(
@@ -1709,6 +1787,17 @@ class TaggingMixin:
             pack_available=pack_available,
         )
         self._last_partition = partition
+        if self.tag_compare_mode == 'ai':
+            self._last_ai_partition = partition
+        else:
+            self._last_ai_partition = partition_tags_for_ui(
+                ai_tag_items,
+                settings,
+                disabled_names=self.disabled_tag_names,
+                included_names=self.included_tag_names,
+                classifications=self._classifications_cache,
+                pack_available=pack_available,
+            )
 
         # 기존 회귀 테스트·목록 보기 호환을 위해 self.tag_list 항상 동기화
         syntax_mode = settings['syntax_mode']
@@ -1803,9 +1892,11 @@ class TaggingMixin:
             if items:
                 return ', '.join(i.data(Qt.ItemDataRole.UserRole) for i in items)
             return self.combined_tag_prompt_text()
-        if self._last_partition is not None:
+        # 노트 저장('추정 태그')과 JSON 내보내기는 비교 보기 모드와 무관하게 순수 WD AI 추정 태그만 반환합니다.
+        target_part = self._last_ai_partition if self._last_ai_partition is not None else self._last_partition
+        if target_part is not None:
             from .tag_format import format_copy_groups_to_text
-            return format_copy_groups_to_text(self._last_partition['copy_groups'], self._current_tag_format_settings())
+            return format_copy_groups_to_text(target_part['copy_groups'], self._current_tag_format_settings())
         items = [self.tag_list.item(i) for i in range(self.tag_list.count())]
         return ', '.join(i.data(Qt.ItemDataRole.UserRole) for i in items)
 
@@ -1852,8 +1943,9 @@ class TaggingMixin:
         self._refresh_tag_preview()
 
     def _current_anchor_tags_for_vlm(self) -> list[str]:
-        if self._last_partition and self._last_partition.get('selected'):
-            return [t.name for t in self._last_partition['selected']]
+        # 비교 보기 모드와 무관하게 항상 순수 WD AI 추정 태그 기준(빈 선택 포함)을 사용합니다.
+        if self._last_ai_partition is not None:
+            return [t.name for t in self._last_ai_partition['selected']]
         if self.scores:
             from .tag_format import compute_vlm_anchor_tags
             return compute_vlm_anchor_tags(

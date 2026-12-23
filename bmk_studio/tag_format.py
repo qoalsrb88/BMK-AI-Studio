@@ -292,6 +292,8 @@ def format_single_tag(
             out = '@' + out[len('artist:'):]
         elif category == 'artist' and not out.startswith('@'):
             out = '@' + out
+    elif category == 'artist' and not out.startswith('artist:') and not out.startswith('@'):
+        out = 'artist:' + out
     if syntax_mode in ('local', 'anima'):
         out = _UNESCAPED_PAREN_RE.sub(r'\\\1', out)
     return out
@@ -965,8 +967,18 @@ def build_combined_copy_text(
 
 
 _NAI_WEIGHT_WRAP_RE = re.compile(r'^-?\d+(?:\.\d+)?::(.+?)\s*::\s*$')
+_NAI_OPEN_WEIGHT_RE = re.compile(r'(?<![\w])-?\d+(?:\.\d+)?::')
 _SD_WEIGHT_WRAP_RE = re.compile(r'^\((.+):\s*-?\d+(?:\.\d+)?\s*\)$')
 _UNESCAPE_PAREN_RE = re.compile(r'\\([()\[\]{}])')
+_LORA_SYNTAX_RE = re.compile(r'^<(?:lora|lyco|hypernet|embedding):[^>]+>$', re.I)
+_COMMON_EMOTICON_TAGS = KAOMOJI_TAGS | frozenset({
+    ';)', ':)', ':(', ':d', ':3', ';d', '=d', 'xd', 'o_o', 't_t', 'u_u',
+    ';D', ':D', '=D', 'XD', 'xD', 'o_O', 'O_o', 'T_T', '>_>', '<_<',
+})
+
+
+def _is_emoticon_tag(text: str) -> bool:
+    return text in _COMMON_EMOTICON_TAGS or text.lower() in _COMMON_EMOTICON_TAGS
 
 
 def _strip_prompt_tag_weight(raw: str) -> str:
@@ -974,9 +986,14 @@ def _strip_prompt_tag_weight(raw: str) -> str:
     s = raw.strip()
     if not s:
         return ''
-    # 반복 적용(예: 1.2::((tag:1.1)) ::) 대응
-    for _ in range(4):
+    if _is_emoticon_tag(s):
+        return s
+
+    # 중첩 가중치(예: {{{{{masterpiece}}}}}, 1.2::((tag:1.1)) ::)를 변화가 없을 때까지 정리
+    while True:
         prev = s
+        if _is_emoticon_tag(s):
+            break
         m = _NAI_WEIGHT_WRAP_RE.match(s)
         if m:
             s = m.group(1).strip()
@@ -990,7 +1007,7 @@ def _strip_prompt_tag_weight(raw: str) -> str:
             if inner:
                 s = inner
                 continue
-        if len(s) >= 2 and s[0] == '(' and s[-1] == ')' and s not in KAOMOJI_TAGS:
+        if len(s) >= 2 and s[0] == '(' and s[-1] == ')':
             # 전체를 감싸는 단일 가중치 괄호만 제거 (내부 균형 검사로 'a (b)' 오탐 방지)
             depth = 0
             wraps_whole = True
@@ -1007,18 +1024,35 @@ def _strip_prompt_tag_weight(raw: str) -> str:
                 continue
         if s == prev:
             break
-    # 쉼표로 나뉜 멀티태그 가중치 블록의 불균형 조각(예: '(white shirt', 'pleated skirt:1.2)') 정리
-    if s not in KAOMOJI_TAGS:
-        open_c = s.count('(') - s.count(r'\(')
-        close_c = s.count(')') - s.count(r'\)')
-        if open_c > close_c and s.startswith('('):
-            s = s[open_c - close_c:].lstrip()
-        elif close_c > open_c:
-            m_tail = re.match(r'^(.+?):\s*-?\d+(?:\.\d+)?\s*\)+$', s)
-            if m_tail:
-                s = m_tail.group(1).strip()
-            elif s.endswith(')'):
-                s = s[:-(close_c - open_c)].rstrip()
+
+    # 쉼표로 나뉜 멀티태그 가중치 블록의 불균형 조각(예: '{{1girl', 'solo}}', '(white shirt', 'pleated skirt:1.2)') 정리
+    if not _is_emoticon_tag(s):
+        for open_ch, close_ch in (('{', '}'), ('[', ']')):
+            open_c = s.count(open_ch) - s.count('\\' + open_ch)
+            close_c = s.count(close_ch) - s.count('\\' + close_ch)
+            if open_c > close_c and s.startswith(open_ch):
+                strip_n = min(open_c - close_c, len(s) - len(s.lstrip(open_ch)))
+                if strip_n > 0:
+                    s = s[strip_n:].lstrip()
+            elif close_c > open_c and s.endswith(close_ch):
+                strip_n = min(close_c - open_c, len(s) - len(s.rstrip(close_ch)))
+                if strip_n > 0:
+                    s = s[:-strip_n].rstrip()
+        if not _is_emoticon_tag(s):
+            open_c = s.count('(') - s.count(r'\(')
+            close_c = s.count(')') - s.count(r'\)')
+            if open_c > close_c and s.startswith('('):
+                strip_n = min(open_c - close_c, len(s) - len(s.lstrip('(')))
+                if strip_n > 0:
+                    s = s[strip_n:].lstrip()
+            elif close_c > open_c:
+                m_tail = re.match(r'^(.+?):\s*-?\d+(?:\.\d+)?\s*\)+$', s)
+                if m_tail:
+                    s = m_tail.group(1).strip()
+                elif s.endswith(')'):
+                    strip_n = min(close_c - open_c, len(s) - len(s.rstrip(')')))
+                    if strip_n > 0:
+                        s = s[:-strip_n].rstrip()
     s = _UNESCAPE_PAREN_RE.sub(r'\1', s)
     return s.strip()
 
@@ -1033,25 +1067,24 @@ def parse_prompt_tags(prompt_text: str) -> list[TagItem]:
         clean_line = line.split('//', 1)[0].strip()
         if not clean_line:
             continue
-        # NAI 다중 태그 가중치 블록 '1.2::a, b ::'의 앞/뒤 래퍼를 먼저 정리
-        clean_line = re.sub(r'-?\d+(?:\.\d+)?::', '', clean_line)
+        # NAI 다중 태그 가중치 블록 '1.2::a, b ::'의 앞/뒤 래퍼만 경계 안전하게 정리 ('score_9::'의 '9' 보존)
+        clean_line = _NAI_OPEN_WEIGHT_RE.sub('', clean_line)
         clean_line = clean_line.replace('::', '')
         for part in clean_line.split(','):
             cleaned = _strip_prompt_tag_weight(part)
             if not cleaned:
                 continue
-            # LoRA 구문(<lora:...>)이나 6단어 이상의 긴 자연어 서술문은 태그 비교에서 제외
-            if cleaned.startswith('<') and cleaned.endswith('>'):
-                continue
-            if len(cleaned.split()) >= 6 or cleaned.endswith('.'):
+            # LoRA/LyCORIS/Hypernet 구문(<lora:...>)만 제외하고 정상 태그·카오모지는 그대로 보존
+            if _LORA_SYNTAX_RE.match(cleaned):
                 continue
             category = 'general'
-            if cleaned.startswith('@') and len(cleaned) > 1:
-                category = 'artist'
-                cleaned = cleaned[1:].strip()
-            elif cleaned.lower().startswith('artist:'):
-                category = 'artist'
-                cleaned = cleaned.split(':', 1)[1].strip()
+            if not _is_emoticon_tag(cleaned):
+                if cleaned.startswith('@') and len(cleaned) > 1:
+                    category = 'artist'
+                    cleaned = cleaned[1:].strip()
+                elif cleaned.lower().startswith('artist:'):
+                    category = 'artist'
+                    cleaned = cleaned.split(':', 1)[1].strip()
             norm = normalize_tag_name(cleaned)
             if not norm or norm in seen:
                 continue

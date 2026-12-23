@@ -1679,7 +1679,8 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         path,_=QFileDialog.getSaveFileName(self,'추정 태그 내보내기',str(target),'JSON (*.json)')
         if path:
             def work():
-                payload={'kind':'inferred_tags','source':str(self.path),'model':self.scores['model'] if self.scores else None,'threshold':self.threshold.value(),'character_threshold':self.char_threshold.value(),'selected_text':self.tag_text(),'combined_text':self.combined_tag_prompt_text(),'prediction':self.scores}
+                combined_ai = self.ai_combined_tag_prompt_text() if hasattr(self, 'ai_combined_tag_prompt_text') else self.combined_tag_prompt_text()
+                payload={'kind':'inferred_tags','source':str(self.path),'model':self.scores['model'] if self.scores else None,'threshold':self.threshold.value(),'character_threshold':self.char_threshold.value(),'selected_text':self.tag_text(),'combined_text':combined_ai,'prediction':self.scores}
                 if self.vlm_result:
                     payload['vlm_enrichment']=self.vlm_result
                     payload['vlm_text']=self.vlm_only_text()

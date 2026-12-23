@@ -146,16 +146,26 @@ def main() -> int:
             app.processEvents()
             assert ':0.7)' in w.vlm_only_text()
 
-            # 개별 문장 가중치 드로어(1.3 오버라이드) + 줄바꿈 3단 순환 + 한글 대조 바 검증
+            # 개별 문장 가중치 드로어(1.2 오버라이드) + 줄바꿈 3단 순환 + HTML 렌더링 줄바꿈 일치 검증
             w._open_vlm_item_drawer('vlm-0-a1')
             assert not w.vlm_item_weight_drawer.isHidden()
             w._apply_vlm_item_preset(1.2)
             app.processEvents()
             assert ':1.2)' in w.vlm_only_text() and ':0.7)' in w.vlm_only_text()
             assert '\n' in w.vlm_only_text()
+            # RichPromptPreview 실제 렌더 문서에도 줄바꿈이 그대로 보존되어야 함
+            rendered_doc = w.tag_preview.document().toPlainText()
+            assert ':1.2)' in rendered_doc and '\n' in rendered_doc
             # 줄바꿈: weight -> sentence -> block (한 줄 붙임)
             w._cycle_vlm_line_break_mode()
             assert w.vlm_settings['line_break_mode'] == 'sentence'
+            assert '\n' in w.tag_preview.document().toPlainText()
+            # 카테고리 줄바꿈 OFF 시 미리보기 VLM도 block 강제 규칙과 일치해야 함
+            w.line_break_check.setChecked(False)
+            app.processEvents()
+            assert w.tag_preview.document().toPlainText() == w.combined_tag_prompt_text()
+            w.line_break_check.setChecked(True)
+            app.processEvents()
             w._cycle_vlm_line_break_mode()
             assert w.vlm_settings['line_break_mode'] == 'block'
             assert '\n' not in w.vlm_only_text()
@@ -164,16 +174,36 @@ def main() -> int:
             w._reset_vlm_item_weights()
             assert not w.vlm_item_weights
 
-            # 하단 영↔한 호버 대조 바 동작 및 원본 프롬프트 ↔ AI 비교 바 노출 검증
+            # 하단 영↔한 호버 대조 바 동작 + 원본(NAI V4 캐릭터 긍정 캡션 포함, 네거티브 제외) ↔ AI 비교 검증
             w._set_hover_compare_text('[조명] warm rim lighting ↔ 따뜻한 역광')
             assert '따뜻한 역광' in w.tag_hover_label.text()
             w._set_hover_compare_text(None)
-            w.info = {'positive': '1girl, long hair, blue eyes'}
+            w.info = {
+                'positive': '1girl, long hair, blue eyes',
+                'characters': [
+                    {'field': 'v4_prompt', 'characters': [{'char_caption': 'silver ribbon'}]},
+                    {'field': 'v4_negative_prompt', 'characters': [{'char_caption': 'bad_neg_tag'}]},
+                ],
+            }
             w.render_tags()
             assert not w.tag_compare_seg.isHidden()
             w._on_tag_compare_mode_changed('source_only')
             assert 'blue eyes' in w.tag_preview.toPlainText()
+            assert 'silver ribbon' in w.tag_preview.toPlainText()
+            assert 'bad neg tag' not in w.tag_preview.toPlainText()
+            # 비교 보기 모드('source_only')라도 추정 태그(tag_text(False))와 VLM 앵커는 순수 AI 기준 유지
+            assert 'blue eyes' not in w.tag_text(False)
+            assert 'blue_eyes' not in w._current_anchor_tags_for_vlm()
             w._on_tag_compare_mode_changed('ai')
+
+            # 모든 AI 칩을 껐을 때 VLM 앵커가 전체 AI 태그로 되돌아가지 않고 빈 리스트 유지
+            prev_disabled = set(w.disabled_tag_names)
+            for tag_item in (w._last_ai_partition or {}).get('selected') or ():
+                w.disabled_tag_names.add(tag_item.name)
+            w.render_tags()
+            assert w._current_anchor_tags_for_vlm() == []
+            w.disabled_tag_names = prev_disabled
+            w.render_tags()
 
             # VLM 칩 개별 토글
             w._toggle_vlm_chip('vlm-0-a1')

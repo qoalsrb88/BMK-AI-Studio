@@ -1100,7 +1100,9 @@ def _call_openai_multimodal(
         adjusted = False
         if with_json and re.search(r'response_format|json_object', resp.body, re.I):
             with_json = False
-            _mark_param_unsupported(cap_key, 'response_format')
+            # 프롬프트에 'json' 단어가 없어 거부된 경우에는 엔드포인트 자체의 영구 미지원으로 캐시하지 않습니다.
+            if not re.search(r"must contain the word\s+['\"]?json['\"]?", resp.body, re.I):
+                _mark_param_unsupported(cap_key, 'response_format')
             adjusted = True
         if with_temp and re.search(r'temperature', resp.body, re.I):
             with_temp = False

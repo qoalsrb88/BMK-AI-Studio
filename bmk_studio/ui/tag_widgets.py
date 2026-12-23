@@ -198,14 +198,19 @@ class RichPromptPreview(QTextEdit):
         for text, color, break_after in segments:
             if not text:
                 continue
-            escaped = html.escape(text)
-            if color:
-                bg = rgba(color, bg_alpha)
-                current_line.append(
-                    f"<span style='background-color:{bg}; color:{fg};'>{escaped}</span>"
-                )
-            else:
-                current_line.append(f"<span style='color:{fg};'>{escaped}</span>")
+            bg = rgba(color, bg_alpha) if color else ''
+            lines = text.split('\n')
+            for line_idx, piece in enumerate(lines):
+                if piece:
+                    escaped = html.escape(piece)
+                    if color:
+                        current_line.append(
+                            f"<span style='background-color:{bg}; color:{fg};'>{escaped}</span>"
+                        )
+                    else:
+                        current_line.append(f"<span style='color:{fg};'>{escaped}</span>")
+                if line_idx < len(lines) - 1:
+                    flush_line()
             if break_after:
                 flush_line()
         flush_line()

@@ -602,14 +602,11 @@ class Store:
             return None
 
     def record_vlm_run(self, path, scope_key, stamp, cache_key, result, *, update_search=True):
+        from .vlm import searchable_vlm_text
+
         now = datetime.now().isoformat(timespec='seconds')
         path_str = str(path)
-        items = result.get('items') if isinstance(result, dict) else []
-        vlm_text = '\n'.join(
-            str(it.get('text', '')).strip()
-            for it in (items or ())
-            if isinstance(it, dict) and str(it.get('text', '')).strip()
-        ).casefold()
+        vlm_text = searchable_vlm_text(result)
         with self.db:
             self.db.execute(
                 'INSERT OR REPLACE INTO vlm_cache(cache_key, result, updated) VALUES(?,?,?)',

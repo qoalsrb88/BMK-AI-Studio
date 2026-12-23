@@ -77,13 +77,9 @@ def relink_source(root,old,new):
                     ).fetchone()
                     if vlm_row is not None:
                         try:
+                            from .vlm import searchable_vlm_text
                             vlm_data=json.loads(vlm_row[0])
-                            items=vlm_data.get('items') if isinstance(vlm_data,dict) else []
-                            vlm_text='\n'.join(
-                                str(it.get('text','')).strip()
-                                for it in (items or ())
-                                if isinstance(it,dict) and str(it.get('text','')).strip()
-                            ).casefold()
+                            vlm_text=searchable_vlm_text(vlm_data)
                             db.execute('INSERT OR REPLACE INTO vlm_search VALUES(?,?,?)',(new,stamp,vlm_text))
                         except (ValueError,TypeError,AttributeError):
                             pass
