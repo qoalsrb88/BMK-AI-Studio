@@ -1,9 +1,45 @@
 """Build a new Windows bundle; never replace an existing application folder."""
 import importlib.metadata as metadata
-import json,os,shutil,subprocess,sys,uuid
+import json,os,re,shutil,ssl,subprocess,sys,uuid
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parent
+
+# PyInstaller가 자동 수집하지 않는 비표준 패치 Python 런타임(예: Codex 사설 캐시 런타임)을 빌드 전 차단합니다.
+_FORBIDDEN_RUNTIME_MARKERS=('codex-runtimes',)
+_FORBIDDEN_SSL_MARKERS=('codex-rejected-cas.pem',)
+_PEM_LITERAL_PATTERN=re.compile(r'''['"][^'"\r\n]+\.pem['"]''',re.IGNORECASE)
+
+def verify_build_python_ssl(ssl_file=None,base_prefix=None):
+    """빌드 Python 런타임의 ssl 모듈이 번들에서 누락될 동반 CA 파일에 의존하지 않는지 검증합니다."""
+    check_runtime=ssl_file is None and base_prefix is None
+    prefix=Path(base_prefix if base_prefix is not None else sys.base_prefix).resolve()
+    prefix_parts={part.lower() for part in prefix.parts}
+    for marker in _FORBIDDEN_RUNTIME_MARKERS:
+        if marker in prefix_parts:
+            raise RuntimeError(
+                f'비표준 사설 Python 런타임({prefix})에서는 Windows 패키지를 빌드할 수 없습니다. '
+                '공식 표준 Python 3.12 가상환경으로 빌드해 주세요.'
+            )
+    resolved_ssl=Path(ssl_file if ssl_file is not None else ssl.__file__).resolve()
+    if resolved_ssl.is_file():
+        src=resolved_ssl.read_text(encoding='utf-8',errors='replace')
+        for marker in _FORBIDDEN_SSL_MARKERS:
+            if marker in src:
+                raise RuntimeError(
+                    f'패치된 ssl.py({resolved_ssl})가 PyInstaller 번들에 포함되지 않는 외부 파일({marker})을 요구합니다. '
+                    '공식 표준 Python 3.12 가상환경으로 빌드해 주세요.'
+                )
+        if '__file__' in src and _PEM_LITERAL_PATTERN.search(src):
+            raise RuntimeError(
+                f'패치된 ssl.py({resolved_ssl})가 모듈 경로(__file__) 기준 .pem 파일을 직접 참조합니다. '
+                '공식 표준 Python 3.12 가상환경으로 빌드해 주세요.'
+            )
+    if check_runtime:
+        ctx=ssl.create_default_context()
+        if ctx.verify_mode!=ssl.CERT_REQUIRED or not ctx.check_hostname:
+            raise RuntimeError('빌드 Python의 기본 SSL 컨텍스트 검증 설정이 올바르지 않습니다.')
+    return {'base_prefix':str(prefix),'ssl_file':str(resolved_ssl)}
 
 # 런타임에서 전혀 사용하지 않는 모듈만 안전 제외합니다(CUDA·torch 핵심·sympy·timm·OpenEXR·tokenizers는 보존).
 EXCLUDED_MODULES=(
@@ -31,6 +67,7 @@ def prune_build_only_artifacts(bundle):
     return removed
 
 def main():
+    verify_build_python_ssl()
     from bmk_studio import __version__
     destination=(ROOT/os.environ.get('BMK_BUILD_FOLDER','package')).resolve()
     destination.relative_to(ROOT)

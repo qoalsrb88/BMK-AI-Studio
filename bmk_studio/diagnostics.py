@@ -14,10 +14,14 @@ def run(args):
         from .core import fingerprint,save_derived,stitch_image,tone_restore
         from . import __version__
         from .update_network import configure_update_tls
+        import ssl
         from PySide6.QtNetwork import QSslSocket
         configure_update_tls()
         assert QSslSocket.supportsSsl(), 'Packaged TLS backend unavailable'
         result['tls_backend']=QSslSocket.activeBackend()
+        ssl_ctx=ssl.create_default_context()
+        assert ssl_ctx.verify_mode==ssl.CERT_REQUIRED and ssl_ctx.check_hostname is True, 'Packaged Python SSL context invalid'
+        result['python_ssl']={'ok':True,'openssl_version':ssl.OPENSSL_VERSION}
         root=Path(tempfile.mkdtemp(prefix='bmk-bundle-test-')).resolve();result['data']=str(root);result['version']=__version__
         app=QApplication([]);_application=app;configure_app(app);w=Studio(root/'data');errors=[];w.error=errors.append;w.show()
         from .update_dialog import UpdateDialog

@@ -147,6 +147,7 @@ def finalize_release(
             not item.get('passed')
             or item.get('source_commit') != revision
             or item.get('archive') != expected_archive
+            or not (item.get('python_ssl') or {}).get('ok')
             or build.get('version') != ver
             or build.get('source_commit') != revision
             or build.get('source_dirty') is not False
@@ -184,6 +185,7 @@ def finalize_release(
             and isinstance(item.get('app_modules_scanned'), int)
             and item['app_modules_scanned'] > 0
             and item.get('private_marker_findings') == 0
+            and item.get('python_ssl_clean') is True
             and item.get('legacy_ui_bundled') is False
             and item.get('installer_worker_bundled') is False
             and item.get('exe_sha256') == manifest_exe_hashes[key]

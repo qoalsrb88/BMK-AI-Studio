@@ -119,6 +119,70 @@ class Wave1PackagingSlimmingTests(unittest.TestCase):
             self.assertFalse(protoc.exists())
             self.assertTrue(cuda_dll.exists(), 'CUDA DLL은 절대 삭제되면 안 됩니다.')
 
+    def test_build_windows_rejects_patched_python_ssl_runtime(self):
+        build_mod = _load_module('build_windows_ssl_guard', ROOT / 'build_windows.py')
+        with tempfile.TemporaryDirectory(prefix='bmk-ssl-guard-') as tmp:
+            root = Path(tmp).resolve()
+            clean_prefix = root / 'Python312'
+            clean_ssl = clean_prefix / 'Lib' / 'ssl.py'
+            clean_ssl.parent.mkdir(parents=True)
+            clean_ssl.write_text('def create_default_context():\n    return None\n', encoding='utf-8')
+            info = build_mod.verify_build_python_ssl(ssl_file=clean_ssl, base_prefix=clean_prefix)
+            self.assertEqual(Path(info['ssl_file']), clean_ssl)
+
+            # 1. Codex 사설 캐시 런타임 경로는 빌드 전 즉시 차단
+            codex_prefix = root / '.cache' / 'codex-runtimes' / 'python'
+            codex_prefix.mkdir(parents=True)
+            with self.assertRaisesRegex(RuntimeError, '비표준 사설 Python 런타임'):
+                build_mod.verify_build_python_ssl(ssl_file=clean_ssl, base_prefix=codex_prefix)
+
+            # 2. codex-rejected-cas.pem 마커만 있어도(__file__ 없이) 차단
+            marker_only_ssl = root / 'marker_only_ssl.py'
+            marker_only_ssl.write_text("CA = 'codex-rejected-cas.pem'\n", encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError, 'codex-rejected-cas\\.pem'):
+                build_mod.verify_build_python_ssl(ssl_file=marker_only_ssl, base_prefix=clean_prefix)
+
+            # 3. Path(__file__).with_name(...) / 멀티라인 os.path.join(...) 상대 .pem 참조도 차단
+            for name, src in (
+                (
+                    'pathlib_pem_ssl.py',
+                    "from pathlib import Path\nCA = Path(__file__).with_name('custom-ca.pem')\n",
+                ),
+                (
+                    'multiline_pem_ssl.py',
+                    "import os\nCA = os.path.join(\n    os.path.dirname(__file__),\n    'custom-ca.pem',\n)\n",
+                ),
+            ):
+                p = root / name
+                p.write_text(src, encoding='utf-8')
+                with self.assertRaisesRegex(RuntimeError, '__file__'):
+                    build_mod.verify_build_python_ssl(ssl_file=p, base_prefix=clean_prefix)
+
+            # 4. build_windows.main() 진입 시에도 가드가 먼저 실행되어 패키징 전 중단
+            with patch.object(sys, 'base_prefix', str(codex_prefix)):
+                with self.assertRaisesRegex(RuntimeError, '비표준 사설 Python 런타임'):
+                    build_mod.main()
+
+    def test_probe_bundle_rejects_missing_python_ssl(self):
+        probe_bundle = _load_module('probe_bundle_ssl_mod', SCRIPTS_DIR / 'probe_bundle.py')
+        with tempfile.TemporaryDirectory(prefix='bmk-pb-ssl-') as tmp:
+            root = Path(tmp).resolve()
+            bundle = root / 'bundle'
+            bundle.mkdir()
+            (bundle / 'BMK-AI-Studio.exe').write_bytes(b'stub')
+
+            def fake_run(cmd, **kwargs):
+                report_path = Path(cmd[cmd.index('--self-test') + 1])
+                report_path.write_text(
+                    json.dumps({'passed': True, 'frozen': True, 'version': '0.10.1'}),
+                    encoding='utf-8',
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout=b'', stderr=b'')
+
+            with patch.object(probe_bundle.subprocess, 'run', side_effect=fake_run):
+                with self.assertRaises(RuntimeError):
+                    probe_bundle.probe(bundle, root / 'out')
+
     def test_tifffile_compressed_codecs_work_with_whitelist(self):
         pixels = (np.arange(8 * 6 * 3, dtype=np.uint16).reshape(6, 8, 3) * 500)
         with tempfile.TemporaryDirectory(prefix='bmk-tiff-') as tmp:
@@ -217,6 +281,7 @@ class Wave1ReleaseScriptsTests(unittest.TestCase):
                     'archive_sha256': manifest['archive_sha256'],
                     'manifest_sha256': summary['manifest_sha256'],
                     'exe_sha256': summary['exe_sha256'],
+                    'python_ssl': {'ok': True, 'openssl_version': 'OpenSSL 3.0'},
                 }),
                 encoding='utf-8',
             )
@@ -227,8 +292,8 @@ class Wave1ReleaseScriptsTests(unittest.TestCase):
         )
         (evidence / 'compiled-scan.json').write_text(
             json.dumps({
-                'cpu': {'app_modules_scanned': 10, 'private_marker_findings': 0, 'legacy_ui_bundled': False, 'installer_worker_bundled': False, 'exe_sha256': exe_hashes['cpu']},
-                'nvidia': {'app_modules_scanned': 10, 'private_marker_findings': 0, 'legacy_ui_bundled': False, 'installer_worker_bundled': False, 'exe_sha256': exe_hashes['nvidia']},
+                'cpu': {'app_modules_scanned': 10, 'private_marker_findings': 0, 'python_ssl_clean': True, 'legacy_ui_bundled': False, 'installer_worker_bundled': False, 'exe_sha256': exe_hashes['cpu']},
+                'nvidia': {'app_modules_scanned': 10, 'private_marker_findings': 0, 'python_ssl_clean': True, 'legacy_ui_bundled': False, 'installer_worker_bundled': False, 'exe_sha256': exe_hashes['nvidia']},
             }),
             encoding='utf-8',
         )
@@ -348,6 +413,23 @@ class Wave1ReleaseScriptsTests(unittest.TestCase):
                 finalize_mod.finalize_release(version, 180, 26, 'review', '리뷰', root=root)
             scan_file.write_text(json.dumps(full_scan), encoding='utf-8')
 
+            # 3b. python_ssl_clean 또는 result.json의 python_ssl.ok 누락 시 거부
+            no_ssl_scan = json.loads(json.dumps(full_scan))
+            no_ssl_scan['cpu'].pop('python_ssl_clean', None)
+            scan_file.write_text(json.dumps(no_ssl_scan), encoding='utf-8')
+            with self.assertRaises(RuntimeError):
+                finalize_mod.finalize_release(version, 180, 26, 'review', '리뷰', root=root)
+            scan_file.write_text(json.dumps(full_scan), encoding='utf-8')
+
+            cpu_result_file = evidence / 'CPU' / 'result.json'
+            orig_cpu_result = cpu_result_file.read_text(encoding='utf-8')
+            no_ssl_result = json.loads(orig_cpu_result)
+            no_ssl_result.pop('python_ssl', None)
+            cpu_result_file.write_text(json.dumps(no_ssl_result), encoding='utf-8')
+            with self.assertRaises(RuntimeError):
+                finalize_mod.finalize_release(version, 180, 26, 'review', '리뷰', root=root)
+            cpu_result_file.write_text(orig_cpu_result, encoding='utf-8')
+
             # 4. 지정한 --qt-version이 배포 manifest build.qt와 다르면 거부
             with self.assertRaises(RuntimeError):
                 finalize_mod.finalize_release(version, 180, 26, 'review', '리뷰', qt_version='6.10.0', root=root)
@@ -466,6 +548,12 @@ class Wave1ReleaseScriptsTests(unittest.TestCase):
         self.assertTrue(any('alice' in s for s in extracted), extracted)
         self.assertIn('token_in_set', extracted)
         self.assertIn('bytes_secret_marker', extracted)
+
+        # stdlib ssl 바이트코드에 사설 동반 PEM 마커가 혼입되면 즉시 탐지
+        bad_ssl = compile("CA = 'codex-rejected-cas.pem'\n", 'ssl.py', 'exec')
+        clean_ssl = compile("CA = 'server_auth'\n", 'ssl.py', 'exec')
+        self.assertEqual(scan_mod.scan_ssl_code(bad_ssl), ['codex-rejected-cas.pem'])
+        self.assertEqual(scan_mod.scan_ssl_code(clean_ssl), [])
 
     def test_snapshot_previous_releases_excludes_drafts(self):
         snap_mod = _load_module('release_snap_mod', RELEASE_DIR / 'snapshot_and_ci.py')

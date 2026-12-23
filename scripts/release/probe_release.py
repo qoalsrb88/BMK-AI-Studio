@@ -102,6 +102,7 @@ def probe_release(
         or not data.get('public_zip_update_ui')
         or data.get('gpu', {}).get('device') != expected_device
         or data.get('tls_backend') != 'schannel'
+        or not (data.get('python_ssl') or {}).get('ok')
         or data.get('version') != paths['version']
         or not data.get('frozen')
         or 'custom_data_copy_restart' not in data.get('advanced_checks', [])
@@ -123,6 +124,7 @@ def probe_release(
         'isolated_path': True,
         'data_copy_restart': True,
         'tls_backend': data['tls_backend'],
+        'python_ssl': data['python_ssl'],
         'public_zip_update_ui': True,
         'model': data['gpu'],
         'another_physical_pc': False,

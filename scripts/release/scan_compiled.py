@@ -18,6 +18,7 @@ FORBIDDEN_LEGACY_MODULES = frozenset({
     'bmk_studio.legacy_update_dialog',
     'bmk_studio.installer_worker',
 })
+FORBIDDEN_SSL_MARKERS = ('codex-rejected-cas.pem',)
 
 
 def iter_code_strings(code: types.CodeType):
@@ -38,8 +39,18 @@ def iter_code_strings(code: types.CodeType):
     yield from _walk(code)
 
 
+def scan_ssl_code(code: types.CodeType) -> list[str]:
+    """패키징된 stdlib ssl 바이트코드에 번들 누락 위험 사설 CA 마커가 있는지 검사합니다."""
+    hits: list[str] = []
+    for value in iter_code_strings(code):
+        for marker in FORBIDDEN_SSL_MARKERS:
+            if marker in value:
+                hits.append(marker)
+    return hits
+
+
 def scan_executable(exe_path: Path) -> dict:
-    """단일 PyInstaller EXE 내부 PYZ.pyz의 bmk_studio 모듈을 검사합니다."""
+    """단일 PyInstaller EXE 내부 PYZ.pyz의 bmk_studio 모듈과 stdlib ssl 모듈을 검사합니다."""
     exe_path = Path(exe_path)
     if not exe_path.is_file():
         raise FileNotFoundError(f'검사할 실행 파일이 없습니다: {exe_path}')
@@ -59,15 +70,20 @@ def scan_executable(exe_path: Path) -> dict:
                 if pattern.search(value):
                     findings.append({'module': name, 'type': label})
 
+    if 'ssl' not in pyz.toc:
+        raise RuntimeError(f'PYZ.pyz에서 stdlib ssl 모듈을 찾지 못했습니다: {exe_path}')
+    ssl_findings = scan_ssl_code(pyz.extract('ssl'))
     legacy = 'bmk_studio.legacy_update_dialog' in modules
     installer = 'bmk_studio.installer_worker' in modules
-    if findings or legacy or installer:
+    if findings or ssl_findings or legacy or installer:
         raise RuntimeError(
-            f'컴파일된 번들 정책 위반({exe_path.name}): findings={findings}, legacy={legacy}, installer={installer}'
+            f'컴파일된 번들 정책 위반({exe_path.name}): findings={findings}, '
+            f'ssl_findings={ssl_findings}, legacy={legacy}, installer={installer}'
         )
     return {
         'app_modules_scanned': len(modules),
         'private_marker_findings': 0,
+        'python_ssl_clean': True,
         'legacy_ui_bundled': legacy,
         'installer_worker_bundled': installer,
         'exe_sha256': sha256_file(exe_path),
