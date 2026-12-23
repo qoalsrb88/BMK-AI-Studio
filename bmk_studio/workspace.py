@@ -28,12 +28,12 @@ def action(text,callback):
     widget=QPushButton(text);widget.clicked.connect(callback);return widget
 
 def bar(*items):
-    """Toolbar row: widgets keep their natural width; None inserts a stretch; (widget, n) gives that widget stretch n."""
+    """Toolbar row: widgets keep their natural width and stay vertically centered; None inserts a stretch; (widget, n) gives that widget stretch n."""
     host=QWidget();layout=QHBoxLayout(host);layout.setContentsMargins(0,0,0,0);layout.setSpacing(8)
     for item in items:
         if item is None:layout.addStretch(1)
-        elif isinstance(item,tuple):layout.addWidget(item[0],item[1])
-        else:layout.addWidget(item)
+        elif isinstance(item,tuple):layout.addWidget(item[0],item[1],Qt.AlignmentFlag.AlignVCenter)
+        else:layout.addWidget(item,0,Qt.AlignmentFlag.AlignVCenter)
     return host
 
 # Library panes: filters, cards, info panel. The info panel default leaves room for its tab titles.

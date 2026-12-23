@@ -1013,7 +1013,9 @@ class NotesMixin:
         text, off = _lazy_attr('compile_loras')(loras) if loras else ('', [])
         if self.lora_view.toPlainText() != text:
             self.lora_view.setPlainText(text)
-        self.lora_off.setText('사용 안 함으로 제외: ' + ', '.join(off) if off else '')
+        off_text = '사용 안 함으로 제외: ' + ', '.join(off) if off else ''
+        self.lora_off.setText(off_text)
+        self.lora_off.setToolTip(off_text)
         self.lora_off.setVisible(bool(off))
         self.lora_box.setVisible(bool(text or off))
 

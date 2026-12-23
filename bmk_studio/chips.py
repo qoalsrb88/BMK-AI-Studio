@@ -60,15 +60,42 @@ class Flow(QWidget):
 
     def arrange(self):
         available = self.width()
-        width = max(available, 1); x = y = row = 0
+        width = max(available, 1)
+        rows = []
+        cur_row = []
+        x = 0
+        row_h = 0
         for widget in self.widgets:
-            if widget.isHidden(): continue
+            if widget.isHidden():
+                continue
             widget.ensurePolished()
             hint = self._fit_widget(widget, available)
             item_w = min(hint.width(), width) if available > 20 else hint.width()
-            if x and x + item_w > width: x = 0; y += row + self.gap; row = 0
-            widget.setGeometry(x, y, item_w, hint.height()); x += item_w + self.gap; row = max(row, hint.height())
-        height = y + row
+            item_h = hint.height()
+            if cur_row and x + item_w > width:
+                rows.append((cur_row, row_h))
+                cur_row = []
+                x = 0
+                row_h = 0
+            cur_row.append((widget, x, item_w, item_h))
+            x += item_w + self.gap
+            row_h = max(row_h, item_h)
+        if cur_row:
+            rows.append((cur_row, row_h))
+
+        y = 0
+        for row_items, rh in rows:
+            for idx, (widget, wx, item_w, item_h) in enumerate(row_items):
+                if (
+                    idx == len(row_items) - 1
+                    and available > 20
+                    and widget.property('_flow_align_right')
+                ):
+                    wx = max(wx, width - item_w)
+                wy = y + (rh - item_h) // 2
+                widget.setGeometry(wx, wy, item_w, item_h)
+            y += rh + self.gap
+        height = max(0, y - self.gap) if rows else 0
         if self.minimumHeight() != height or self.maximumHeight() != height:
             self.setFixedHeight(height); self.updateGeometry()
             parent = self.parentWidget()
@@ -78,9 +105,9 @@ class Flow(QWidget):
                     parent.layout().activate()
 
 
-def flow(*widgets):
+def flow(*widgets, spacing=8):
     """Widgets in a wrapping row, so narrow panels stack them instead of growing wider."""
-    host = Flow()
+    host = Flow(spacing)
     for widget in widgets: host.add(widget)
     return host
 

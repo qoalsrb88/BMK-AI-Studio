@@ -93,15 +93,30 @@ def ghost(button, labelled=False):
     return button
 
 
+def _preserves_grid(layout):
+    if layout.property('keepGrid'):
+        return True
+    # PySide6에서 QLayout.parentWidget()은 내부 C++ 스크롤 컨테이너의 소유권을 건드릴 수 있으므로 parent() 체인을 사용합니다.
+    parent = layout.parent()
+    while parent is not None and isinstance(parent, QLayout):
+        if parent.property('keepGrid'):
+            return True
+        parent = parent.parent()
+    return bool(parent is not None and parent.property('keepGrid'))
+
+
 def on_grid(root):
     """Move the layouts under `root` onto the spacing scale.
 
     Qt's own defaults (6 px gaps, 9 to 11 px margins) are off the 4 px grid, and most layouts are built without
     setting either. Any gap or margin that is not a multiple of 4 becomes SPACE[1]; values already on the grid stay.
+    Layouts whose layout or owning widget sets `keepGrid=True` preserve their explicit spacing and margins.
     Call it once a window or dialog is fully built.
     """
     step = SPACE[1]
     for layout in root.findChildren(QLayout):
+        if _preserves_grid(layout):
+            continue
         if isinstance(layout, (QGridLayout, QFormLayout)):
             if layout.horizontalSpacing() % 4: layout.setHorizontalSpacing(step)
             if layout.verticalSpacing() % 4: layout.setVerticalSpacing(step)

@@ -518,8 +518,8 @@ class TaggingMixin:
 
         tags = QWidget()
         tl = QVBoxLayout(tags)
-        tl.setContentsMargins(4, 6, 8, 12)
-        tl.setSpacing(10)
+        tl.setContentsMargins(4, 8, 8, 12)
+        tl.setSpacing(8)
 
         # ── 호환 상태 모델 위젯 (실제 설정은 통합 설정 허브의 'AI 태깅 (WD v3)' 탭에서 편집) ──
         self._hidden_tag_controls = QWidget(tags)
@@ -556,7 +556,7 @@ class TaggingMixin:
         self.syntax_combo.setCurrentIndex(max(0, self.syntax_combo.findData(self.tag_format['syntax_mode'])))
 
         # ── 카드 1: AI 태깅 · V5 보강 액션 카드 ──
-        action_card = CardFrame()
+        action_card = CardFrame(margins=(10, 8, 10, 8), spacing=6)
         self.tag_wd_pill = StatusPill('WD 미설정', 'idle', clickable=True)
         self.tag_wd_pill.clicked.connect(lambda: self.open_settings('tagging'))
         self.tag_vlm_pill = StatusPill('VLM 미설정', 'idle', clickable=True)
@@ -587,7 +587,7 @@ class TaggingMixin:
         queue_menu.addAction('VLM 백엔드·API 키 설정…', lambda: self.open_settings('vlm'))
         queue_menu.addAction('태깅 모델 메모리 해제', self.unload_tagger)
         self.queue_button.setMenu(queue_menu)
-        action_card.add(flow(self.tag_button, self.vlm_button, self.batch_button, self.queue_button))
+        action_card.add(flow(self.tag_button, self.vlm_button, self.batch_button, self.queue_button, spacing=6))
 
         self.vlm_scope_combo = QComboBox()
         self.vlm_scope_combo.addItem('VLM 대상: 원본 전체', 'source')
@@ -677,7 +677,7 @@ class TaggingMixin:
         _sync_threshold_summary()
 
         # ── 카드 3: 추출 프리셋 4분할 & 문법/언어 컨트롤 카드 ──
-        controls_card = CardFrame()
+        controls_card = CardFrame(margins=(10, 8, 10, 8), spacing=7)
         self.preset_seg = SegmentedBar([(p['id'], p['label'], p['description']) for p in EXTRACTION_PRESETS])
         self.preset_seg.set_current_data(self.preset_combo.currentData())
         controls_card.add(self.preset_seg)
@@ -752,8 +752,9 @@ class TaggingMixin:
 
         self.reset_toggles_btn = button('선택 복원', self._reset_tag_toggles)
         self.reset_toggles_btn.setProperty('link', True)
+        self.reset_toggles_btn.setProperty('_flow_align_right', True)
 
-        self.options_flow = flow(self.syntax_seg, self.lang_seg, self.design_props_check, self.reset_toggles_btn)
+        self.options_flow = flow(self.syntax_seg, self.lang_seg, self.design_props_check, self.reset_toggles_btn, spacing=6)
         controls_card.add(self.options_flow)
 
         self.tag_pack_notice = caption('', 'muted')
@@ -774,7 +775,7 @@ class TaggingMixin:
         tl.addWidget(controls_card)
 
         # ── 카드 4: 복사 프롬프트 카드 (시맨틱 컬러 하이라이트 + 드래그 리사이즈 그립) ──
-        copy_card = CardFrame(variant='accent', margins=(10, 10, 10, 4), spacing=7)
+        copy_card = CardFrame(variant='accent', margins=(10, 8, 10, 4), spacing=6)
         preview_head_label = QLabel('복사 프롬프트')
         preview_head_label.setProperty('role', 'cardTitle')
         self.tag_preview_count = QLabel('태그 0개')
@@ -815,7 +816,7 @@ class TaggingMixin:
         tag_more.setMenu(more_tags)
 
         copy_card.add(bar(preview_head_label, self.tag_preview_count, None, self.copy_main_btn))
-        copy_card.add(flow(append_btn, self.line_break_check, self.view_mode_btn, tag_more))
+        copy_card.add(flow(append_btn, self.line_break_check, self.view_mode_btn, tag_more, spacing=6))
 
         self.tag_preview = RichPromptPreview()
         copy_card.add(self.tag_preview)
@@ -824,7 +825,7 @@ class TaggingMixin:
         tl.addWidget(copy_card)
 
         # ── 카드 5: VLM 심층 보강 결과 바이올렛 카드 ──
-        self.vlm_card = CardFrame(variant='vlm')
+        self.vlm_card = CardFrame(variant='vlm', margins=(10, 8, 10, 8), spacing=6)
         self.vlm_meta_label = QLabel('V5 보강')
         self.vlm_meta_label.setProperty('role', 'cardTitle')
         self.vlm_toggle_all_btn = button('전체 끄기', self._toggle_all_vlm_chips)
@@ -872,16 +873,17 @@ class TaggingMixin:
         tl.addWidget(self.vlm_card)
 
         # ── 카드 6: 시맨틱 태그 칩 카드 + 영구 제외 + 프리셋 제외 접이식 ──
-        chips_card = CardFrame()
+        chips_card = CardFrame(margins=(10, 8, 10, 8), spacing=6)
         chips_title = QLabel('단부루 추출 태그')
         chips_title.setProperty('role', 'cardTitle')
-        chips_hint = caption('호버: 영문↔한글 대조 · ×: 영구 제외', 'micro')
+        chips_hint = caption('호버: 한·영 · ×: 제외', 'micro')
         chips_card.add(bar(chips_title, None, chips_hint))
 
         self.tag_chips_host = QWidget()
+        self.tag_chips_host.setProperty('keepGrid', True)
         self.tag_chips_layout = QVBoxLayout(self.tag_chips_host)
         self.tag_chips_layout.setContentsMargins(0, 0, 0, 0)
-        self.tag_chips_layout.setSpacing(7)
+        self.tag_chips_layout.setSpacing(6)
         chips_card.add(self.tag_chips_host)
 
         self.tag_list = HintListWidget(

@@ -97,6 +97,7 @@ class BreadcrumbBar(QWidget):
 
     def __init__(self,parent=None):
         super().__init__(parent)
+        self.setProperty('keepGrid',True)
         self._layout=QHBoxLayout(self)
         self._layout.setContentsMargins(2,0,2,0)
         self._layout.setSpacing(2)
@@ -122,12 +123,12 @@ class BreadcrumbBar(QWidget):
             if idx>0:
                 sep=QLabel('/')
                 sep.setProperty('role','muted')
-                self._layout.addWidget(sep)
+                self._layout.addWidget(sep,0,Qt.AlignmentFlag.AlignVCenter)
             if full_path is None:
                 dots=QLabel('…')
                 dots.setProperty('role','muted')
                 dots.setToolTip(self._path)
-                self._layout.addWidget(dots)
+                self._layout.addWidget(dots,0,Qt.AlignmentFlag.AlignVCenter)
                 continue
             shown=label if len(label)<=24 else label[:21]+'…'
             btn=QPushButton(shown)
@@ -137,7 +138,7 @@ class BreadcrumbBar(QWidget):
             btn.setToolTip(full_path)
             btn.setProperty('full_path',full_path)
             btn.clicked.connect(lambda _checked=False,target=full_path:self.navigateRequested.emit(target))
-            self._layout.addWidget(btn)
+            self._layout.addWidget(btn,0,Qt.AlignmentFlag.AlignVCenter)
             self._buttons.append(btn)
         self._layout.addStretch(1)
         self.show()

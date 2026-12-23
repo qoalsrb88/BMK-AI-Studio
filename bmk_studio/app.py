@@ -792,10 +792,11 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         wl.addWidget(work_editor_card,6)
         # Read-only LoRA line, shown only for a note that keeps LoRA settings; same order as the ComfyUI notes node.
         self.lora_box=CardFrame(variant='subtle',margins=(10,8,10,8),spacing=5);ll=self.lora_box.body_layout
-        self.lora_view=PromptEdit();self.lora_view.setReadOnly(True);self.lora_view.setMaximumHeight(80);self.lora_view.setPlaceholderText('사용 중인 LoRA가 없습니다')
+        self.lora_view=PromptEdit();self.lora_view.setReadOnly(True);self.lora_view.setMaximumHeight(68);self.lora_view.setPlaceholderText('사용 중인 LoRA가 없습니다')
         self.lora_view.setToolTip('ComfyUI 노트 노드가 복사하는 LoRA 텍스트입니다. 더블클릭하거나 편집 버튼을 누르면 LoRA 목록을 바로 수정합니다.')
         self.lora_view.viewport().installEventFilter(self)
-        self.lora_off=caption('');self.lora_off.setWordWrap(True)
+        # wordWrap=True는 QScrollArea에서 heightForWidth()를 유발해 모든 QPlainTextEdit을 192px로 팽창시키므로 1줄 + 툴팁으로 유지합니다.
+        self.lora_off=caption('');self.lora_off.setWordWrap(False);self.lora_off.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed)
         lora_copy=button('',lambda:self.copy_text(self.lora_view.toPlainText()));decorate(lora_copy,'copy');ghost(lora_copy)
         lora_copy.setFixedSize(CONTROL,CONTROL);lora_copy.setToolTip('LoRA 전체 복사');lora_copy.setAccessibleName('LoRA 전체 복사')
         lora_copy.setEnabled(bool(self.lora_view.toPlainText()))

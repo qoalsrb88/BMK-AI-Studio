@@ -552,14 +552,14 @@ def build_stylesheet(t: dict, asset_fn, *, font_size: int = FONT_SIZE_DEFAULT) -
         background: {well};
         border: 1px solid {border};
         border-radius: 8px;
-        padding: 2px;
+        padding: 0px;
     }}
     QPushButton[seg="true"] {{
         background: transparent;
         color: {muted};
         border: 1px solid transparent;
         border-radius: 6px;
-        padding: 4px 4px;
+        padding: 3px 6px;
         min-height: 20px;
         min-width: 0px;
         font-size: {fs_micro}px;

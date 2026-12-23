@@ -268,8 +268,60 @@ try:
     w.apply_appearance()
     app.processEvents()
     assert current_font_size() == 14
+
+    # 9. 공용 레이아웃·여백·정렬 마감 회귀 검증 (keepGrid · Flow 수직 중앙 정렬 · bar() 정렬 · 노트 탭 세로 균형)
+    for seg in (w.preset_seg, w.syntax_seg, w.lang_seg):
+        m = seg.layout().contentsMargins()
+        assert (m.left(), m.top(), m.right(), m.bottom()) == (3, 3, 3, 3)
+        assert seg.layout().spacing() == 2
+    bm = w.disk_browser.breadcrumbs.layout().contentsMargins()
+    assert (bm.left(), bm.top(), bm.right(), bm.bottom()) == (2, 0, 2, 0)
+    assert w.disk_browser.breadcrumbs.layout().spacing() == 2
+    assert w.general_slider.layout().spacing() == 6
+    tm = w.toast.layout().contentsMargins()
+    assert (tm.left(), tm.top(), tm.right(), tm.bottom()) == (12, 8, 10, 8)
+    assert 'padding: 0px;' in app.styleSheet()
+
+    # Flow 2패스 수직 중앙 정렬 + 선택 복원 우측 정렬 확인
+    w.resize(1500, 960)
+    w.main_tabs.setCurrentIndex(1)
+    w.tabs.setCurrentIndex(2)
+    w.preset_combo.setCurrentIndex(w.preset_combo.findData('character-design'))
+    app.processEvents()
+    w.options_flow.arrange()
+    app.processEvents()
+    seg_geo = w.syntax_seg.geometry()
+    chk_geo = w.design_props_check.geometry()
+    if seg_geo.top() <= chk_geo.bottom() and chk_geo.top() <= seg_geo.bottom():
+        seg_cy = seg_geo.top() + seg_geo.height() / 2.0
+        chk_cy = chk_geo.top() + chk_geo.height() / 2.0
+        assert abs(seg_cy - chk_cy) <= 2.0, f'Flow vertical center mismatch: {seg_cy} vs {chk_cy}'
+
+    # 노트 탭 1500x960에서 LoRA + 비활성 LoRA가 열린 상태에서도 하단 메모·노트 저장 바가 스크롤 없이 노출
+    lora_nid = w.store.save_note(
+        '레이아웃 균형 확인',
+        {
+            'prompt': 'masterpiece, 1girl, silver hair, moonlight',
+            'negative': 'lowres, bad anatomy',
+            'notes': '세로 균형 회귀 검증용 메모',
+            'loras': [
+                {'name': 'styles/knight_v2.safetensors', 'strength': 0.85, 'enabled': True},
+                {'name': 'experimental/old.safetensors', 'strength': 0.4, 'enabled': False},
+            ],
+        },
+        category='캐릭터/의상',
+    )
+    w.main_tabs.setCurrentIndex(2)
+    w.open_note_id(lora_nid)
+    app.processEvents()
+    assert not w.note_editor_host.hasHeightForWidth()
+    assert w.memo.maximumHeight() > 10000
+    vp_h = w.note_editor_scroll.viewport().height()
+    assert w.note_editor_host.height() <= vp_h, f'note_editor_host ({w.note_editor_host.height()}) > viewport ({vp_h})'
+    save_bottom = w.note_save_button.mapTo(w.note_editor_scroll.viewport(), w.note_save_button.rect().bottomLeft()).y()
+    assert save_bottom <= vp_h, f'note_save_button bottom ({save_bottom}) clipped below viewport ({vp_h})'
 finally:
     w.close()
     app.processEvents()
 
-print('PASS: FloatingBatchBar, quick filter pills, crop ratio pills, Space quick-look guards, Ctrl+K command palette, 3-theme prompt highlight')
+print('PASS: FloatingBatchBar, quick filter pills, crop ratio pills, Space quick-look guards, Ctrl+K command palette, 3-theme prompt highlight, layout polish')

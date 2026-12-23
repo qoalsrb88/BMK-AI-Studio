@@ -31,6 +31,7 @@ class CardFrame(QFrame):
     def __init__(self, variant: str = 'default', margins: tuple[int, int, int, int] = (10, 10, 10, 10), spacing: int = 8, parent=None):
         super().__init__(parent)
         self.setProperty('card', variant)
+        self.setProperty('keepGrid', True)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(*margins)
@@ -61,10 +62,11 @@ class CollapsibleCard(QFrame):
         self.key = key
         self.default = expanded
         self.setProperty('card', variant)
+        self.setProperty('keepGrid', True)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 8, 10, 8)
+        outer.setContentsMargins(10, 7, 10, 7)
         outer.setSpacing(0)
 
         head_row = QHBoxLayout()
@@ -83,11 +85,12 @@ class CollapsibleCard(QFrame):
         self.summary_label.setProperty('role', 'summary')
         self.summary_label.setVisible(bool(summary))
 
-        head_row.addWidget(self.header, 1)
-        head_row.addWidget(self.summary_label, 0, Qt.AlignmentFlag.AlignRight)
+        head_row.addWidget(self.header, 1, Qt.AlignmentFlag.AlignVCenter)
+        head_row.addWidget(self.summary_label, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         outer.addLayout(head_row)
 
         self.body = QWidget()
+        self.body.setProperty('keepGrid', True)
         self.body_layout = QVBoxLayout(self.body)
         self.body_layout.setContentsMargins(0, 8, 0, 0)
         self.body_layout.setSpacing(8)
@@ -145,13 +148,14 @@ class SegmentedBar(QFrame):
     def __init__(self, items: list[tuple[object, str, str]], *, compact: bool = False, parent=None):
         super().__init__(parent)
         self.setProperty('segGroup', True)
+        self.setProperty('keepGrid', True)
         self._buttons: list[QPushButton] = []
         self._data_list: list[object] = []
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setContentsMargins(3, 3, 3, 3)
         layout.setSpacing(2)
 
         for idx, item in enumerate(items):
@@ -216,6 +220,7 @@ class SliderField(QWidget):
         parent=None,
     ):
         super().__init__(parent)
+        self.setProperty('keepGrid', True)
         self._min = float(minimum)
         self._max = float(maximum)
         self._step = max(1e-6, float(step))
@@ -230,7 +235,7 @@ class SliderField(QWidget):
         self.label = QLabel(label)
         self.label.setProperty('role', 'muted')
         self.label.setMinimumWidth(84)
-        layout.addWidget(self.label)
+        layout.addWidget(self.label, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.minus_btn: QPushButton | None = None
         self.plus_btn: QPushButton | None = None
@@ -239,7 +244,7 @@ class SliderField(QWidget):
             self.minus_btn.setFixedSize(22, 22)
             self.minus_btn.setStyleSheet('padding: 0; font-weight: 700;')
             self.minus_btn.clicked.connect(lambda: self.nudge(-1))
-            layout.addWidget(self.minus_btn)
+            layout.addWidget(self.minus_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.slider = QSlider(Qt.Orientation.Horizontal)
         if accent == 'vlm':
@@ -247,20 +252,20 @@ class SliderField(QWidget):
         self.slider.setRange(round(self._min * self._scale), round(self._max * self._scale))
         self.slider.setSingleStep(1)
         self.slider.setPageStep(max(1, round(self._scale * self._step * 5)))
-        layout.addWidget(self.slider, 1)
+        layout.addWidget(self.slider, 1, Qt.AlignmentFlag.AlignVCenter)
 
         if show_stepper:
             self.plus_btn = QPushButton('+')
             self.plus_btn.setFixedSize(22, 22)
             self.plus_btn.setStyleSheet('padding: 0; font-weight: 700;')
             self.plus_btn.clicked.connect(lambda: self.nudge(1))
-            layout.addWidget(self.plus_btn)
+            layout.addWidget(self.plus_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.value_label = QLabel('')
         self.value_label.setProperty('role', 'summary')
         self.value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.value_label.setMinimumWidth(36)
-        layout.addWidget(self.value_label)
+        layout.addWidget(self.value_label, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.reset_btn: QPushButton | None = None
         if default_value is not None:
@@ -268,7 +273,7 @@ class SliderField(QWidget):
             self.reset_btn.setFixedHeight(24)
             self.reset_btn.setStyleSheet('padding: 0 7px; font-size: 12px;')
             self.reset_btn.clicked.connect(lambda: self.set_value(self._default, emit=True))
-            layout.addWidget(self.reset_btn)
+            layout.addWidget(self.reset_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.slider.valueChanged.connect(self._on_slider_changed)
         self.set_value(value, emit=False)
@@ -378,6 +383,7 @@ class ToastOverlay(QFrame):
     def __init__(self, parent: QWidget):
         super().__init__(parent)
         self.setObjectName('toastCard')
+        self.setProperty('keepGrid', True)
         self.setWindowFlags(Qt.WindowType.SubWindow)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 8, 10, 8)
