@@ -5,7 +5,7 @@ from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QActionGroup, QColor, QFont, QPainter, QPixmap
 from PySide6.QtWidgets import QGraphicsScene, QGraphicsView, QMenu
 
-from .appearance import CANVAS, CANVAS_TEXT
+from .appearance import CANVAS, CANVAS_TEXT, font_size, make_app_font
 from .crop_ui import CropInteraction
 
 
@@ -47,7 +47,7 @@ class Viewer(CropInteraction, QGraphicsView):
             return
         item = self.scene().addText(self.placeholder)
         item.setDefaultTextColor(QColor(CANVAS_TEXT))
-        item.setFont(QFont('Malgun Gothic', 13))
+        item.setFont(make_app_font(font_size() + 2))
         item.setTextWidth(min(460, max(200, self.viewport().width() - 48)))
         option = item.document().defaultTextOption()
         option.setAlignment(Qt.AlignmentFlag.AlignCenter)

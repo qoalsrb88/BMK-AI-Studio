@@ -265,8 +265,8 @@ class SliderField(QWidget):
         self.reset_btn: QPushButton | None = None
         if default_value is not None:
             self.reset_btn = QPushButton('기본')
-            self.reset_btn.setFixedHeight(22)
-            self.reset_btn.setStyleSheet('padding: 0 6px; font-size: 11px;')
+            self.reset_btn.setFixedHeight(24)
+            self.reset_btn.setStyleSheet('padding: 0 7px; font-size: 12px;')
             self.reset_btn.clicked.connect(lambda: self.set_value(self._default, emit=True))
             layout.addWidget(self.reset_btn)
 

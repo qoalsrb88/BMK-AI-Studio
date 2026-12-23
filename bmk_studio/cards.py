@@ -1,6 +1,6 @@
 """Shared card painting for image grids: rounded hover/selection, two-line captions, badges."""
 from PySide6.QtCore import Qt, QRect, QRectF
-from PySide6.QtGui import QPainter, QColor, QPen, QPainterPath
+from PySide6.QtGui import QPainter, QColor, QPen, QPainterPath, QFont
 from PySide6.QtWidgets import QStyle
 from .appearance import tokens
 
@@ -36,6 +36,7 @@ def paint_card(painter, option, rect, draw_content, title, badge=None, current=F
     is_dark = bool(t.get('is_dark', False))
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
     if selected or hover or current:
@@ -79,7 +80,10 @@ def paint_card(painter, option, rect, draw_content, title, badge=None, current=F
     else:
         draw_content(painter, content)
 
-    painter.setFont(option.font)
+    caption_font = QFont(option.font)
+    caption_font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+    caption_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+    painter.setFont(caption_font)
     painter.setPen(QColor(t['fg']))
     lines = wrap_lines(metrics, title, rect.width() - 2 * PAD)
     y = rect.bottom() - text_height + (text_height - len(lines) * spacing) // 2
@@ -92,9 +96,11 @@ def paint_card(painter, option, rect, draw_content, title, badge=None, current=F
         y += spacing
 
     # 배지: 반투명 다크 백드롭 + 선명한 대비 텍스트 (밝은/어두운 썸네일 모두에서 판독성 유지)
-    badge_font = option.font
-    if badge_font.pointSizeF() > 0:
-        badge_font.setPointSizeF(max(8.5, badge_font.pointSizeF() - 0.5))
+    badge_font = QFont(caption_font)
+    if badge_font.pixelSize() > 0:
+        badge_font.setPixelSize(max(11, badge_font.pixelSize() - 2))
+    elif badge_font.pointSizeF() > 0:
+        badge_font.setPointSizeF(max(8.5, badge_font.pointSizeF() - 1.0))
     badge_font.setBold(True)
     painter.setFont(badge_font)
     inset = 5

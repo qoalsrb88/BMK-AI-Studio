@@ -1,11 +1,17 @@
 """모듈형 QSS 컴파일러 — 디자인 토큰 단일 진실 공급원(SSOT) 기반."""
 from __future__ import annotations
 
-from .tokens import pick_ui_font_family
+from .tokens import FONT_SIZE_DEFAULT, normalize_font_size, pick_ui_font_family
 
 
-def build_stylesheet(t: dict, asset_fn) -> str:
-    """테마 토큰 딕셔너리와 SVG 에셋 경로 생성기로 전체 앱 QSS를 컴파일합니다."""
+def build_stylesheet(t: dict, asset_fn, *, font_size: int = FONT_SIZE_DEFAULT) -> str:
+    """테마 토큰 딕셔너리·글꼴 크기(13~16px)·SVG 에셋 생성기로 전체 앱 QSS를 컴파일합니다."""
+    fs_body = normalize_font_size(font_size)
+    fs_sub = max(12, fs_body - 1)
+    fs_micro = max(12, fs_body - 2)
+    fs_card = fs_body
+    fs_mark = fs_body + 1
+    fs_title = fs_body + 2
     bg = t['bg']
     surface = t['surface']
     surface2 = t['surface2']
@@ -57,7 +63,7 @@ def build_stylesheet(t: dict, asset_fn) -> str:
     return f'''
     QWidget {{
         font-family: {font_family};
-        font-size: 13px;
+        font-size: {fs_body}px;
         color: {fg};
     }}
     QMainWindow, QDialog, QMessageBox {{
@@ -74,7 +80,7 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #1d4ed8, stop:1 #0f766e);
         color: #f8fafc;
         border-radius: 8px;
-        font-size: 14px;
+        font-size: {fs_mark}px;
         font-weight: 800;
         min-width: 28px;
         max-width: 28px;
@@ -82,7 +88,7 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         max-height: 28px;
     }}
     QLabel#brand {{
-        font-size: 15px;
+        font-size: {fs_title}px;
         font-weight: 700;
         color: {fg};
         padding: 0 4px 0 0;
@@ -91,7 +97,7 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         background: {surface};
         color: {muted};
         border-top: 1px solid {border};
-        font-size: 12px;
+        font-size: {fs_sub}px;
     }}
     QStatusBar::item {{ border: 0; }}
 
@@ -140,7 +146,7 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         border: 1px solid {accent_border};
         border-radius: 8px;
         padding: 8px 11px;
-        font-size: 14px;
+        font-size: {fs_mark}px;
     }}
     QListWidget#paletteList {{
         background: {well};
@@ -166,7 +172,7 @@ def build_stylesheet(t: dict, asset_fn) -> str:
     QFrame#floatingBatchBar QPushButton {{
         padding: 4px 10px;
         min-height: 18px;
-        font-size: 12px;
+        font-size: {fs_sub}px;
         border-radius: 8px;
     }}
     QPushButton[breadcrumb="true"] {{
@@ -176,7 +182,7 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         border-radius: 9px;
         padding: 2px 8px;
         min-height: 18px;
-        font-size: 12px;
+        font-size: {fs_sub}px;
         font-weight: 600;
     }}
     QPushButton[breadcrumb="true"]:hover {{
@@ -191,7 +197,7 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         border-radius: 9px;
         padding: 2px 9px;
         min-height: 18px;
-        font-size: 12px;
+        font-size: {fs_sub}px;
         font-weight: 700;
     }}
     QPushButton[breadcrumb="current"]:hover {{
@@ -211,37 +217,37 @@ def build_stylesheet(t: dict, asset_fn) -> str:
     /* === 타이포그래피 라벨 === */
     QLabel {{ background: transparent; }}
     QLabel[role="section"] {{
-        font-size: 12px;
+        font-size: {fs_sub}px;
         font-weight: 700;
         color: {muted};
         padding: 6px 0 2px 0;
     }}
     QLabel[role="cardTitle"] {{
-        font-size: 13px;
+        font-size: {fs_card}px;
         font-weight: 700;
         color: {fg};
     }}
     QLabel[role="title"] {{
-        font-size: 15px;
+        font-size: {fs_title}px;
         font-weight: 700;
         color: {fg};
     }}
     QLabel[role="field"] {{
-        font-size: 12px;
+        font-size: {fs_sub}px;
         font-weight: 600;
         color: {fg};
     }}
     QLabel[role="muted"] {{
         color: {muted};
-        font-size: 12px;
+        font-size: {fs_sub}px;
     }}
     QLabel[role="micro"] {{
         color: {muted};
-        font-size: 11px;
+        font-size: {fs_micro}px;
     }}
     QLabel[role="summary"] {{
         color: {accent_fg};
-        font-size: 11px;
+        font-size: {fs_micro}px;
         font-weight: 600;
     }}
     QLabel[role="countPill"] {{
@@ -250,7 +256,7 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         border-radius: 9px;
         padding: 1px 7px;
         color: {accent_fg};
-        font-size: 11px;
+        font-size: {fs_micro}px;
         font-weight: 700;
     }}
 
@@ -261,9 +267,9 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         border-radius: 11px;
         padding: 2px 9px;
         color: {muted};
-        font-size: 11px;
+        font-size: {fs_micro}px;
         font-weight: 600;
-        min-height: 16px;
+        min-height: 18px;
     }}
     QLabel[statusPill="ok"], QPushButton[statusPill="ok"] {{
         background: {ok_bg};
@@ -271,9 +277,9 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         border-radius: 11px;
         padding: 2px 9px;
         color: {ok_fg};
-        font-size: 11px;
+        font-size: {fs_micro}px;
         font-weight: 700;
-        min-height: 16px;
+        min-height: 18px;
     }}
     QLabel[statusPill="vlm"], QPushButton[statusPill="vlm"] {{
         background: {vlm_bg};
@@ -281,9 +287,9 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         border-radius: 11px;
         padding: 2px 9px;
         color: {vlm_fg};
-        font-size: 11px;
+        font-size: {fs_micro}px;
         font-weight: 700;
-        min-height: 16px;
+        min-height: 18px;
     }}
     QLabel[statusPill="info"], QPushButton[statusPill="info"] {{
         background: {accent_bg};
@@ -291,9 +297,9 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         border-radius: 11px;
         padding: 2px 9px;
         color: {accent_fg};
-        font-size: 11px;
+        font-size: {fs_micro}px;
         font-weight: 700;
-        min-height: 16px;
+        min-height: 18px;
     }}
     QLabel[statusPill="warn"], QPushButton[statusPill="warn"] {{
         background: {warn_bg};
@@ -301,9 +307,9 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         border-radius: 11px;
         padding: 2px 9px;
         color: {warn_fg};
-        font-size: 11px;
+        font-size: {fs_micro}px;
         font-weight: 700;
-        min-height: 16px;
+        min-height: 18px;
     }}
     QPushButton[statusPill]:hover {{
         border-color: {border_strong};
@@ -464,8 +470,8 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         border: 0;
         color: {accent_fg};
         padding: 2px 4px;
-        min-height: 16px;
-        font-size: 12px;
+        min-height: 18px;
+        font-size: {fs_sub}px;
         font-weight: 600;
     }}
     QPushButton[link="true"]:hover {{
@@ -473,7 +479,7 @@ def build_stylesheet(t: dict, asset_fn) -> str:
     }}
     QPushButton[role="section"] {{
         text-align: left;
-        font-size: 12px;
+        font-size: {fs_sub}px;
         font-weight: 700;
         color: {fg};
         background: transparent;
@@ -495,9 +501,9 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         border: 1px solid {accent_border};
         border-radius: 11px;
         padding: 2px 9px;
-        font-size: 12px;
+        font-size: {fs_sub}px;
         font-weight: 600;
-        min-height: 16px;
+        min-height: 18px;
     }}
     QPushButton[chip="true"]:hover {{
         border-color: {accent};
@@ -508,17 +514,17 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         color: {muted};
         border-color: {border};
     }}
-    QPushButton[pillToggle="true"] {{
+    QPushButton[pillToggle="true"], QPushButton[pillToggle="amber"] {{
         background: {surface2};
         color: {muted};
         border: 1px solid {border};
-        border-radius: 11px;
-        padding: 2px 9px;
-        font-size: 11px;
+        border-radius: 12px;
+        padding: 3px 10px;
+        font-size: {fs_micro}px;
         font-weight: 600;
-        min-height: 18px;
+        min-height: 20px;
     }}
-    QPushButton[pillToggle="true"]:hover {{
+    QPushButton[pillToggle="true"]:hover, QPushButton[pillToggle="amber"]:hover {{
         color: {fg};
         border-color: {border_strong};
     }}
@@ -554,9 +560,9 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         border: 1px solid transparent;
         border-radius: 6px;
         padding: 4px 4px;
-        min-height: 18px;
+        min-height: 20px;
         min-width: 0px;
-        font-size: 11px;
+        font-size: {fs_micro}px;
         font-weight: 600;
     }}
     QPushButton[seg="true"]:hover {{
@@ -574,8 +580,8 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         border: 1px solid transparent;
         border-radius: 5px;
         padding: 2px 8px;
-        min-height: 16px;
-        font-size: 11px;
+        min-height: 18px;
+        font-size: {fs_micro}px;
         font-weight: 600;
     }}
     QPushButton[seg="compact"]:hover {{
@@ -631,7 +637,7 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         font-weight: 600;
     }}
     QTabBar#mainNav::tab {{
-        font-size: 13px;
+        font-size: {fs_card}px;
         padding: 8px 14px;
     }}
     QTabBar#segment::tab {{
@@ -642,7 +648,7 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         min-height: 18px;
         margin: 0 0 0 -1px;
         font-weight: 600;
-        font-size: 12px;
+        font-size: {fs_sub}px;
     }}
     QTabBar#segment[tight="true"]::tab {{ padding: 5px 6px; }}
     QTabBar#segment::tab:first, QTabBar#segment::tab:only-one {{
@@ -712,7 +718,7 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         border-bottom: 1px solid {border};
         padding: 6px 8px;
         font-weight: 700;
-        font-size: 12px;
+        font-size: {fs_sub}px;
     }}
 
     /* === 스크롤바 === */
@@ -755,7 +761,7 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         border-radius: 7px;
         min-height:22px;
         padding: 1px;
-        font-size: 12px;
+        font-size: {fs_sub}px;
         font-weight: 600;
         text-align: center;
         color: {fg};
@@ -784,7 +790,7 @@ def build_stylesheet(t: dict, asset_fn) -> str:
         border: 1px solid {border_strong};
         border-radius: 6px;
         padding: 6px 9px;
-        font-size: 12px;
+        font-size: {fs_sub}px;
     }}
     QSplitter::handle {{ background: transparent; }}
     QSplitter::handle:horizontal {{ width: 6px; }}

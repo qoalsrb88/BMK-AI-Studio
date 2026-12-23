@@ -63,6 +63,7 @@ class Flow(QWidget):
         width = max(available, 1); x = y = row = 0
         for widget in self.widgets:
             if widget.isHidden(): continue
+            widget.ensurePolished()
             hint = self._fit_widget(widget, available)
             item_w = min(hint.width(), width) if available > 20 else hint.width()
             if x and x + item_w > width: x = 0; y += row + self.gap; row = 0
@@ -70,6 +71,11 @@ class Flow(QWidget):
         height = y + row
         if self.minimumHeight() != height or self.maximumHeight() != height:
             self.setFixedHeight(height); self.updateGeometry()
+            parent = self.parentWidget()
+            if parent is not None:
+                parent.updateGeometry()
+                if parent.layout() is not None:
+                    parent.layout().activate()
 
 
 def flow(*widgets):

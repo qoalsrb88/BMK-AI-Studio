@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import data_location
-from ..appearance import CANVAS, CANVAS_DARK, THEME_LABELS, caption, on_grid
+from ..appearance import CANVAS, CANVAS_DARK, FONT_SIZE_CHOICES, FONT_SIZE_DEFAULT, THEME_LABELS, caption, normalize_font_size, on_grid
 from ..tag_format import normalize_vlm_weight
 from ..ui_helpers import button, fit_to_screen
 from ..vlm import (
@@ -134,7 +134,7 @@ class SettingsHubDialog(QDialog):
 
         self.nav = QListWidget()
         self.nav.setObjectName('settingsNav')
-        self.nav.setFixedWidth(184)
+        self.nav.setFixedWidth(210)
         self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         self.page_host = QWidget()
@@ -251,17 +251,27 @@ class SettingsHubDialog(QDialog):
         self.canvas_bg_combo.addItem(f'어두운 중립 매트 ({CANVAS_DARK})', 'dark')
         self.canvas_bg_combo.setCurrentIndex(max(0, self.canvas_bg_combo.findData(self.owner.appearance.get('canvas_bg', 'neutral'))))
 
+        # 글꼴 크기 선택 (theme_combo 뒤에 배치해 smoke_ux.py findChildren(QComboBox)[0] == theme 계약 유지)
+        self.font_size_combo = QComboBox()
+        self.font_size_combo.setAccessibleName('UI 글꼴 크기')
+        for px, label in FONT_SIZE_CHOICES:
+            self.font_size_combo.addItem(label, px)
+        cur_px = normalize_font_size(self.owner.appearance.get('font_size', FONT_SIZE_DEFAULT))
+        self.font_size_combo.setCurrentIndex(max(0, self.font_size_combo.findData(cur_px)))
+
         grid.addWidget(_field_block('화면 테마', self.theme_combo), 0, 0)
-        grid.addWidget(_field_block('미리보기 보간', self.interpolation_combo), 0, 1)
-        grid.addWidget(_field_block('가장자리 이동 여유', self.margin_spin), 1, 0)
-        grid.addWidget(_field_block('큰 미리보기 캔버스 배경', self.canvas_bg_combo), 1, 1)
+        grid.addWidget(_field_block('글꼴 크기 (전체 비례 · DirectWrite AA)', self.font_size_combo), 0, 1)
+        grid.addWidget(_field_block('미리보기 보간', self.interpolation_combo), 1, 0)
+        grid.addWidget(_field_block('가장자리 이동 여유', self.margin_spin), 1, 1)
+        grid.addWidget(_field_block('큰 미리보기 캔버스 배경', self.canvas_bg_combo), 2, 0, 1, 2)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         box = QWidget()
         box.setLayout(grid)
         card_theme.add(box)
         card_theme.add(_note(
-            '이동 여유는 화면 크기 기준이며 이미지 크기의 절반을 넘지 않습니다. 미리보기 우클릭으로도 보간을 변경할 수 있습니다.'
+            '글꼴 크기를 바꾸면 메뉴·버튼·프롬프트 입력창·태그 칩·카드 파일명이 함께 비례 조절됩니다. '
+            '이동 여유는 화면 크기 기준이며 이미지 크기의 절반을 넘지 않습니다.'
         ))
 
         lay.addWidget(card_theme)
@@ -1022,6 +1032,7 @@ class SettingsHubDialog(QDialog):
         # 전역 appearance 반영
         self.owner.appearance.update(
             theme=self.theme_combo.currentData(),
+            font_size=self.font_size_combo.currentData(),
             interpolation=self.interpolation_combo.currentData(),
             overscroll=self.margin_spin.value(),
             canvas_bg=self.canvas_bg_combo.currentData(),

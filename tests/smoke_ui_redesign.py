@@ -248,6 +248,26 @@ try:
         w.appearance['theme'] = theme
         w.apply_appearance()
         app.processEvents()
+
+    # 8. DirectWrite 안티앨리어싱·기본 14px·13~16px 설정 전환·★ 즐겨찾기 필 정렬 일관성 검증
+    from PySide6.QtGui import QFont
+    from bmk_studio.appearance import font_size as current_font_size
+    assert current_font_size() == 14
+    assert app.font().hintingPreference() == QFont.HintingPreference.PreferNoHinting
+    assert bool(app.font().styleStrategy() & QFont.StyleStrategy.PreferAntialias)
+    assert 'font-size: 11px' not in app.styleSheet()
+    assert abs(w._quick_fav_pill.sizeHint().height() - w._quick_tagged_pill.sizeHint().height()) <= 2
+
+    hub_font = SettingsHubDialog(w, initial_tab='display')
+    hub_font.font_size_combo.setCurrentIndex(hub_font.font_size_combo.findData(16))
+    hub_font._accept_all()
+    app.processEvents()
+    assert w.appearance['font_size'] == 16 and current_font_size() == 16 and app.font().pixelSize() == 16
+    assert 'font-size: 16px;' in app.styleSheet()
+    w.appearance['font_size'] = 14
+    w.apply_appearance()
+    app.processEvents()
+    assert current_font_size() == 14
 finally:
     w.close()
     app.processEvents()

@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..appearance import tokens
+from ..appearance import font_size, tokens
 from .tokens import rgba
 
 
@@ -90,6 +90,10 @@ class SemanticTagChip(QFrame):
         border_alpha = 0.32 if is_dark else 0.34
         hover_border = 0.62 if is_dark else 0.58
 
+        fs_chip = max(12, font_size() - 1)
+        fs_score = max(12, font_size() - 2)
+        fs_ban = font_size()
+
         if not self._active:
             self.setStyleSheet(
                 f"QFrame#semanticTagChip {{"
@@ -103,7 +107,7 @@ class SemanticTagChip(QFrame):
                 f"}}"
             )
             self.text_label.setStyleSheet(
-                f"color: {t['muted']}; font-size: 12px; text-decoration: line-through; background: transparent;"
+                f"color: {t['muted']}; font-size: {fs_chip}px; text-decoration: line-through; background: transparent;"
             )
         else:
             border_style = 'dashed' if self._override else 'solid'
@@ -121,15 +125,15 @@ class SemanticTagChip(QFrame):
                 f"}}"
             )
             self.text_label.setStyleSheet(
-                f"color: {t['fg']}; font-size: 12px; font-weight: 500; background: transparent;"
+                f"color: {t['fg']}; font-size: {fs_chip}px; font-weight: 500; background: transparent;"
             )
 
         if self.score_label is not None:
-            self.score_label.setStyleSheet(f"color: {t['muted']}; font-size: 11px; background: transparent;")
+            self.score_label.setStyleSheet(f"color: {t['muted']}; font-size: {fs_score}px; background: transparent;")
 
         if self.ban_btn is not None:
             self.ban_btn.setStyleSheet(
-                f"QPushButton {{ background: transparent; border: 0; color: {t['muted']}; font-size: 13px; padding: 0; min-height: 0; }}"
+                f"QPushButton {{ background: transparent; border: 0; color: {t['muted']}; font-size: {fs_ban}px; padding: 0; min-height: 0; }}"
                 f"QPushButton:hover {{ color: {t['danger']}; background: transparent; }}"
             )
 

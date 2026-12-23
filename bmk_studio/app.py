@@ -24,7 +24,8 @@ from .image_edit_ui import ImageEditMixin
 from .tagging_ui import TaggingMixin
 from .ui_helpers import button, row, replace_text, fit_to_screen
 from .viewer import Viewer
-from .appearance import apply_theme, decorate, icon, ghost, caption, tokens, on_grid, ElidedLabel, CANVAS, CANVAS_DARK, CANVAS_TEXT, CONTROL
+from .appearance import apply_theme, decorate, icon, ghost, caption, tokens, on_grid, ElidedLabel, CANVAS, CANVAS_DARK, CANVAS_TEXT, CONTROL, FONT_SIZE_DEFAULT, make_app_font
+from .ui.tokens import reset_font_cache
 from .ui.widgets import CardFrame, StatusPill, ToastOverlay, FloatingBatchBar
 from .hints import HintListWidget
 from .background import JobCenter
@@ -156,8 +157,9 @@ def configure_app(app):
         fonts=Path(os.environ.get('WINDIR','C:/Windows'))/'Fonts'
         for name in ('malgun.ttf','malgunbd.ttf','segoeui.ttf'):
             if (fonts/name).is_file():QFontDatabase.addApplicationFont(str(fonts/name))
-    app.setFont(QFont('Malgun Gothic',10))
-    app.setStyle('Fusion');apply_theme(app)
+        reset_font_cache()
+    app.setFont(make_app_font(FONT_SIZE_DEFAULT))
+    app.setStyle('Fusion');apply_theme(app, font_size=FONT_SIZE_DEFAULT)
 
 class Job(QThread):
     result = Signal(object)
@@ -236,7 +238,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.load_stamp=None
         self.closing_requested=False;self.closed=False
         appearance=self.store.state('appearance') or {}
-        apply_theme(QApplication.instance(),appearance.get('theme','light'))
+        apply_theme(QApplication.instance(),appearance.get('theme','light'),font_size=appearance.get('font_size',FONT_SIZE_DEFAULT))
         self.build()
         self.appearance=appearance
         self.apply_appearance(refresh_notes=False)
@@ -281,12 +283,35 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         return header
 
     def apply_appearance(self,refresh_notes=True):
-        changed=apply_theme(QApplication.instance(),self.appearance.get('theme','light'))
+        changed=apply_theme(
+            QApplication.instance(),
+            self.appearance.get('theme','light'),
+            font_size=self.appearance.get('font_size',FONT_SIZE_DEFAULT),
+        )
         canvas_color = CANVAS_DARK if self.appearance.get('canvas_bg') == 'dark' else CANVAS
         self.viewer.setBackgroundBrush(QColor(canvas_color))
         if changed:
             refresh_highlighting()
             if hasattr(self,'tag_chips_host'):self.render_tags()
+            if hasattr(self,'library'):
+                if self.library.records.rows:
+                    self.library.records.dataChanged.emit(
+                        self.library.records.index(0),
+                        self.library.records.index(len(self.library.records.rows)-1),
+                        [Qt.ItemDataRole.SizeHintRole],
+                    )
+                self.library.doItemsLayout()
+                if getattr(self,'active_workspace',None)=='work':
+                    from .workspace import filmstrip_height
+                    strip_h=filmstrip_height(self.library,96)
+                    self.library.setMinimumHeight(strip_h);self.library.setMaximumHeight(strip_h+10)
+                if hasattr(self,'floating_batch_bar') and self.floating_batch_bar.isVisible():
+                    self.floating_batch_bar.reposition()
+                self.library.viewport().update()
+            if hasattr(self,'disk_browser'):
+                self.disk_browser.resize_icons()
+            if hasattr(self,'viewer') and self.viewer.pixmap_item is None:
+                self.viewer.show_placeholder()
         for key,section in getattr(self,'sections',{}).items():section.set_expanded((self.appearance.get('sections') or {}).get(key,section.default))
         if refresh_notes and changed and hasattr(self,'notes'):self.refresh_notes()
         if hasattr(self,'note_tabs') and self.preview_index():self.set_tab_preview(self.preview_index(),True)  # recolor the icon for the theme

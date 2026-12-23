@@ -8,9 +8,26 @@ from PySide6.QtWidgets import QApplication, QPushButton, QLabel, QSizePolicy, QL
 
 from .ui.icons import PATHS
 from .ui.qss import build_stylesheet
-from .ui.tokens import THEMES, THEME_LABELS, SPACE, CONTROL, CANVAS, CANVAS_DARK, CANVAS_TEXT
+from .ui.tokens import (
+    THEMES,
+    THEME_LABELS,
+    SPACE,
+    CONTROL,
+    CANVAS,
+    CANVAS_DARK,
+    CANVAS_TEXT,
+    FONT_SIZE_DEFAULT,
+    FONT_SIZE_CHOICES,
+    normalize_font_size,
+    make_app_font,
+)
 
 _mode = 'light'
+_font_size = FONT_SIZE_DEFAULT
+
+
+def font_size() -> int:
+    return _font_size
 
 
 def tokens(mode=None):
@@ -130,21 +147,33 @@ def asset(name, color, size=24):
     return path.as_posix()
 
 
-def stylesheet(t):
-    return build_stylesheet(t, asset)
+def stylesheet(t, base_px=None):
+    px = normalize_font_size(_font_size if base_px is None else base_px)
+    return build_stylesheet(t, asset, font_size=px)
 
 
-def apply_theme(app, mode='light'):
-    global _mode
+def apply_theme(app, mode='light', font_size=None):
+    global _mode, _font_size
     target = mode if mode in THEMES else 'light'
+    target_px = normalize_font_size(_font_size if font_size is None else font_size)
     if app is None:
-        changed = _mode != target
+        changed = (_mode != target) or (_font_size != target_px)
         _mode = target
+        _font_size = target_px
         return changed
-    # 이미 같은 테마의 팔레트·스타일시트가 적용된 경우 전체 위젯 스타일 재계산을 건너뜁니다.
-    if _mode == target and app.property('_bmk_theme_mode') == target and bool(app.styleSheet()):
+    # 이미 같은 테마와 글꼴 크기의 팔레트·스타일시트가 적용된 경우 전체 위젯 스타일 재계산을 건너뜁니다.
+    if (
+        _mode == target
+        and _font_size == target_px
+        and app.property('_bmk_theme_mode') == target
+        and app.property('_bmk_font_size') == target_px
+        and bool(app.styleSheet())
+    ):
         return False
-    _mode = target; t = tokens()
+    _mode = target
+    _font_size = target_px
+    t = tokens()
+    app.setFont(make_app_font(target_px))
     palette = QPalette()
     roles = {
         'Window': t['bg'],
@@ -166,8 +195,9 @@ def apply_theme(app, mode='light'):
     for role in (QPalette.ColorRole.Text, QPalette.ColorRole.ButtonText, QPalette.ColorRole.WindowText):
         palette.setColor(QPalette.ColorGroup.Disabled, role, QColor(t['disabled']))
     app.setPalette(palette)
-    app.setStyleSheet(stylesheet(t))
+    app.setStyleSheet(stylesheet(t, target_px))
     app.setProperty('_bmk_theme_mode', target)
+    app.setProperty('_bmk_font_size', target_px)
     for widget in app.allWidgets():
         if isinstance(widget, QPushButton) and widget.property('iconName'):
             decorate(widget, widget.property('iconName'))

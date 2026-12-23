@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .appearance import caption, decorate, ghost, on_grid, tokens
+from .appearance import caption, decorate, font_size, ghost, on_grid, tokens
 from .chips import Flow, flow
 from .core import file_stamp, json_text, searchable_tags, unique_path
 from .hints import HintListWidget
@@ -88,17 +88,18 @@ from .workspace import bar
 def _chip_stylesheet(accent_color: str, *, active: bool, excluded_style: bool = False) -> str:
     t = tokens()
     is_dark = bool(t.get('is_dark', False))
+    fs = max(12, font_size() - 1)
     if not active:
         return (
             f"QPushButton {{ background: transparent; color: {t['muted']}; "
             f"border: 1px dashed {t['border']}; border-left: 3px solid {rgba(accent_color, 0.38)}; border-radius: 7px; "
-            f"padding: 4px 9px; text-decoration: line-through; min-height: 22px; text-align: left; }}"
+            f"padding: 4px 9px; text-decoration: line-through; min-height: 22px; text-align: left; font-size: {fs}px; }}"
             f"QPushButton:hover {{ border-color: {accent_color}; color: {t['fg']}; }}"
         )
     if excluded_style:
         return (
             f"QPushButton {{ background: {t['surface2']}; color: {t['muted']}; "
-            f"border: 1px solid {t['border']}; border-radius: 7px; padding: 3px 9px; min-height: 22px; font-size: 12px; }}"
+            f"border: 1px solid {t['border']}; border-radius: 7px; padding: 3px 9px; min-height: 22px; font-size: {fs}px; }}"
             f"QPushButton:hover {{ border-color: {accent_color}; color: {t['fg']}; }}"
         )
     bg_a = 0.13 if is_dark else 0.09
@@ -106,7 +107,7 @@ def _chip_stylesheet(accent_color: str, *, active: bool, excluded_style: bool = 
     return (
         f"QPushButton {{ background: {rgba(accent_color, bg_a)}; color: {t['fg']}; "
         f"border: 1px solid {rgba(accent_color, 0.34)}; border-left: 3px solid {accent_color}; "
-        f"border-radius: 7px; padding: 4px 9px; min-height: 22px; text-align: left; font-size: 12px; }}"
+        f"border-radius: 7px; padding: 4px 9px; min-height: 22px; text-align: left; font-size: {fs}px; }}"
         f"QPushButton:hover {{ background: {rgba(accent_color, hv_a)}; border-color: {rgba(accent_color, 0.62)}; border-left: 3px solid {accent_color}; }}"
     )
 
@@ -850,7 +851,7 @@ class TaggingMixin:
         self.vlm_weight_inc_btn.setStyleSheet('padding: 0; font-weight: 700;')
         self.vlm_weight_reset_btn = button('기본', lambda: self.vlm_weight_slider.setValue(10))
         self.vlm_weight_reset_btn.setFixedHeight(24)
-        self.vlm_weight_reset_btn.setStyleSheet('padding: 0 7px; font-size: 11px;')
+        self.vlm_weight_reset_btn.setStyleSheet('padding: 0 7px; font-size: 12px;')
         self.vlm_weight_slider.valueChanged.connect(self._on_vlm_weight_changed)
         self.vlm_card.add(bar(
             caption('가중치', 'muted'),
@@ -1329,10 +1330,11 @@ class TaggingMixin:
                 hdr_row = QHBoxLayout()
                 hdr_row.setContentsMargins(0, 2, 0, 0)
                 hdr_row.setSpacing(6)
+                hdr_fs = max(12, font_size() - 2)
                 dot = QLabel('●')
-                dot.setStyleSheet(f'color: {grp.color}; font-size: 10px; background: transparent;')
+                dot.setStyleSheet(f'color: {grp.color}; font-size: {max(10, hdr_fs - 2)}px; background: transparent;')
                 hdr = QLabel(f'{grp.label} ({len(grp.tags)})')
-                hdr.setStyleSheet(f'color: {tokens()["muted"]}; font-size: 11px; font-weight: 700; background: transparent;')
+                hdr.setStyleSheet(f'color: {tokens()["muted"]}; font-size: {hdr_fs}px; font-weight: 700; background: transparent;')
                 hdr_row.addWidget(dot)
                 hdr_row.addWidget(hdr)
                 hdr_row.addStretch(1)
@@ -1370,6 +1372,9 @@ class TaggingMixin:
                     )
                     chip_row.add(chip)
                 self.tag_chips_layout.addWidget(chip_row)
+                chip_row.arrange()
+            self.tag_chips_layout.activate()
+            self.tag_chips_host.updateGeometry()
 
         excluded = partition['excluded_by_preset']
         if excluded:

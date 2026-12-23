@@ -10,9 +10,11 @@
   - 프롬프트·편집·노트: 3종 테마 WCAG AA+ 구문 하이라이트(`NAI`/`A1111`/`LoRA`/괄호/주석), 원본·작업·메타정보·5도구 편집 탭 카드화(4×2 크롭 비율 필 그리드 + 2×2 좌표 카드), 노트 트리·ComfyUI 동기화 `StatusPill` 상태 카드 통일.
   - 파워유저 UX: `Ctrl+K` 커맨드 팔레트(`command_palette.py`), `Space` 퀵룩(텍스트 입력·크롭 패닝 비간섭), `tests/smoke_ui_redesign.py` 회귀 스모크 추가.
 - **모드 B 이종 교차 리뷰 & 강화:**
-  - 1차 병렬 리뷰(Codex `gpt-6.3-astra` + Claude `claude-opus-5-6`) 확정 10건 반영: 팔레트 탭 격리 가드, `Ctrl+B`/`Ctrl+I` 0폭 고착 방지, DPAPI `merge_providers` 미복호화 키 보존, 원격 Custom HTTPS 안내 분기, 프로브 세대·스냅샷 대조, 허브 가중치 저장 시 미리보기 즉시 동기화, 퀵룩 현재 인덱스 우선 및 `load()` 실패 가드, 크롭 비율 배타적 `QButtonGroup`, 메모 `130px` 상한 제거, 임계값 슬라이더 90ms 디바운스.
-  - 2차 Codex 증분 리뷰: **치명·높음 0건**, 중간 방어 3건(손상 비밀 파일 덮어쓰기 중단·원자적 롤백, 타 계정 미복호화 키 호스트 변경 차단, 원격 안내+로컬 폴백 동시 표시) 추가 반영.
-- **검증:** `check_repository.py` 0건, `validate.py` 단위 254 + Qt 28 스위트 ALL PASS, `git diff --check` 0건, `.local/ui-captures/ui-redesign-final/` PNG 시각 검수 완료(최소창 `1120x760` 125%/150% DPI 포함).
+  - 1차 병렬 리뷰(Codex `gpt-6.3-astra` + Claude `claude-opus-5-6`) 확정 10건 반영(`22e4a7c`) → 2차 Codex 증분 리뷰 **치명·높음 0건** + 중간 방어 3건 반영(`bbad534`).
+- **타이포그래피 · 안티앨리어싱 마감 (DirectWrite AA):**
+  - Qt 6 Windows 기본 GDI × `Pretendard Variable` 뭉개짐 해소: 전역 `QFont`에 `PreferNoHinting` + `PreferAntialias` 적용(DirectWrite 강제) 및 `cards.py` `TextAntialiasing` 명시.
+  - 기본 본문 `14px` · 보조 `13px` · 배지 `12px`(11px 제거) 상향 + 설정 `화면 · 테마`에 `글꼴 크기 (13/14/15/16px)` 전체 비례 스케일링 추가, `★ 즐겨찾기` `pillToggle="amber"` 스타일·설정 레일 폭(`210px`)·`Flow` 칩 행 레이아웃 보강.
+- **검증:** `check_repository.py` 0건, `validate.py` 단위 254 + Qt 28 스위트 ALL PASS, `git diff --check` 0건, `.local/ui-captures/ui-font-aa-check/` PNG 시각 검수 완료.
 
 ## 직전 공개 배포 요약 (`v0.10.1` · `e4c6c61`)
 - 공식 Python `3.12.10` 재빌드(`.venv`, `build/cpu-env-312`) 및 Windows 패키지 Python SSL 검증 게이트 적용 후 CPU/NVIDIA ZIP 공개 릴리스 완료, 실사용 바로가기 `portable\BMK-AI-Studio-0.10.1-NVIDIA\BMK-AI-Studio.exe` 전환 완료.

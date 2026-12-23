@@ -1,7 +1,7 @@
 """3종 테마 디자인 토큰 (Midnight Slate 다크 · Neutral Graphite 중립 다크 · Crisp Light) 및 타이포·색상 유틸."""
 from __future__ import annotations
 
-from PySide6.QtGui import QFontDatabase
+from PySide6.QtGui import QFont, QFontDatabase
 
 # 색감 판단용 중립 캔버스(기존 호환) 및 어두운 중립 매트
 CANVAS = '#66696e'
@@ -11,6 +11,24 @@ CANVAS_TEXT = '#d9dce1'
 # 4px 기반 간격 스케일 및 표준 컨트롤 높이
 SPACE = (4, 8, 12, 16)
 CONTROL = 32
+
+FONT_SIZE_DEFAULT = 14
+FONT_SIZE_MIN = 13
+FONT_SIZE_MAX = 16
+FONT_SIZE_CHOICES = (
+    (13, '작게 (13px · 컴팩트)'),
+    (14, '보통 (14px · 추천)'),
+    (15, '크게 (15px · 4K 추천)'),
+    (16, '아주 크게 (16px)'),
+)
+
+
+def normalize_font_size(value) -> int:
+    try:
+        px = int(value)
+    except (TypeError, ValueError):
+        return FONT_SIZE_DEFAULT
+    return max(FONT_SIZE_MIN, min(FONT_SIZE_MAX, px))
 
 THEME_LABELS = (
     ('light', '라이트 (Crisp Light)'),
@@ -168,6 +186,39 @@ def rgba(color: str, alpha: float) -> str:
 
 
 _CACHED_FONT_STACK: str | None = None
+_CACHED_PRIMARY_FONT: str | None = None
+_FONT_CANDIDATES = (
+    'Pretendard Variable',
+    'Pretendard',
+    'Segoe UI Variable Display',
+    'Segoe UI Variable',
+    'Segoe UI',
+    'Malgun Gothic',
+)
+
+
+def reset_font_cache() -> None:
+    """오프스크린 폰트 등록 등 직후 설치 폰트 캐시를 갱신합니다."""
+    global _CACHED_FONT_STACK, _CACHED_PRIMARY_FONT
+    _CACHED_FONT_STACK = None
+    _CACHED_PRIMARY_FONT = None
+
+
+def pick_primary_font_family() -> str:
+    """시스템에 설치된 최우선 모던 한글/영문 대표 폰트명을 반환합니다."""
+    global _CACHED_PRIMARY_FONT
+    if _CACHED_PRIMARY_FONT is not None:
+        return _CACHED_PRIMARY_FONT
+    try:
+        families = set(QFontDatabase.families())
+    except Exception:
+        families = set()
+    for candidate in ('Pretendard Variable', 'Pretendard', 'Malgun Gothic', 'Segoe UI'):
+        if candidate in families:
+            _CACHED_PRIMARY_FONT = candidate
+            return _CACHED_PRIMARY_FONT
+    _CACHED_PRIMARY_FONT = 'Malgun Gothic'
+    return _CACHED_PRIMARY_FONT
 
 
 def pick_ui_font_family() -> str:
@@ -180,7 +231,7 @@ def pick_ui_font_family() -> str:
     except Exception:
         families = set()
     preferred = []
-    for candidate in ('Pretendard Variable', 'Pretendard', 'Segoe UI Variable Display', 'Segoe UI Variable', 'Segoe UI', 'Malgun Gothic'):
+    for candidate in _FONT_CANDIDATES:
         if candidate in families and candidate not in preferred:
             preferred.append(candidate)
     if 'Segoe UI' not in preferred:
@@ -189,3 +240,13 @@ def pick_ui_font_family() -> str:
         preferred.append('Malgun Gothic')
     _CACHED_FONT_STACK = ', '.join(f'"{name}"' for name in preferred)
     return _CACHED_FONT_STACK
+
+
+def make_app_font(base_px: int = FONT_SIZE_DEFAULT) -> QFont:
+    """Windows DirectWrite 안티앨리어싱(PreferNoHinting + PreferAntialias)이 적용된 전역 QFont를 생성합니다."""
+    font = QFont(pick_primary_font_family())
+    font.setPixelSize(normalize_font_size(base_px))
+    # Qt 6 Windows에서 PreferNoHinting은 레거시 GDI 대신 DirectWrite 경로를 활성화해 한글 가변 폰트 뭉개짐을 방지합니다.
+    font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+    font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+    return font

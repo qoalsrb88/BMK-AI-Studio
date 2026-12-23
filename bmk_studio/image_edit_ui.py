@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .appearance import tokens
+from .appearance import font_size, tokens
 from .core import (
     crop_image,
     fingerprint,
@@ -73,25 +73,26 @@ class ImageEditMixin:
                 badge.hide()
             else:
                 t=tokens()
+                fs=max(12,font_size()-2)
                 if getattr(self,'showing_original',False):
                     badge.setText('원본 보는 중 · 작업본으로')
                     badge.setToolTip('현재 원본을 보고 있습니다. 클릭하면 작업본 보기로 돌아갑니다.')
                     badge.setStyleSheet(
-                        f"QPushButton {{ background:{t['accent']}; color:{t['on_accent']}; border:1px solid {t['accent']}; border-radius:11px; padding:2px 10px; font-size:11px; font-weight:700; }}"
+                        f"QPushButton {{ background:{t['accent']}; color:{t['on_accent']}; border:1px solid {t['accent']}; border-radius:11px; padding:2px 10px; font-size:{fs}px; font-weight:700; }}"
                         f"QPushButton:hover {{ background:{t['accent_hover']}; }}"
                     )
                 elif self.operations:
                     badge.setText(f'작업본 · 편집 {len(self.operations)}건')
                     badge.setToolTip('현재 작업본을 보고 있습니다. 클릭하면 원본 보기로 전환합니다.')
                     badge.setStyleSheet(
-                        f"QPushButton {{ background:{t.get('accent_bg', t['surface2'])}; color:{t.get('accent_fg', t['fg'])}; border:1px solid {t.get('accent_border', t['border'])}; border-radius:11px; padding:2px 10px; font-size:11px; font-weight:700; }}"
+                        f"QPushButton {{ background:{t.get('accent_bg', t['surface2'])}; color:{t.get('accent_fg', t['fg'])}; border:1px solid {t.get('accent_border', t['border'])}; border-radius:11px; padding:2px 10px; font-size:{fs}px; font-weight:700; }}"
                         f"QPushButton:hover {{ border-color:{t['accent']}; }}"
                     )
                 else:
                     badge.setText('작업본 (원본과 동일)')
                     badge.setToolTip('편집 전 상태입니다. 클릭하면 원본 보기로 전환합니다.')
                     badge.setStyleSheet(
-                        f"QPushButton {{ background:{t['surface2']}; color:{t['muted']}; border:1px solid {t['border']}; border-radius:11px; padding:2px 10px; font-size:11px; font-weight:600; }}"
+                        f"QPushButton {{ background:{t['surface2']}; color:{t['muted']}; border:1px solid {t['border']}; border-radius:11px; padding:2px 10px; font-size:{fs}px; font-weight:600; }}"
                         f"QPushButton:hover {{ color:{t['fg']}; border-color:{t.get('border_strong', t['border'])}; }}"
                     )
                 badge.show()
