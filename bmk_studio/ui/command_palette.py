@@ -53,10 +53,22 @@ def _jump_inspector_tab(studio, index: int) -> None:
     studio.tabs.setCurrentIndex(index)
 
 
+def _run_in_library(studio, fn, *, inspector_tab: int | None = None) -> None:
+    """라이브러리 탭이 활성일 때만 이미지 대상 명령을 실행합니다(타 탭 오작동·외부 전송 방지)."""
+    if not hasattr(studio, 'main_tabs') or studio.main_tabs.currentIndex() != 1:
+        studio.statusBar().showMessage('이미지 라이브러리 탭에서만 실행할 수 있는 명령입니다.', 4000)
+        return
+    if inspector_tab is not None:
+        _jump_inspector_tab(studio, inspector_tab)
+    fn()
+
+
 def build_studio_commands(studio) -> list[CommandItem]:
     """현재 Studio 상태에 맞는 빠른 실행 명령 목록을 구성합니다."""
-    has_image = studio.current is not None
-    sel_count = len(studio.library.selectionModel().selectedIndexes()) if hasattr(studio, 'library') else 0
+    in_library = hasattr(studio, 'main_tabs') and studio.main_tabs.currentIndex() == 1
+    has_lib_image = in_library and (studio.current is not None)
+    can_quick_export = has_lib_image and not getattr(studio, 'note_mode', False)
+    sel_count = len(studio.library.selectionModel().selectedIndexes()) if (in_library and hasattr(studio, 'library')) else 0
     sync_on = hasattr(studio, 'note_sync_enabled') and studio.note_sync_enabled()
 
     items = [
@@ -64,10 +76,10 @@ def build_studio_commands(studio) -> list[CommandItem]:
         CommandItem('open-file', '파일', '이미지 추가…', studio.open_file, 'Ctrl+O', 'open image add 열기 불러오기'),
         CommandItem('open-folder', '파일', '폴더 추가…', studio.open_folder, '', 'folder add directory 디렉토리'),
         CommandItem('paste-image', '파일', '클립보드 이미지 붙여넣기', studio.paste, 'Ctrl+Shift+V', 'paste clipboard'),
-        CommandItem('quick-look', '보기', '퀵룩 토글 (갤러리 ↔ 큰 미리보기)', studio.toggle_quick_look, 'Space', 'quicklook preview gallery 미리보기', enabled=bool(has_image or sel_count > 0)),
-        CommandItem('quick-export', '내보내기', '빠른 내보내기 (기본 형식 즉시 저장)', studio.quick_export_image, 'Ctrl+Shift+E', 'export save 저장', enabled=has_image),
-        CommandItem('export-as', '내보내기', '작업본 다른 이름으로 내보내기…', studio.export_image, '', 'export dialog 저장', enabled=has_image),
-        CommandItem('compare-ab', '보기', 'A/B 나란히 비교', studio.compare_selection, '', 'compare diff 비교', enabled=bool(sel_count == 2 or (getattr(studio, 'compare_path', None) and has_image))),
+        CommandItem('quick-look', '보기', '퀵룩 토글 (갤러리 ↔ 큰 미리보기)', studio.toggle_quick_look, 'Space', 'quicklook preview gallery 미리보기', enabled=bool(in_library and (has_lib_image or sel_count > 0))),
+        CommandItem('quick-export', '내보내기', '빠른 내보내기 (기본 형식 즉시 저장)', studio.quick_export_shortcut, 'Ctrl+Shift+E', 'export save 저장', enabled=can_quick_export),
+        CommandItem('export-as', '내보내기', '작업본 다른 이름으로 내보내기…', lambda: _run_in_library(studio, studio.export_image), '', 'export dialog 저장', enabled=has_lib_image),
+        CommandItem('compare-ab', '보기', 'A/B 나란히 비교', lambda: _run_in_library(studio, studio.compare_selection), '', 'compare diff 비교', enabled=bool(in_library and (sel_count == 2 or (getattr(studio, 'compare_path', None) and has_lib_image)))),
         # 화면 · 이동
         CommandItem('tab-disk', '이동', '파일 탐색 탭으로 이동', lambda: studio.main_tabs.setCurrentIndex(0), 'Ctrl+1', 'disk explorer browser'),
         CommandItem('tab-library', '이동', '이미지 라이브러리 탭으로 이동', lambda: studio.main_tabs.setCurrentIndex(1), 'Ctrl+2', 'library gallery'),
@@ -80,10 +92,10 @@ def build_studio_commands(studio) -> list[CommandItem]:
         CommandItem('insp-edit', '인스펙터', '이미지 편집 탭 열기', lambda: _jump_inspector_tab(studio, 3), '', 'crop resize stitch tone'),
         CommandItem('insp-meta', '인스펙터', '메타정보 탭 열기', lambda: _jump_inspector_tab(studio, 4), '', 'info exif png'),
         # AI 태깅 · VLM
-        CommandItem('run-wd-tag', 'AI 태깅', '현재 이미지 원본 태깅 (WD v3)', lambda: (_jump_inspector_tab(studio, 2), studio.run_tags()), '', 'wd tagger inference', enabled=has_image),
-        CommandItem('run-vlm', 'VLM 보강', '현재 이미지 V5 심층 보강 실행', lambda: (_jump_inspector_tab(studio, 2), studio.run_vlm()), '', 'v5 vlm enrich ai', enabled=has_image),
-        CommandItem('batch-wd-tag', 'AI 태깅', f'선택 이미지 일괄 태깅 ({sel_count}장)', studio.run_selected_tags, '', 'batch tag', enabled=sel_count > 0),
-        CommandItem('batch-vlm', 'VLM 보강', f'선택 이미지 일괄 V5 보강 ({sel_count}장)', studio.run_selected_vlm, '', 'batch vlm v5', enabled=sel_count > 0),
+        CommandItem('run-wd-tag', 'AI 태깅', '현재 이미지 원본 태깅 (WD v3)', lambda: _run_in_library(studio, studio.run_tags, inspector_tab=2), '', 'wd tagger inference', enabled=has_lib_image),
+        CommandItem('run-vlm', 'VLM 보강', '현재 이미지 V5 심층 보강 실행', lambda: _run_in_library(studio, studio.run_vlm, inspector_tab=2), '', 'v5 vlm enrich ai', enabled=has_lib_image),
+        CommandItem('batch-wd-tag', 'AI 태깅', f'선택 이미지 일괄 태깅 ({sel_count}장)', lambda: _run_in_library(studio, studio.run_selected_tags), '', 'batch tag', enabled=sel_count > 0),
+        CommandItem('batch-vlm', 'VLM 보강', f'선택 이미지 일괄 V5 보강 ({sel_count}장)', lambda: _run_in_library(studio, studio.run_selected_vlm), '', 'batch vlm v5', enabled=sel_count > 0),
         CommandItem('tag-queue', 'AI 태깅', '태깅 대기열 관리…', studio.open_queue, '', 'queue batch'),
         CommandItem('unload-tagger', 'AI 태깅', '태깅 모델 GPU/RAM 메모리 해제', studio.unload_tagger, '', 'vram memory free unload'),
         # 노트 · 프롬프트

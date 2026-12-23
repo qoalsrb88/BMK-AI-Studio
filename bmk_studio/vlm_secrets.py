@@ -153,18 +153,37 @@ def save_vlm_secrets(
     data_root: Path | str,
     secrets: Mapping[str, str],
     valid_providers: Optional[set[str]] = None,
+    *,
+    merge_providers: Optional[set[str]] = None,
 ) -> Path:
     root = Path(data_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     target = root / SECRETS_FILENAME
     encoded_keys: dict[str, dict[str, str]] = {}
-    for provider, value in secrets.items():
+    if merge_providers is not None and target.is_file():
+        # 변경하지 않은 백엔드(다른 Windows 계정의 DPAPI 암호문 포함)의 원본 항목을 그대로 보존합니다.
+        try:
+            existing = json.loads(target.read_text(encoding='utf-8'))
+            raw_keys = existing.get('keys') if isinstance(existing, dict) else None
+            if isinstance(raw_keys, dict):
+                for prov, entry in raw_keys.items():
+                    if not isinstance(prov, str) or prov in merge_providers:
+                        continue
+                    if valid_providers is not None and prov not in valid_providers:
+                        continue
+                    encoded_keys[prov] = entry
+        except (OSError, ValueError):
+            pass
+
+    target_providers = merge_providers if merge_providers is not None else set(secrets.keys())
+    for provider in target_providers:
         if not isinstance(provider, str):
             continue
         if valid_providers is not None and provider not in valid_providers:
             continue
-        cleaned = str(value or '').strip()
+        cleaned = str(secrets.get(provider, '') or '').strip()
         if not cleaned:
+            encoded_keys.pop(provider, None)
             continue
         protected = _dpapi_protect(cleaned.encode('utf-8'))
         if protected is not None:

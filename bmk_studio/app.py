@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
     QSplitter, QLabel, QPushButton, QLineEdit, QPlainTextEdit, QTextEdit, QTabWidget, QListWidget,
     QListWidgetItem, QFileDialog, QMessageBox, QComboBox, QAbstractSpinBox, QDoubleSpinBox, QSpinBox,
     QCheckBox, QGraphicsView, QGraphicsScene, QGraphicsRectItem, QAbstractItemView,
-    QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QProgressBar, QTreeWidget, QTreeWidgetItem, QScrollArea, QTabBar, QMenu, QSlider, QStackedWidget, QFrame, QHeaderView, QInputDialog, QSizePolicy)
+    QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QProgressBar, QTreeWidget, QTreeWidgetItem, QScrollArea, QTabBar, QMenu, QSlider, QStackedWidget, QFrame, QHeaderView, QInputDialog, QSizePolicy, QButtonGroup)
 from . import shell_actions
 from .workspace import WorkspaceMixin, TrackedJobs, bar, PANES, SIDEBAR_WIDTH
 from .discovery_ui import DiscoveryMixin
@@ -337,14 +337,15 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         if mode == 'browse':
             target = None
             selected = self.selection_paths()
-            if selected:
+            cur = self.library.currentIndex()
+            cur_path = cur.data(Qt.ItemDataRole.UserRole) if cur.isValid() else None
+            if cur_path and (not selected or cur_path in selected):
+                target = cur_path
+            elif selected:
                 target = selected[0]
-            else:
-                cur = self.library.currentIndex()
-                if cur.isValid():
-                    target = cur.data(Qt.ItemDataRole.UserRole)
             if target and str(self.path) != target:
-                self.safe(lambda: self.load(target))
+                if self.safe(lambda: self.load(target)) is not True:
+                    return False
             if self.path is None:
                 return False
             self.workspace_mode.setCurrentIndex(1)
@@ -660,12 +661,26 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.sort_order.currentIndexChanged.connect(self.apply_library_sort)
         self.pin_button=button('A 고정',self.pin_compare);self.pin_button.setCheckable(True);self.pin_button.setToolTip('현재 이미지를 비교 기준 A로 고정')
         self.compare_button=button('A/B 비교',self.compare_selection)
+        self._last_pane_widths = list(PANES)
+        def _toggle_side_pane(pane_idx: int, widget: QWidget, on: bool):
+            sizes = self.main_splitter.sizes()
+            if not on and len(sizes) == 3 and sizes[pane_idx] > 0:
+                self._last_pane_widths[pane_idx] = sizes[pane_idx]
+            widget.setVisible(on)
+            if on:
+                cur_sizes = self.main_splitter.sizes()
+                if len(cur_sizes) == 3 and cur_sizes[pane_idx] <= 0:
+                    target_w = max(SIDEBAR_WIDTH if pane_idx == 0 else 360, self._last_pane_widths[pane_idx])
+                    center_w = max(240, cur_sizes[1] - target_w)
+                    cur_sizes[pane_idx] = target_w
+                    cur_sizes[1] = center_w
+                    self.main_splitter.setSizes(cur_sizes)
         self.sidebar_toggle=QPushButton();self.sidebar_toggle.setCheckable(True);self.sidebar_toggle.setChecked(True);ghost(self.sidebar_toggle);decorate(self.sidebar_toggle,'sidebar-left');self.sidebar_toggle.setFixedSize(CONTROL,CONTROL)
         self.sidebar_toggle.setToolTip('좌측 필터 패널 표시 / 숨기기 · Ctrl+B');self.sidebar_toggle.setAccessibleName('필터 패널')
-        self.sidebar_toggle.toggled.connect(lambda on:self.sidebar.setVisible(on))
+        self.sidebar_toggle.toggled.connect(lambda on:_toggle_side_pane(0,self.sidebar,on))
         self.inspector_toggle=QPushButton();self.inspector_toggle.setCheckable(True);self.inspector_toggle.setChecked(True);ghost(self.inspector_toggle);decorate(self.inspector_toggle,'sidebar-right');self.inspector_toggle.setFixedSize(CONTROL,CONTROL)
         self.inspector_toggle.setToolTip('우측 정보 패널 표시 / 숨기기 · Ctrl+I');self.inspector_toggle.setAccessibleName('정보 패널')
-        self.inspector_toggle.toggled.connect(lambda on:self.tabs.setVisible(on))
+        self.inspector_toggle.toggled.connect(lambda on:_toggle_side_pane(2,self.tabs,on))
         # Toolbar: sidebar toggle, view-mode tabs (inserted by build_main_tabs), then actions.
         self.gallery_toolbar=bar(self.sidebar_toggle,None,self.selection_actions,self.pin_button,self.compare_button,self.inspector_toggle)
         self.gallery_footer=bar(self.browser_count,self.selection_label,None,self.sort_order,self.thumbnail_label,self.thumbnail_slider)
@@ -749,7 +764,7 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         work_editor_card=CardFrame(variant='default',margins=(10,8,10,8),spacing=6);work_editor_card.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Expanding)
         work_editor_card.body_layout.addWidget(self.work_prompt_header); work_editor_card.body_layout.addWidget(self.draft,4)
         work_editor_card.body_layout.addWidget(self.work_negative_header); work_editor_card.body_layout.addWidget(self.draft_negative,2)
-        wl.addWidget(work_editor_card,1)
+        wl.addWidget(work_editor_card,6)
         # Read-only LoRA line, shown only for a note that keeps LoRA settings; same order as the ComfyUI notes node.
         self.lora_box=CardFrame(variant='subtle',margins=(10,8,10,8),spacing=5);ll=self.lora_box.body_layout
         self.lora_view=PromptEdit();self.lora_view.setReadOnly(True);self.lora_view.setMaximumHeight(80);self.lora_view.setPlaceholderText('사용 중인 LoRA가 없습니다')
@@ -764,10 +779,10 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.lora_edit_button.setToolTip('LoRA 목록 바로 편집 (더블클릭으로도 열기)')
         ll.addWidget(bar(caption('LoRA','cardTitle'),None,self.lora_edit_button,lora_copy));ll.addWidget(self.lora_view);ll.addWidget(self.lora_off)
         self.lora_box.hide();wl.addWidget(self.lora_box)
-        memo_card=CardFrame(variant='default',margins=(10,8,10,8),spacing=5)
-        memo_card.body_layout.addWidget(caption('메모','field')); memo_card.body_layout.addWidget(self.memo)
-        self.memo.setMinimumHeight(64);self.memo.setMaximumHeight(130)
-        wl.addWidget(memo_card)
+        memo_card=CardFrame(variant='default',margins=(10,8,10,8),spacing=5);memo_card.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Expanding)
+        memo_card.body_layout.addWidget(caption('메모','field')); memo_card.body_layout.addWidget(self.memo,1)
+        self.memo.setMinimumHeight(64)
+        wl.addWidget(memo_card,2)
         self.conversion=QComboBox(); self.conversion.addItems(BMKPromptSyntaxConverter.MODES);self.conversion.setMinimumContentsLength(10);self.conversion.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         # Prompt tools act on the text above; document actions sit below with the primary save on the right.
         # Conversion stays one click; the other prompt tools share a menu, so the row is one line at any panel width.
@@ -798,18 +813,23 @@ class Studio(MainTabsMixin,DiscoveryMixin,WorkspaceMixin,NoteSyncMixin,NotesMixi
         self.crop_toggle=QCheckBox('크롭 영역 편집 (드래그 / 크기 조절)');self.crop_toggle.toggled.connect(self.toggle_crop)
         self.crop_info=QLabel('영역 내부: 이동 · 모서리/변: 크기 조절');self.crop_info.setProperty('role','summary');self.crop_info.setWordWrap(True)
         crop_mode_card.add(self.crop_toggle,self.crop_info)
-        # 비율 필 그리드 (기존 self.ratio QComboBox 파사드와 양방향 동기화)
+        # 비율 필 그리드 (기존 self.ratio QComboBox 파사드와 양방향 동기화 · 배타적 그룹으로 재클릭 해제 방지)
         ratio_items=['자유','1:1','2:3','3:2','3:4','4:3','9:16','16:9']
         self.ratio=QComboBox();self.ratio.addItems(ratio_items);self.ratio.currentTextChanged.connect(self.set_ratio);self.ratio.hide()
-        self._ratio_pills={};ratio_grid_host=QWidget();ratio_grid=QGridLayout(ratio_grid_host);ratio_grid.setContentsMargins(0,0,0,0);ratio_grid.setSpacing(5)
+        self._ratio_pills={};self._ratio_group=QButtonGroup(crop_mode_card);self._ratio_group.setExclusive(True)
+        ratio_grid_host=QWidget();ratio_grid=QGridLayout(ratio_grid_host);ratio_grid.setContentsMargins(0,0,0,0);ratio_grid.setSpacing(5)
         for idx,r_label in enumerate(ratio_items):
             pbtn=QPushButton(r_label);pbtn.setCheckable(True);pbtn.setProperty('pillToggle','true');pbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._ratio_group.addButton(pbtn,idx)
             pbtn.clicked.connect(lambda _chk=False,val=r_label:self.ratio.setCurrentText(val))
             self._ratio_pills[r_label]=pbtn
             ratio_grid.addWidget(pbtn,idx//4,idx%4)
         def _sync_ratio_pills(text):
-            for k,b in self._ratio_pills.items():
-                b.blockSignals(True);b.setChecked(k==text);b.blockSignals(False)
+            btn=self._ratio_pills.get(text)
+            if btn is not None:
+                self._ratio_group.blockSignals(True)
+                btn.setChecked(True)
+                self._ratio_group.blockSignals(False)
         self.ratio.currentTextChanged.connect(_sync_ratio_pills);_sync_ratio_pills(self.ratio.currentText())
         self.ratio_swap_button=button('가로/세로',self.swap_crop_ratio);self.ratio_swap_button.setToolTip('선택한 비율의 가로·세로를 맞바꿉니다 (예: 2:3 ↔ 3:2)')
         self.crop_center_button=button('중앙 정렬',self.center_crop_box);self.crop_center_button.setToolTip('현재 크롭 영역을 이미지 정중앙으로 이동합니다')

@@ -626,6 +626,11 @@ class TaggingMixin:
         )
         self.threshold_card.add(self.general_slider, self.char_slider)
 
+        self._threshold_drag_timer = QTimer(self)
+        self._threshold_drag_timer.setSingleShot(True)
+        self._threshold_drag_timer.setInterval(90)
+        self._threshold_drag_timer.timeout.connect(self._on_tag_controls_changed)
+
         def _sync_threshold_summary():
             self.threshold_card.set_summary(f'General {self.threshold.value():.2f} · Character {self.char_threshold.value():.2f}')
 
@@ -638,7 +643,7 @@ class TaggingMixin:
             finally:
                 self._syncing_tag_ui = False
             _sync_threshold_summary()
-            self._on_tag_controls_changed()
+            self._threshold_drag_timer.start()
 
         def _from_char_slider(val: float):
             if self._syncing_tag_ui:
@@ -649,11 +654,12 @@ class TaggingMixin:
             finally:
                 self._syncing_tag_ui = False
             _sync_threshold_summary()
-            self._on_tag_controls_changed()
+            self._threshold_drag_timer.start()
 
         def _from_spin_threshold():
             if self._syncing_tag_ui:
                 return
+            self._threshold_drag_timer.stop()
             self._syncing_tag_ui = True
             try:
                 self.general_slider.set_value(self.threshold.value(), emit=False)

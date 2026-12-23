@@ -80,7 +80,10 @@ try:
     app.processEvents()
     assert w.aspect_filter.currentData() == '' and not w._quick_landscape_pill.isChecked()
 
-    # 3. 편집 탭 크롭 비율 필 그리드 <-> self.ratio 양방향 동기화
+    # 3. 편집 탭 크롭 비율 필 그리드 <-> self.ratio 양방향 동기화 + 재클릭 유지
+    w._ratio_pills['2:3'].click()
+    app.processEvents()
+    assert w.ratio.currentText() == '2:3' and w._ratio_pills['2:3'].isChecked()
     w._ratio_pills['2:3'].click()
     app.processEvents()
     assert w.ratio.currentText() == '2:3' and w._ratio_pills['2:3'].isChecked()
@@ -88,17 +91,39 @@ try:
     app.processEvents()
     assert w.ratio.currentText() == '3:2' and w._ratio_pills['3:2'].isChecked() and not w._ratio_pills['2:3'].isChecked()
 
-    # 4. Space 퀵룩: 갤러리 <-> 큰 미리보기 토글 및 텍스트/크롭 비간섭 검증
+    # 4. 좌/우 사이드바 토글 숨김 -> 화면 전환 -> 재표시 시 0폭 고착 방지
+    w.workspace_mode.setCurrentIndex(0)
+    app.processEvents()
+    w.sidebar_toggle.setChecked(False)
+    app.processEvents()
+    assert not w.sidebar.isVisible()
+    w.workspace_mode.setCurrentIndex(1)
+    app.processEvents()
+    w.workspace_mode.setCurrentIndex(0)
+    app.processEvents()
+    w.sidebar_toggle.setChecked(True)
+    app.processEvents()
+    assert w.sidebar.isVisible() and w.main_splitter.sizes()[0] > 0
+    assert all(n > 0 for n in w.workspace_sizes.get('browse', [1, 1, 1]))
+
+    # 5. Space 퀵룩: 다중 선택 시 현재 인덱스 우선, load() 실패 시 미전환, 텍스트/크롭 비간섭
     w.workspace_mode.setCurrentIndex(0)
     app.processEvents()
     assert w.active_workspace == 'browse'
-    sel.select(w.library.proxy.index(0, 0), QItemSelectionModel.SelectionFlag.ClearAndSelect)
-    w.library.setCurrentIndex(w.library.proxy.index(0, 0))
+    idx0 = w.library.proxy.index(0, 0)
+    idx1 = w.library.proxy.index(1, 0)
+    p0 = idx0.data(Qt.ItemDataRole.UserRole)
+    p1 = idx1.data(Qt.ItemDataRole.UserRole)
+    w.load(p0)
+    sel.clear()
+    sel.select(idx0, QItemSelectionModel.SelectionFlag.Select)
+    sel.select(idx1, QItemSelectionModel.SelectionFlag.Select)
+    w.library.setCurrentIndex(idx1)
     w.library.setFocus()
     app.processEvents()
     QTest.keyClick(w.library, Qt.Key.Key_Space)
     app.processEvents()
-    assert w.active_workspace == 'work'
+    assert w.active_workspace == 'work' and str(w.path) == p1
 
     # 텍스트 입력 포커스 중에는 Space 퀵룩 비간섭
     w.search.setFocus()
@@ -121,7 +146,27 @@ try:
     app.processEvents()
     assert w.active_workspace == 'browse'
 
-    # 5. Ctrl+K 커맨드 팔레트 검색 및 즉시 실행
+    # load()가 False를 반환하면 이전 이미지로 큰 미리보기에 진입하지 않음
+    orig_load = w.load
+    try:
+        sel.select(idx0, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        w.library.setCurrentIndex(idx0)
+        w.load = lambda *_a, **_kw: False
+        assert w.toggle_quick_look() is False
+        assert w.active_workspace == 'browse'
+    finally:
+        w.load = orig_load
+
+    # 6. Ctrl+K 커맨드 팔레트: 파일 탐색 탭에서는 라이브러리 VLM/내보내기 비활성, 라이브러리 탭에서는 정상 검색·실행
+    w.main_tabs.setCurrentIndex(0)
+    app.processEvents()
+    dlg_disk = CommandPaletteDialog(w)
+    disk_cmds = {c.id: c for c in dlg_disk._all_commands}
+    assert not disk_cmds['run-vlm'].enabled and not disk_cmds['quick-export'].enabled and not disk_cmds['run-wd-tag'].enabled
+    dlg_disk.close()
+
+    w.main_tabs.setCurrentIndex(1)
+    app.processEvents()
     dlg = CommandPaletteDialog(w)
     dlg.show()
     app.processEvents()
@@ -131,6 +176,46 @@ try:
     assert dlg.execute_current() is True
     app.processEvents()
     assert w.appearance['theme'] == 'graphite'
+
+    # 7. SettingsHubDialog: 미복호화 DPAPI 키 보존, 원격 Custom 안내, VLM 가중치 변경 시 프리뷰(document) 즉시 갱신
+    import json as _json
+    from bmk_studio.ui.settings_hub import SettingsHubDialog
+    from bmk_studio.vlm_secrets import secrets_path
+
+    sec_file = secrets_path(w.store.root)
+    sec_file.write_text(
+        _json.dumps({'schema': 1, 'keys': {'openai': {'enc': 'dpapi', 'data': 'INVALID_OTHER_USER_BLOB=='}}}, ensure_ascii=False),
+        encoding='utf-8',
+    )
+    w.vlm_result = {
+        'provider': 'gemini',
+        'model': 'gemini-2.5-flash',
+        'style': 'phrases',
+        'depth': 'standard',
+        'elapsed_ms': 300,
+        'items': [{'id': 'v1', 'category': 'lighting', 'text': 'soft rim light'}],
+    }
+    w.render_tags()
+    hub = SettingsHubDialog(w, initial_tab='vlm')
+    hub.show()
+    app.processEvents()
+    # Custom에 원격 HTTPS 입력 시 로컬 실행 문구가 아닌 원격 전송 안내 표시
+    hub.vlm_provider_combo.setCurrentIndex(hub.vlm_provider_combo.findData('custom'))
+    hub.vlm_base_url_edit.setText('https://api.example.com/v1')
+    app.processEvents()
+    assert '원격' in hub.vlm_fallback_hint.text()
+    hub.vlm_base_url_edit.setText('http://127.0.0.1:8080/v1')
+    app.processEvents()
+    assert '로컬' in hub.vlm_fallback_hint.text()
+    # 가중치만 변경해 저장 -> 복호화 불가했던 openai DPAPI 원문 보존 + tag_preview 렌더링 즉시 반영
+    hub.vlm_provider_combo.setCurrentIndex(hub.vlm_provider_combo.findData('gemini'))
+    hub.vlm_weight_slider.set_value(1.4, emit=True)
+    assert hub._save_vlm_changes() is True
+    hub.close()
+    raw_after = _json.loads(sec_file.read_text(encoding='utf-8'))
+    assert raw_after['keys']['openai']['data'] == 'INVALID_OTHER_USER_BLOB=='
+    assert '1.4::soft rim light' in w.tag_preview.document().toPlainText()
+    assert w.tag_preview.toPlainText() == w.tag_preview.document().toPlainText()
 
     # 3종 테마 전환 후 구문 하이라이트 재실행 오류 없음 확인
     w.draft.setPlainText('// comment\n1.2::silver hair::, (cinematic:1.1), <lora:style:0.8>, {glow}')

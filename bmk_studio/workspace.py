@@ -422,12 +422,34 @@ class WorkspaceMixin:
         for key,widget in [('scope',self.scope),('aspect',self.aspect_filter),('pixels',self.pixels_filter),('days',self.days_filter),('tagged',self.tagged_filter),('rating',self.rating_filter),('collection',self.collection_filter)]:widget.setCurrentIndex(max(0,widget.findData(filters.get(key))))
         self.apply_browser_filters()
 
+    def _capture_pane_sizes(self,mode):
+        raw=self.main_splitter.sizes()
+        prev=self.workspace_sizes.get(mode) if isinstance(getattr(self,'workspace_sizes',None),dict) else None
+        fallback=prev if isinstance(prev,list) and len(prev)==3 and all(isinstance(n,int) and n>0 for n in prev) else list(getattr(self,'_last_pane_widths',PANES))
+        if not isinstance(raw,list) or len(raw)!=3:
+            return list(fallback)
+        merged=[]
+        for idx,val in enumerate(raw):
+            if val>0:
+                merged.append(val)
+                if hasattr(self,'_last_pane_widths') and len(self._last_pane_widths)==3:
+                    self._last_pane_widths[idx]=val
+            else:
+                merged.append(fallback[idx] if fallback[idx]>0 else PANES[idx])
+        return merged
+
+    def _validated_pane_sizes(self,mode):
+        saved=self.workspace_sizes.get(mode) if isinstance(getattr(self,'workspace_sizes',None),dict) else None
+        if isinstance(saved,list) and len(saved)==3 and all(isinstance(n,int) and n>0 for n in saved):
+            return list(saved)
+        return list(PANES)
+
     def switch_workspace(self,*args):
         if not hasattr(self,'workspace_mode'):return
         old=getattr(self,'active_workspace',None)
         if old:
             self.workspace_positions[old]=[self.library.horizontalScrollBar().value(),self.library.verticalScrollBar().value()]
-            self.workspace_sizes[old]=self.main_splitter.sizes()
+            self.workspace_sizes[old]=self._capture_pane_sizes(old)
         mode=self.workspace_mode.currentData();self.active_workspace=mode;browsing=mode=='browse'
         self.main_splitter.setVisible(mode!='disk');self.disk_browser.setVisible(mode=='disk');self.disk_browser.set_active(mode=='disk')
         self.workspace_to_main(mode)
@@ -447,7 +469,7 @@ class WorkspaceMixin:
         strip_h=filmstrip_height(self.library,size)
         self.library.setMinimumHeight(110 if browsing else strip_h);self.library.setMaximumHeight(16777215 if browsing else strip_h+10)
         self.library.set_thumbnail_size(size);self.library.setWordWrap(False)
-        self.main_splitter.setSizes(self.workspace_sizes.get(mode,list(PANES)))
+        self.main_splitter.setSizes(self._validated_pane_sizes(mode))
         def restore():
             x,y=self.workspace_positions.get(mode,[0,0]);self.library.horizontalScrollBar().setValue(x);self.library.verticalScrollBar().setValue(y)
             if mode=='work' and not getattr(self,'workspace_has_fit',False):self.viewer.fit();self.workspace_has_fit=True
@@ -480,7 +502,7 @@ class WorkspaceMixin:
 
     def save_browser_state(self):
         if not hasattr(self,'active_workspace'):return
-        mode=self.active_workspace;self.workspace_positions[mode]=[self.library.horizontalScrollBar().value(),self.library.verticalScrollBar().value()];self.workspace_sizes[mode]=self.main_splitter.sizes()
+        mode=self.active_workspace;self.workspace_positions[mode]=[self.library.horizontalScrollBar().value(),self.library.verticalScrollBar().value()];self.workspace_sizes[mode]=self._capture_pane_sizes(mode)
         self.disk_browser.save();self.save_main_workspace()
         sort_key=self.sort_order.currentData() if hasattr(self,'sort_order') else 'added'
         self.store.state('browser_workspace',{'query':self.search.text(),'filters':self.browser_filters(),'note_query':self.note_search.text(),'mode':mode,'sort':sort_key,'positions':self.workspace_positions,'sizes':self.workspace_sizes})

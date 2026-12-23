@@ -40,12 +40,13 @@ from ..vlm import (
     VlmError,
     find_configured_local_fallback_provider,
     is_insecure_remote_http_url,
+    is_loopback_url,
     is_provider_configured,
     merge_vlm_settings,
     normalize_vlm_base_url,
     validate_vlm_api_key_format,
 )
-from ..vlm_secrets import load_vlm_secrets, save_vlm_secrets
+from ..vlm_secrets import load_vlm_secrets, save_vlm_secrets, secrets_path
 from ..workspace import bar
 from .widgets import CardFrame, SliderField, StatusPill
 
@@ -116,6 +117,7 @@ class SettingsHubDialog(QDialog):
         self._orig_vlm_secrets = load_vlm_secrets(owner.store.root, valid_providers=set(VLM_PROVIDER_SET))
         self._draft_profiles = copy.deepcopy(self._orig_vlm_settings['profiles'])
         self._draft_secrets = dict(self._orig_vlm_secrets)
+        self._dirty_secret_providers: set[str] = set()
         self._current_provider = self._orig_vlm_settings['active_provider']
         self._probe_job = None
         self._probe_seq = 0
@@ -462,8 +464,8 @@ class SettingsHubDialog(QDialog):
 
         self.vlm_provider_combo.currentIndexChanged.connect(self._on_vlm_provider_changed)
         self.vlm_base_url_edit.textChanged.connect(self._on_vlm_field_edited)
-        self.vlm_model_edit.textChanged.connect(self._on_vlm_field_edited)
-        self.vlm_api_key_edit.textChanged.connect(self._on_vlm_field_edited)
+        self.vlm_model_edit.textChanged.connect(self._on_vlm_model_edited)
+        self.vlm_api_key_edit.textChanged.connect(self._on_vlm_key_edited)
         self.vlm_style_combo.currentIndexChanged.connect(self._mark_vlm_dirty)
         self.vlm_depth_combo.currentIndexChanged.connect(self._mark_vlm_dirty)
         self.vlm_max_dim_combo.currentIndexChanged.connect(self._mark_vlm_dirty)
@@ -527,13 +529,36 @@ class SettingsHubDialog(QDialog):
         self._current_provider = self.vlm_provider_combo.currentData()
         self._load_vlm_provider_fields(self._current_provider)
 
+    def _invalidate_vlm_probe(self, *, clear_models: bool = True) -> None:
+        self._stop_vlm_probe()
+        if clear_models and hasattr(self, 'vlm_model_list'):
+            self.vlm_model_list.hide()
+            self.vlm_model_list.clear()
+        if hasattr(self, 'vlm_probe_status'):
+            self.vlm_probe_status.setText('')
+
     def _on_vlm_field_edited(self) -> None:
         self._vlm_dirty = True
+        self._invalidate_vlm_probe(clear_models=True)
+        self._stash_vlm_provider()
+        self._sync_vlm_status()
+
+    def _on_vlm_model_edited(self) -> None:
+        self._vlm_dirty = True
+        self._invalidate_vlm_probe(clear_models=False)
+        self._stash_vlm_provider()
+        self._sync_vlm_status()
+
+    def _on_vlm_key_edited(self) -> None:
+        self._vlm_dirty = True
+        self._dirty_secret_providers.add(self._current_provider)
+        self._invalidate_vlm_probe(clear_models=True)
         self._stash_vlm_provider()
         self._sync_vlm_status()
 
     def _sync_vlm_status(self) -> None:
-        self.vlm_http_warn.setVisible(is_insecure_remote_http_url(self.vlm_base_url_edit.text()))
+        cur_url = self.vlm_base_url_edit.text().strip()
+        self.vlm_http_warn.setVisible(is_insecure_remote_http_url(cur_url))
         tmp = self._collect_preview_vlm_settings()
         pid = self._current_provider
         meta = VLM_PROVIDER_METAS[pid]
@@ -546,10 +571,15 @@ class SettingsHubDialog(QDialog):
             self.vlm_fallback_hint.setText(
                 f"로컬 폴백 준비됨: 클라우드 안전 필터 거절 시 {VLM_PROVIDER_METAS[fb]['short_label']}로 즉시 재시도할 수 있습니다."
             )
-        elif meta['kind'] == 'cloud':
-            self.vlm_fallback_hint.setText('팁: 로컬 Ollama 또는 LM Studio 모델도 함께 설정해 두면 클라우드 거절 시 1클릭으로 재시도할 수 있습니다.')
+        elif cur_url and is_loopback_url(cur_url):
+            self.vlm_fallback_hint.setText('로컬 백엔드(localhost/루프백)는 외부 업로드 없이 내 PC에서 직접 실행됩니다.')
+        elif meta['kind'] == 'cloud' or (cur_url and not is_loopback_url(cur_url)):
+            self.vlm_fallback_hint.setText(
+                '원격 서버 전송: V5 보강 실행 시 이미지와 입력한 API 키가 지정한 원격 주소로 전송됩니다. '
+                '로컬 Ollama/LM Studio도 설정해 두면 거절 시 1클릭 폴백이 가능합니다.'
+            )
         else:
-            self.vlm_fallback_hint.setText('로컬 백엔드는 API 키와 외부 업로드 없이 내 PC에서 직접 실행됩니다.')
+            self.vlm_fallback_hint.setText('로컬 주소(localhost)를 입력하면 외부 업로드 없이 내 PC에서 직접 실행됩니다.')
         if self.nav.count():
             self._refresh_nav_labels()
 
@@ -559,9 +589,13 @@ class SettingsHubDialog(QDialog):
         self.vlm_toggle_key_btn.setText('숨기기' if hidden else '보기')
 
     def _clear_vlm_key(self) -> None:
+        self.vlm_api_key_edit.blockSignals(True)
         self.vlm_api_key_edit.clear()
+        self.vlm_api_key_edit.blockSignals(False)
         self._draft_secrets.pop(self._current_provider, None)
+        self._dirty_secret_providers.add(self._current_provider)
         self._vlm_dirty = True
+        self._invalidate_vlm_probe(clear_models=True)
         self.vlm_probe_status.setText('현재 백엔드 API 키 입력을 비웠습니다(저장 시 반영).')
         self._sync_vlm_status()
 
@@ -575,8 +609,9 @@ class SettingsHubDialog(QDialog):
             return
         self._stash_vlm_provider()
         pid = self._current_provider
-        prof = self._draft_profiles[pid]
+        prof = dict(self._draft_profiles[pid])
         api_key = self._draft_secrets.get(pid, '')
+        req_snapshot = (pid, prof['base_url'], prof['model'], api_key)
         self._probe_seq += 1
         req_seq = self._probe_seq
         self.vlm_fetch_btn.setEnabled(False)
@@ -596,8 +631,19 @@ class SettingsHubDialog(QDialog):
         if hasattr(self.owner, 'jobs'):
             self.owner.jobs.append(job)
 
-        def on_done(payload):
+        def _is_still_current() -> bool:
             if req_seq != self._probe_seq or pid != self._current_provider or not self.isVisible():
+                return False
+            cur_snapshot = (
+                self._current_provider,
+                self.vlm_base_url_edit.text().strip(),
+                self.vlm_model_edit.text().strip(),
+                self.vlm_api_key_edit.text().strip(),
+            )
+            return cur_snapshot == req_snapshot
+
+        def on_done(payload):
+            if not _is_still_current():
                 return
             if action_kind == 'models':
                 models = payload if isinstance(payload, list) else []
@@ -611,7 +657,12 @@ class SettingsHubDialog(QDialog):
                     self.vlm_model_list.addItem(name, name)
                 self.vlm_model_list.show()
                 if not self.vlm_model_edit.text().strip():
+                    self.vlm_model_edit.blockSignals(True)
                     self.vlm_model_edit.setText(models[0])
+                    self.vlm_model_edit.blockSignals(False)
+                    self._stash_vlm_provider()
+                    self._vlm_dirty = True
+                    self._sync_vlm_status()
                 self.vlm_probe_status.setText(f'모델 {len(models)}개 조회 완료.')
             else:
                 elapsed = payload.get('elapsed_ms', 0) if isinstance(payload, dict) else 0
@@ -619,7 +670,7 @@ class SettingsHubDialog(QDialog):
                 self.vlm_probe_status.setText(f'연결 성공 · {model_name} ({elapsed} ms)')
 
         def on_fail(msg: str):
-            if req_seq != self._probe_seq or pid != self._current_provider or not self.isVisible():
+            if not _is_still_current():
                 return
             self.vlm_probe_status.setText(f'실패: {msg}')
 
@@ -701,23 +752,43 @@ class SettingsHubDialog(QDialog):
             'weight': self.vlm_weight_slider.value(),
             'custom_instruction': self.vlm_custom_edit.toPlainText()[:600],
         })
-        try:
-            save_vlm_secrets(self.owner.store.root, self._draft_secrets, valid_providers=set(VLM_PROVIDER_SET))
-        except Exception as exc:
-            QMessageBox.critical(self, 'API 키 암호화 저장 실패', str(exc))
-            return False
+        sec_file = secrets_path(self.owner.store.root)
+        prev_sec_bytes: bytes | None = None
+        wrote_secrets = False
+        if self._dirty_secret_providers:
+            try:
+                prev_sec_bytes = sec_file.read_bytes() if sec_file.is_file() else None
+            except OSError:
+                prev_sec_bytes = None
+            try:
+                save_vlm_secrets(
+                    self.owner.store.root,
+                    self._draft_secrets,
+                    valid_providers=set(VLM_PROVIDER_SET),
+                    merge_providers=set(self._dirty_secret_providers),
+                )
+                wrote_secrets = True
+            except Exception as exc:
+                QMessageBox.critical(self, 'API 키 암호화 저장 실패', str(exc))
+                return False
         try:
             self.owner.store.state('vlm_settings', next_settings)
         except Exception as exc:
-            try:
-                save_vlm_secrets(self.owner.store.root, self._orig_vlm_secrets, valid_providers=set(VLM_PROVIDER_SET))
-            except Exception:
-                pass
+            if wrote_secrets:
+                try:
+                    if prev_sec_bytes is not None:
+                        sec_file.write_bytes(prev_sec_bytes)
+                    else:
+                        sec_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
             QMessageBox.critical(self, 'VLM 설정 저장 실패', str(exc))
             return False
         self.owner.vlm_settings = next_settings
         self.owner._sync_vlm_weight_controls()
         self.owner._update_vlm_controls_state()
+        self.owner._render_vlm_card()
+        self.owner._refresh_tag_preview()
         return True
 
     # ── 페이지 3: 편집 · 내보내기 ────────────────────────────────────────────
