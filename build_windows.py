@@ -8,7 +8,7 @@ ROOT=Path(__file__).resolve().parent
 # PyInstaller가 자동 수집하지 않는 비표준 패치 Python 런타임(예: Codex 사설 캐시 런타임)을 빌드 전 차단합니다.
 _FORBIDDEN_RUNTIME_MARKERS=('codex-runtimes',)
 _FORBIDDEN_SSL_MARKERS=('codex-rejected-cas.pem',)
-_RELATIVE_PEM_PATTERN=re.compile(r'dirname\(__file__\)[^\n]*\.pem\b',re.IGNORECASE)
+_PEM_LITERAL_PATTERN=re.compile(r'''['"][^'"\r\n]+\.pem['"]''',re.IGNORECASE)
 
 def verify_build_python_ssl(ssl_file=None,base_prefix=None):
     """빌드 Python 런타임의 ssl 모듈이 번들에서 누락될 동반 CA 파일에 의존하지 않는지 검증합니다."""
@@ -30,9 +30,9 @@ def verify_build_python_ssl(ssl_file=None,base_prefix=None):
                     f'패치된 ssl.py({resolved_ssl})가 PyInstaller 번들에 포함되지 않는 외부 파일({marker})을 요구합니다. '
                     '공식 표준 Python 3.12 가상환경으로 빌드해 주세요.'
                 )
-        if _RELATIVE_PEM_PATTERN.search(src):
+        if '__file__' in src and _PEM_LITERAL_PATTERN.search(src):
             raise RuntimeError(
-                f'패치된 ssl.py({resolved_ssl})가 모듈 경로 기준 .pem 파일을 직접 참조합니다. '
+                f'패치된 ssl.py({resolved_ssl})가 모듈 경로(__file__) 기준 .pem 파일을 직접 참조합니다. '
                 '공식 표준 Python 3.12 가상환경으로 빌드해 주세요.'
             )
     if check_runtime:

@@ -70,7 +70,9 @@ def scan_executable(exe_path: Path) -> dict:
                 if pattern.search(value):
                     findings.append({'module': name, 'type': label})
 
-    ssl_findings = scan_ssl_code(pyz.extract('ssl')) if 'ssl' in pyz.toc else []
+    if 'ssl' not in pyz.toc:
+        raise RuntimeError(f'PYZ.pyz에서 stdlib ssl 모듈을 찾지 못했습니다: {exe_path}')
+    ssl_findings = scan_ssl_code(pyz.extract('ssl'))
     legacy = 'bmk_studio.legacy_update_dialog' in modules
     installer = 'bmk_studio.installer_worker' in modules
     if findings or ssl_findings or legacy or installer:
