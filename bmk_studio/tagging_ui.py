@@ -26,13 +26,14 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
-from .appearance import caption, decorate, font_size, ghost, on_grid, tokens
+from .appearance import ElidedLabel, caption, decorate, font_size, ghost, on_grid, tokens
 from .chips import Flow, flow
 from .core import file_stamp, json_text, searchable_tags, unique_path
 from .hints import HintListWidget
@@ -46,10 +47,15 @@ from .tag_format import (
     SYNTAX_MODES,
     TAG_CATEGORIES,
     CATEGORY_LABELS,
+    VLM_LINE_BREAK_DESCRIPTIONS,
+    VLM_LINE_BREAK_LABELS,
+    VLM_LINE_BREAK_MODES,
     VLM_WEIGHT_DEFAULT,
+    VLM_WEIGHT_PRESETS,
     build_combined_copy_text,
     build_vlm_only_copy_text,
     classify_tags,
+    compare_source_and_ai_tags,
     default_tag_format_settings,
     format_single_tag,
     load_bundled_tag_pack,
@@ -57,7 +63,9 @@ from .tag_format import (
     normalize_tag_name,
     normalize_vlm_weight,
     parse_blacklist_input,
+    parse_prompt_tags,
     partition_tags_for_ui,
+    resolve_effective_vlm_weight,
     wd_scores_to_tag_items,
 )
 from .tagger import inference_signature
@@ -83,6 +91,120 @@ from .vlm import (
 )
 from .vlm_secrets import load_vlm_secrets, save_vlm_secrets
 from .workspace import bar
+
+
+_HOVER_BAR_DEFAULT = '태그나 V5 문장에 마우스를 올리면 영문 ↔ 한글 대조가 즉시 표시됩니다.'
+
+
+class _HoverVlmChip(QFrame):
+    """VLM 자연어 보강 칩: 좌측 카테고리 컬러바 + 영/한 표시 + 개별 가중치 배지 버튼 + 즉시 호버 대조."""
+
+    def __init__(
+        self,
+        display_text: str,
+        *,
+        accent_color: str,
+        active: bool,
+        weight: float,
+        is_override: bool,
+        drawer_open: bool,
+        tooltip: str,
+        hover_text: str,
+        on_toggle,
+        on_weight_click,
+        on_hover,
+        on_unhover,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._accent = accent_color
+        self._active = active
+        self._display_text = display_text
+        self._hover_text = hover_text
+        self._on_toggle = on_toggle
+        self._on_hover = on_hover
+        self._on_unhover = on_unhover
+        self.setObjectName('vlmDetailChip')
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(tooltip)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 3, 5, 3)
+        lay.setSpacing(6)
+
+        self.text_label = ElidedLabel(display_text)
+        self.text_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self.text_label, 1)
+
+        w_label = f'{weight:.1f}★' if is_override else f'{weight:.1f}'
+        self.weight_btn = QPushButton(w_label)
+        self.weight_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.weight_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.weight_btn.setToolTip('클릭해 이 V5 문장의 개별 가중치를 조절합니다.')
+        self.weight_btn.clicked.connect(lambda _checked=False: on_weight_click())
+        lay.addWidget(self.weight_btn)
+
+        t = tokens()
+        is_dark = bool(t.get('is_dark', False))
+        fs = max(12, font_size() - 1)
+        fs_w = max(11, font_size() - 2)
+        if not active:
+            self.setStyleSheet(
+                f"QFrame#vlmDetailChip {{ background: transparent; border: 1px dashed {t['border']}; "
+                f"border-left: 3px solid {rgba(accent_color, 0.38)}; border-radius: 7px; }}"
+                f"QFrame#vlmDetailChip:hover {{ border-color: {accent_color}; }}"
+            )
+            self.text_label.setStyleSheet(
+                f"color: {t['muted']}; font-size: {fs}px; text-decoration: line-through; background: transparent;"
+            )
+        else:
+            bg_a = 0.13 if is_dark else 0.09
+            hv_a = 0.22 if is_dark else 0.16
+            bd_color = '#a855f7' if drawer_open else rgba(accent_color, 0.34)
+            self.setStyleSheet(
+                f"QFrame#vlmDetailChip {{ background: {rgba(accent_color, bg_a)}; "
+                f"border: 1px solid {bd_color}; border-left: 3px solid {accent_color}; border-radius: 7px; }}"
+                f"QFrame#vlmDetailChip:hover {{ background: {rgba(accent_color, hv_a)}; border-color: {rgba(accent_color, 0.62)}; border-left: 3px solid {accent_color}; }}"
+            )
+            self.text_label.setStyleSheet(f"color: {t['fg']}; font-size: {fs}px; background: transparent;")
+
+        if is_override or drawer_open:
+            self.weight_btn.setStyleSheet(
+                f"QPushButton {{ background: {rgba('#a855f7', 0.22)}; color: {'#e9d5ff' if is_dark else '#6b21a8'}; "
+                f"border: 1px solid {rgba('#a855f7', 0.55)}; border-radius: 5px; padding: 1px 6px; min-height: 18px; font-size: {fs_w}px; font-weight: 700; }}"
+                f"QPushButton:hover {{ background: {rgba('#a855f7', 0.32)}; }}"
+            )
+        else:
+            self.weight_btn.setStyleSheet(
+                f"QPushButton {{ background: {t['surface2']}; color: {t['muted']}; "
+                f"border: 1px solid {t['border']}; border-radius: 5px; padding: 1px 6px; min-height: 18px; font-size: {fs_w}px; }}"
+                f"QPushButton:hover {{ border-color: #a855f7; color: {t['fg']}; }}"
+            )
+
+    def sizeHint(self):
+        from PySide6.QtCore import QSize
+        base = super().sizeHint()
+        text_w = self.text_label.fontMetrics().horizontalAdvance(self._display_text)
+        btn_w = self.weight_btn.sizeHint().width()
+        return QSize(text_w + btn_w + 26, max(base.height(), 28))
+
+    def enterEvent(self, event):
+        if self._hover_text and callable(self._on_hover):
+            self._on_hover(self._hover_text)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hover_text and callable(self._on_unhover):
+            self._on_unhover()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and callable(self._on_toggle):
+            self._on_toggle()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 def _chip_stylesheet(accent_color: str, *, active: bool, excluded_style: bool = False) -> str:
@@ -222,6 +344,11 @@ class VlmSettingsDialog(QDialog):
         self.weight_spin.setDecimals(1)
         self.weight_spin.setValue(normalize_vlm_weight(self.settings['weight']))
         layout.addRow('기본 전체 가중치', self.weight_spin)
+
+        self.include_korean_check = QCheckBox('V5 보강 시 한글 번역(ko) 동시 수신')
+        self.include_korean_check.setChecked(bool(self.settings.get('include_korean', True)))
+        self.include_korean_check.setToolTip('V5 보강 결과를 받을 때 자연스러운 한글 번역을 함께 수신해 칩과 하단 대조 바에 표시합니다.')
+        layout.addRow('한글 번역', self.include_korean_check)
 
         self.custom_edit = QPlainTextEdit(self.settings.get('custom_instruction', ''))
         self.custom_edit.setPlaceholderText('예: 의상 원단 질감, 반사광, 손가락 위치 디테일에 특히 집중해 줘 (최대 600자)')
@@ -410,6 +537,9 @@ class VlmSettingsDialog(QDialog):
         removed = self.owner.store.clear_vlm_cache()
         self.owner.vlm_result = None
         self.owner.disabled_vlm_ids.clear()
+        if hasattr(self.owner, 'vlm_item_weights'):
+            self.owner.vlm_item_weights.clear()
+        self.owner._vlm_drawer_item_id = None
         self.owner.render_tags()
         self.probe_status.setText(f'VLM 영구 캐시 {removed}건을 비웠습니다.')
 
@@ -453,6 +583,8 @@ class VlmSettingsDialog(QDialog):
             'max_dimension': self.max_dim_combo.currentData(),
             'reasoning_effort': self.reasoning_combo.currentData(),
             'weight': self.weight_spin.value(),
+            'line_break_mode': self.settings.get('line_break_mode', 'weight'),
+            'include_korean': self.include_korean_check.isChecked(),
             'custom_instruction': self.custom_edit.toPlainText()[:600],
         })
         try:
@@ -492,13 +624,16 @@ class VlmSettingsDialog(QDialog):
 class TaggingMixin:
     """Studio 메인 창에 태깅(WD v3 + TagOrganizer 시맨틱 프리셋 + VLM 6종 심층 보강) 탭을 제공합니다."""
 
-    def build_tagging_tab(self) -> QScrollArea:
+    def build_tagging_tab(self) -> QWidget:
         self.tag_format = merge_tag_format_settings(self.store.state('tag_format'))
         self.vlm_settings = merge_vlm_settings(self.store.state('vlm_settings'))
         self.vlm_result: Optional[dict] = None
         self.disabled_tag_names: set[str] = set()
         self.included_tag_names: set[str] = set()
         self.disabled_vlm_ids: set[str] = set()
+        self.vlm_item_weights: dict[str, float] = {}
+        self._vlm_drawer_item_id: Optional[str] = None
+        self.tag_compare_mode: str = 'ai'
         self.vlm_busy = False
         self.vlm_job = None
         self.vlm_single_job = None
@@ -828,13 +963,27 @@ class TaggingMixin:
         self.vlm_card = CardFrame(variant='vlm', margins=(10, 8, 10, 8), spacing=6)
         self.vlm_meta_label = QLabel('V5 보강')
         self.vlm_meta_label.setProperty('role', 'cardTitle')
+        self.vlm_linebreak_btn = button('', self._cycle_vlm_line_break_mode)
+        self.vlm_linebreak_btn.setProperty('link', True)
+        self.vlm_reset_item_weights_btn = button('개별 초기화', self._reset_vlm_item_weights)
+        self.vlm_reset_item_weights_btn.setProperty('link', True)
+        self.vlm_reset_item_weights_btn.hide()
         self.vlm_toggle_all_btn = button('전체 끄기', self._toggle_all_vlm_chips)
         self.vlm_toggle_all_btn.setProperty('link', True)
         self.vlm_copy_only_btn = button('보강만 복사', lambda: self.copy_text(self.vlm_only_text()))
         self.vlm_copy_only_btn.setProperty('link', True)
         self.vlm_regen_btn = button('다시 생성', lambda: self.run_vlm(force_refresh=True))
         self.vlm_regen_btn.setProperty('link', True)
-        self.vlm_card.add(self.vlm_meta_label, flow(self.vlm_toggle_all_btn, self.vlm_copy_only_btn, self.vlm_regen_btn))
+        self.vlm_card.add(
+            self.vlm_meta_label,
+            flow(
+                self.vlm_linebreak_btn,
+                self.vlm_reset_item_weights_btn,
+                self.vlm_toggle_all_btn,
+                self.vlm_copy_only_btn,
+                self.vlm_regen_btn,
+            ),
+        )
 
         self.vlm_weight_slider = QSlider(Qt.Orientation.Horizontal)
         self.vlm_weight_slider.setProperty('vlm', True)
@@ -869,15 +1018,66 @@ class TaggingMixin:
         self.vlm_card.add(self.vlm_stale_hint)
         self.vlm_chip_flow = Flow(6)
         self.vlm_card.add(self.vlm_chip_flow)
+
+        # 개별 V5 문장 가중치 인라인 드로어 (칩 우측 가중치 배지 클릭 시 표시)
+        self.vlm_item_weight_drawer = CardFrame(margins=(8, 6, 8, 6), spacing=5)
+        self.vlm_drawer_title = ElidedLabel('')
+        self.vlm_drawer_title.setProperty('role', 'summary')
+        self.vlm_drawer_close_btn = button('닫기', self._close_vlm_item_drawer)
+        self.vlm_drawer_close_btn.setProperty('link', True)
+        self.vlm_item_weight_drawer.add(bar((self.vlm_drawer_title, 1), self.vlm_drawer_close_btn))
+        self.vlm_item_slider = QSlider(Qt.Orientation.Horizontal)
+        self.vlm_item_slider.setProperty('vlm', True)
+        self.vlm_item_slider.setRange(1, 20)
+        self.vlm_item_val = QLabel('1.0')
+        self.vlm_item_val.setProperty('role', 'summary')
+        self.vlm_item_val.setMinimumWidth(28)
+        self.vlm_item_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.vlm_item_reset_btn = button('전체값 따르기', self._clear_current_vlm_item_weight)
+        self.vlm_item_reset_btn.setFixedHeight(24)
+        self.vlm_item_reset_btn.setStyleSheet('padding: 0 7px; font-size: 12px;')
+        self.vlm_item_slider.valueChanged.connect(self._on_vlm_item_slider_changed)
+        self.vlm_item_weight_drawer.add(bar(
+            caption('개별 가중치', 'muted'),
+            (self.vlm_item_slider, 1),
+            self.vlm_item_val,
+            self.vlm_item_reset_btn,
+        ))
+        preset_btns = []
+        for pv in VLM_WEIGHT_PRESETS:
+            pbtn = button(f'{pv:.1f}', lambda _checked=False, val=pv: self._apply_vlm_item_preset(val))
+            pbtn.setFixedHeight(22)
+            pbtn.setStyleSheet('padding: 0 7px; font-size: 12px;')
+            preset_btns.append(pbtn)
+        self.vlm_item_weight_drawer.add(flow(caption('프리셋', 'micro'), *preset_btns, spacing=4))
+        self.vlm_item_weight_drawer.hide()
+        self.vlm_card.add(self.vlm_item_weight_drawer)
+
         self.vlm_card.hide()
         tl.addWidget(self.vlm_card)
 
-        # ── 카드 6: 시맨틱 태그 칩 카드 + 영구 제외 + 프리셋 제외 접이식 ──
+        # ── 카드 6: 시맨틱 태그 칩 카드 + 원본↔AI 비교 + 영구 제외 + 프리셋 제외 접이식 ──
         chips_card = CardFrame(margins=(10, 8, 10, 8), spacing=6)
         chips_title = QLabel('단부루 추출 태그')
         chips_title.setProperty('role', 'cardTitle')
         chips_hint = caption('호버: 한·영 · ×: 제외', 'micro')
         chips_card.add(bar(chips_title, None, chips_hint))
+
+        # 원본 메타데이터 프롬프트 vs WD AI 추정 태그 비교 바 (원본 프롬프트가 있을 때만 자동 노출)
+        self.tag_compare_seg = SegmentedBar(
+            [
+                ('ai', 'AI 추정', 'WD v3가 추정한 태그만 표시'),
+                ('both', '일치', '원본 프롬프트와 AI 추정 모두에 존재하는 태그'),
+                ('source_only', '원본만', '원본 프롬프트에는 있으나 AI가 잡지 못한 태그'),
+                ('ai_only', 'AI만', '원본 프롬프트에 없지만 AI가 새로 포착한 태그'),
+                ('union', '합집합', '원본 프롬프트와 AI 추정 태그 합집합'),
+            ],
+            compact=False,
+        )
+        self.tag_compare_seg.set_current_data('ai')
+        self.tag_compare_seg.currentDataChanged.connect(self._on_tag_compare_mode_changed)
+        self.tag_compare_seg.hide()
+        chips_card.add(self.tag_compare_seg)
 
         self.tag_chips_host = QWidget()
         self.tag_chips_host.setProperty('keepGrid', True)
@@ -927,10 +1127,29 @@ class TaggingMixin:
         tag_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         tag_scroll.setWidget(tags)
 
+        # 하단 고정 1줄 영↔한 즉시 대조 바 (스크롤 위치와 무관하게 0ms 반응)
+        self.tag_hover_bar = QFrame()
+        self.tag_hover_bar.setObjectName('tagHoverCompareBar')
+        self.tag_hover_bar.setProperty('card', 'subtle')
+        hover_lay = QHBoxLayout(self.tag_hover_bar)
+        hover_lay.setContentsMargins(10, 5, 10, 5)
+        hover_lay.setSpacing(6)
+        self.tag_hover_label = ElidedLabel(_HOVER_BAR_DEFAULT)
+        self.tag_hover_label.setProperty('role', 'micro')
+        hover_lay.addWidget(self.tag_hover_label, 1)
+
+        tab_root = QWidget()
+        tab_root_lay = QVBoxLayout(tab_root)
+        tab_root_lay.setContentsMargins(0, 0, 0, 0)
+        tab_root_lay.setSpacing(4)
+        tab_root_lay.addWidget(tag_scroll, 1)
+        tab_root_lay.addWidget(self.tag_hover_bar)
+
         self._sync_vlm_weight_controls()
+        self._sync_vlm_line_break_button()
         self._update_vlm_controls_state()
         self._update_preset_visibility()
-        return tag_scroll
+        return tab_root
 
     def _on_model_path_changed(self):
         self.refresh_saved_tags()
@@ -1025,6 +1244,104 @@ class TaggingMixin:
         self.store.state('vlm_settings', self.vlm_settings)
         self.vlm_weight_val.setText(f'{w:.1f}')
         self.vlm_weight_reset_btn.setEnabled(abs(w - 1.0) > 1e-6)
+        self._render_vlm_card()
+        self._refresh_tag_preview()
+
+    def _sync_vlm_line_break_button(self):
+        mode = self.vlm_settings.get('line_break_mode', 'weight')
+        if mode not in VLM_LINE_BREAK_MODES:
+            mode = 'weight'
+        if hasattr(self, 'vlm_linebreak_btn'):
+            self.vlm_linebreak_btn.setText(VLM_LINE_BREAK_LABELS[mode])
+            self.vlm_linebreak_btn.setToolTip(
+                f"V5 줄바꿈 정책: {VLM_LINE_BREAK_DESCRIPTIONS[mode]}\n클릭하면 가중치별 → 줄마다 → 붙임 순으로 전환합니다."
+            )
+
+    def _cycle_vlm_line_break_mode(self):
+        cur = self.vlm_settings.get('line_break_mode', 'weight')
+        idx = VLM_LINE_BREAK_MODES.index(cur) if cur in VLM_LINE_BREAK_MODES else 0
+        nxt = VLM_LINE_BREAK_MODES[(idx + 1) % len(VLM_LINE_BREAK_MODES)]
+        self.vlm_settings['line_break_mode'] = nxt
+        self.store.state('vlm_settings', self.vlm_settings)
+        self._sync_vlm_line_break_button()
+        self._refresh_tag_preview()
+
+    def _set_hover_compare_text(self, text: Optional[str]):
+        if not hasattr(self, 'tag_hover_label'):
+            return
+        self.tag_hover_label.setText(text if text else _HOVER_BAR_DEFAULT)
+
+    def _on_tag_compare_mode_changed(self, mode):
+        if mode not in ('ai', 'both', 'source_only', 'ai_only', 'union'):
+            return
+        self.tag_compare_mode = mode
+        self.render_tags()
+
+    def _open_vlm_item_drawer(self, item_id: str):
+        if self._vlm_drawer_item_id == item_id:
+            self._vlm_drawer_item_id = None
+        else:
+            self._vlm_drawer_item_id = item_id
+        self._render_vlm_card()
+
+    def _close_vlm_item_drawer(self):
+        self._vlm_drawer_item_id = None
+        self._render_vlm_card()
+
+    def _sync_vlm_item_drawer(self):
+        if not hasattr(self, 'vlm_item_weight_drawer'):
+            return
+        target_id = self._vlm_drawer_item_id
+        items = (self.vlm_result or {}).get('items') or []
+        entry = next((it for it in items if isinstance(it, dict) and str(it.get('id', '')) == target_id), None)
+        if not target_id or entry is None:
+            self._vlm_drawer_item_id = None
+            self.vlm_item_weight_drawer.hide()
+            return
+        global_w = normalize_vlm_weight(self.vlm_settings.get('weight', VLM_WEIGHT_DEFAULT))
+        eff_w, is_ov = resolve_effective_vlm_weight(self.vlm_item_weights.get(target_id), global_w)
+        cat_label = VLM_DETAIL_CATEGORY_LABELS.get(str(entry.get('category', 'general')), '디테일')
+        snippet = str(entry.get('text', '')).strip()
+        self.vlm_drawer_title.setText(f'[{cat_label}] {snippet}')
+        self.vlm_item_slider.blockSignals(True)
+        self.vlm_item_slider.setValue(int(round(eff_w * 10)))
+        self.vlm_item_slider.blockSignals(False)
+        self.vlm_item_val.setText(f'{eff_w:.1f}')
+        self.vlm_item_reset_btn.setEnabled(target_id in self.vlm_item_weights)
+        self.vlm_item_weight_drawer.show()
+
+    def _on_vlm_item_slider_changed(self, value: int):
+        target_id = self._vlm_drawer_item_id
+        if not target_id:
+            return
+        w = normalize_vlm_weight(value / 10.0)
+        global_w = normalize_vlm_weight(self.vlm_settings.get('weight', VLM_WEIGHT_DEFAULT))
+        if abs(w - global_w) <= 1e-6:
+            self.vlm_item_weights.pop(target_id, None)
+        else:
+            self.vlm_item_weights[target_id] = w
+        self.vlm_item_val.setText(f'{w:.1f}')
+        self.vlm_item_reset_btn.setEnabled(target_id in self.vlm_item_weights)
+        self._render_vlm_card()
+        self._refresh_tag_preview()
+
+    def _apply_vlm_item_preset(self, weight: float):
+        if not self._vlm_drawer_item_id:
+            return
+        self.vlm_item_slider.setValue(int(round(normalize_vlm_weight(weight) * 10)))
+
+    def _clear_current_vlm_item_weight(self):
+        target_id = self._vlm_drawer_item_id
+        if target_id and target_id in self.vlm_item_weights:
+            self.vlm_item_weights.pop(target_id, None)
+            self._render_vlm_card()
+            self._refresh_tag_preview()
+
+    def _reset_vlm_item_weights(self):
+        if not self.vlm_item_weights:
+            return
+        self.vlm_item_weights.clear()
+        self._render_vlm_card()
         self._refresh_tag_preview()
 
     def _update_vlm_controls_state(self):
@@ -1060,32 +1377,42 @@ class TaggingMixin:
         self._render_vlm_card()
         self._refresh_tag_preview()
 
-    def _active_vlm_texts(self) -> list[str]:
+    def _active_vlm_entries(self) -> list[dict]:
         if not isinstance(self.vlm_result, dict):
             return []
         items = self.vlm_result.get('items') or []
-        return [
-            str(it.get('text', '')).strip()
-            for it in items
-            if isinstance(it, dict) and str(it.get('id', '')) not in self.disabled_vlm_ids and str(it.get('text', '')).strip()
-        ]
+        out: list[dict] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            item_id = str(it.get('id', ''))
+            text = str(it.get('text', '')).strip()
+            if not text or item_id in self.disabled_vlm_ids:
+                continue
+            out.append({'text': text, 'weight': self.vlm_item_weights.get(item_id)})
+        return out
+
+    def _active_vlm_texts(self) -> list[str]:
+        return [entry['text'] for entry in self._active_vlm_entries()]
 
     def vlm_only_text(self) -> str:
-        active = self._active_vlm_texts()
+        active = self._active_vlm_entries()
         if not active:
             return ''
         settings = self._current_tag_format_settings()
         style = (self.vlm_result or {}).get('style', self.vlm_settings.get('style', 'phrases'))
         weight = normalize_vlm_weight(self.vlm_settings.get('weight', VLM_WEIGHT_DEFAULT))
-        return build_vlm_only_copy_text(active, settings, style, weight)
+        lb_mode = self.vlm_settings.get('line_break_mode', 'weight')
+        return build_vlm_only_copy_text(active, settings, style, weight, lb_mode)
 
     def combined_tag_prompt_text(self) -> str:
         settings = self._current_tag_format_settings()
         groups = (self._last_partition or {}).get('copy_groups') or []
-        active_vlm = self._active_vlm_texts()
+        active_vlm = self._active_vlm_entries()
         style = (self.vlm_result or {}).get('style', self.vlm_settings.get('style', 'phrases'))
         weight = normalize_vlm_weight(self.vlm_settings.get('weight', VLM_WEIGHT_DEFAULT))
-        return build_combined_copy_text(groups, active_vlm, settings, style, weight)
+        lb_mode = self.vlm_settings.get('line_break_mode', 'weight')
+        return build_combined_copy_text(groups, active_vlm, settings, style, weight, lb_mode)
 
     def _refresh_tag_preview(self):
         groups = (self._last_partition or {}).get('copy_groups') or []
@@ -1180,9 +1507,13 @@ class TaggingMixin:
     def _render_vlm_card(self):
         self.vlm_chip_flow.clear()
         if not isinstance(self.vlm_result, dict) or not self.vlm_result.get('items'):
+            self._vlm_drawer_item_id = None
+            if hasattr(self, 'vlm_item_weight_drawer'):
+                self.vlm_item_weight_drawer.hide()
             self.vlm_card.hide()
             return
         self.vlm_card.show()
+        self._sync_vlm_line_break_button()
         pid = self.vlm_result.get('provider', '')
         meta = VLM_PROVIDER_METAS.get(pid, {'short_label': pid})
         model = self.vlm_result.get('model', '')
@@ -1192,6 +1523,13 @@ class TaggingMixin:
 
         items = self.vlm_result.get('items') or []
         all_ids = [str(it.get('id', '')) for it in items if isinstance(it, dict) and it.get('id')]
+        valid_id_set = set(all_ids)
+        # 현재 결과에 없는 오래된 개별 가중치 정리
+        for stale_id in list(self.vlm_item_weights):
+            if stale_id not in valid_id_set:
+                self.vlm_item_weights.pop(stale_id, None)
+        self.vlm_reset_item_weights_btn.setVisible(bool(self.vlm_item_weights))
+
         all_off = bool(all_ids) and len(self.disabled_vlm_ids.intersection(all_ids)) == len(all_ids)
         self.vlm_toggle_all_btn.setText('전체 켜기' if all_off else '전체 끄기')
         self.vlm_copy_only_btn.setEnabled(bool(self._active_vlm_texts()))
@@ -1204,26 +1542,57 @@ class TaggingMixin:
         else:
             self.vlm_stale_hint.hide()
 
+        lang = getattr(self, 'tag_lang_mode', 'en')
+        global_w = normalize_vlm_weight(self.vlm_settings.get('weight', VLM_WEIGHT_DEFAULT))
         for entry in items:
             if not isinstance(entry, dict):
                 continue
             item_id = str(entry.get('id', ''))
             cat = str(entry.get('category', 'general'))
             text = str(entry.get('text', '')).strip()
+            ko = str(entry.get('ko', '')).strip()
             if not text:
                 continue
             cat_label = VLM_DETAIL_CATEGORY_LABELS.get(cat, '디테일')
             color = VLM_DETAIL_CATEGORY_COLORS.get(cat, '#0284c7')
             active = item_id not in self.disabled_vlm_ids
-            label = f'[{cat_label}] {text}'
-            chip = QPushButton(label)
-            chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            chip.setProperty('_chip_label', label)
-            chip.setProperty('_chip_suffix', '')
-            chip.setToolTip(f'{label}\n클릭하면 이 VLM 보강 항목을 켜거나 끕니다.')
-            chip.setStyleSheet(_chip_stylesheet(color, active=active))
-            chip.clicked.connect(lambda _checked=False, cid=item_id: self._toggle_vlm_chip(cid))
+            eff_w, is_ov = resolve_effective_vlm_weight(self.vlm_item_weights.get(item_id), global_w)
+
+            if lang == 'ko' and ko:
+                display = f'[{cat_label}] {ko}'
+            elif lang == 'both' and ko:
+                display = f'[{cat_label}] {ko} · {text}'
+            else:
+                display = f'[{cat_label}] {text}'
+
+            hover_parts = [f'[{cat_label}] {text}']
+            if ko:
+                hover_parts.append(f'↔ {ko}')
+            hover_parts.append(f'(가중치 {eff_w:.1f}' + (' · 개별)' if is_ov else ')'))
+            hover_text = '  '.join(hover_parts)
+
+            tip_lines = [f'[{cat_label}] {text}']
+            if ko:
+                tip_lines.append(f'한글: {ko}')
+            tip_lines.append(f'유효 가중치: {eff_w:.1f}' + (' (개별 설정)' if is_ov else ' (전체 설정 따름)'))
+            tip_lines.append('클릭: 켜기/끄기 · 우측 숫자: 개별 가중치 조절')
+
+            chip = _HoverVlmChip(
+                display,
+                accent_color=color,
+                active=active,
+                weight=eff_w,
+                is_override=is_ov,
+                drawer_open=(self._vlm_drawer_item_id == item_id),
+                tooltip='\n'.join(tip_lines),
+                hover_text=hover_text,
+                on_toggle=lambda cid=item_id: self._toggle_vlm_chip(cid),
+                on_weight_click=lambda cid=item_id: self._open_vlm_item_drawer(cid),
+                on_hover=self._set_hover_compare_text,
+                on_unhover=lambda: self._set_hover_compare_text(None),
+            )
             self.vlm_chip_flow.add(chip)
+        self._sync_vlm_item_drawer()
 
     def _clear_layout_widgets(self, layout):
         while layout.count():
@@ -1269,6 +1638,8 @@ class TaggingMixin:
         settings = self._current_tag_format_settings()
         need_pack = settings['extraction_preset'] != 'raw-all'
         if not self.scores:
+            if hasattr(self, 'tag_compare_seg'):
+                self.tag_compare_seg.hide()
             if need_pack and self._ensure_tag_pack() is None:
                 self.tag_pack_notice.setText(
                     '시맨틱 태그 팩(tagpack.json.gz)이 없어 일반 태그만 필터됩니다. 전체 시맨틱 분류를 쓰려면 태그 팩을 배치하세요.'
@@ -1294,8 +1665,37 @@ class TaggingMixin:
         else:
             self.tag_pack_notice.hide()
 
-        tag_items = wd_scores_to_tag_items(self.scores)
-        cls_key = (id(self.scores), id(pack))
+        ai_tag_items = wd_scores_to_tag_items(self.scores)
+        source_prompt = str((self.info or {}).get('positive', '') or '')
+        source_tag_items = parse_prompt_tags(source_prompt) if source_prompt.strip() else []
+        if source_tag_items and hasattr(self, 'tag_compare_seg'):
+            # 임계값을 통과한 AI 태그와 원본 프롬프트 태그를 비교해 직관적인 카운트 제공
+            from .tag_format import select_display_tags
+            ai_display = select_display_tags(
+                ai_tag_items,
+                float(settings.get('general_threshold', 0.35)),
+                float(settings.get('character_threshold', 0.75)),
+            )
+            cmp = compare_source_and_ai_tags(source_tag_items, ai_display)
+            labels_map = {
+                'ai': f'AI ({len(ai_display)})',
+                'both': f'일치 ({len(cmp["both"])})',
+                'source_only': f'원본만 ({len(cmp["source_only"])})',
+                'ai_only': f'AI만 ({len(cmp["ai_only"])})',
+                'union': f'합집합 ({len(cmp["union"])})',
+            }
+            for mode_key, lbl_text in labels_map.items():
+                self.tag_compare_seg.set_label(mode_key, lbl_text)
+            self.tag_compare_seg.show()
+            active_cmp_mode = getattr(self, 'tag_compare_mode', 'ai')
+            tag_items = ai_tag_items if active_cmp_mode == 'ai' else cmp.get(active_cmp_mode, ai_tag_items)
+        else:
+            if hasattr(self, 'tag_compare_seg'):
+                self.tag_compare_seg.hide()
+            self.tag_compare_mode = 'ai'
+            tag_items = ai_tag_items
+
+        cls_key = (id(self.scores), id(pack), self.tag_compare_mode, len(tag_items))
         if self._classifications_cache_key != cls_key:
             self._classifications_cache = classify_tags(tag_items, pack) if pack_available else {}
             self._classifications_cache_key = cls_key
@@ -1361,6 +1761,11 @@ class TaggingMixin:
                     if ko:
                         tip_lines.append(f'한글: {ko}')
                     tip_lines.append('클릭: 토글 · ×: 영구 제외 · 우클릭: 메뉴')
+                    hover_parts = [f'[{grp.label}] {formatted}']
+                    if ko:
+                        hover_parts.append(f'↔ {ko}')
+                    if score_pct is not None:
+                        hover_parts.append(f'({score_pct}%)')
                     chip = SemanticTagChip(
                         display,
                         accent_color=grp.color,
@@ -1368,10 +1773,13 @@ class TaggingMixin:
                         active=active,
                         override=is_override,
                         tooltip='\n'.join(tip_lines),
+                        hover_text='  '.join(hover_parts),
                         on_toggle=lambda n=norm: self._toggle_tag_chip(n),
                         on_ban=lambda n=norm: self._add_tag_to_blacklist(n),
                         on_context_menu=lambda w_chip, pos, n=norm, txt=formatted: self._show_tag_chip_menu(w_chip, n, txt, pos),
                     )
+                    chip.hovered.connect(self._set_hover_compare_text)
+                    chip.unhovered.connect(lambda: self._set_hover_compare_text(None))
                     chip_row.add(chip)
                 self.tag_chips_layout.addWidget(chip_row)
                 chip_row.arrange()
@@ -1414,14 +1822,22 @@ class TaggingMixin:
             self.vlm_single_job.requestInterruption()
         self.vlm_result = None
         self.disabled_vlm_ids.clear()
+        self.vlm_item_weights.clear()
+        self._vlm_drawer_item_id = None
         self.disabled_tag_names.clear()
         self.included_tag_names.clear()
+        self.tag_compare_mode = 'ai'
+        if hasattr(self, 'tag_compare_seg'):
+            self.tag_compare_seg.set_current_data('ai')
+        self._set_hover_compare_text(None)
         self._last_vlm_refusal_provider = None
         if hasattr(self, 'vlm_refusal_banner'):
             self.vlm_refusal_banner.hide()
 
     def refresh_saved_vlm(self):
         self.vlm_result = None
+        self.vlm_item_weights.clear()
+        self._vlm_drawer_item_id = None
         if self.path:
             try:
                 stamp = file_stamp(self.path)
@@ -1524,6 +1940,8 @@ class TaggingMixin:
                 return
             self.vlm_result = payload['result']
             self.disabled_vlm_ids.clear()
+            self.vlm_item_weights.clear()
+            self._vlm_drawer_item_id = None
             if payload.get('source_scope') == 'source':
                 self.search_extra.setdefault(payload['path'], {}).update({
                     'vlm': payload.get('vlm_search_text', ''),
@@ -1674,6 +2092,8 @@ class TaggingMixin:
             if self.path and str(self.path) == payload['path'] and payload['stamp'] == self.load_stamp:
                 self.vlm_result = payload['result']
                 self.disabled_vlm_ids.clear()
+                self.vlm_item_weights.clear()
+                self._vlm_drawer_item_id = None
                 self._render_vlm_card()
                 self._refresh_tag_preview()
 

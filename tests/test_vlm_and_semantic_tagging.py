@@ -23,20 +23,26 @@ from bmk_studio.tag_format import (
     TagSemanticInfo,
     build_combined_copy_text,
     build_vlm_only_copy_text,
+    build_vlm_output_segments,
     classify_tags,
+    compare_source_and_ai_tags,
     compute_vlm_anchor_tags,
     default_tag_format_settings,
     format_copy_groups_to_text,
     format_single_tag,
     load_bundled_tag_pack,
     normalize_vlm_weight,
+    parse_prompt_tags,
     partition_tags_for_ui,
+    resolve_effective_vlm_weight,
     wd_scores_to_tag_items,
 )
 from bmk_studio.vlm import (
     HttpResponseData,
     VlmError,
+    build_vlm_cache_key,
     build_vlm_prompts,
+    call_vlm_multimodal,
     clear_provider_capability_cache,
     default_vlm_settings,
     enrich_image_with_vlm,
@@ -48,6 +54,7 @@ from bmk_studio.vlm import (
     normalize_vlm_base_url,
     parse_vlm_details_response,
     prepare_image_for_vlm,
+    searchable_vlm_text,
     test_vlm_connection,
     validate_vlm_api_key_format,
 )
@@ -515,6 +522,182 @@ class VlmPersistenceSearchAndMaintenanceTests(unittest.TestCase):
                 job.run()
             self.assertEqual(called[0], 0)
             self.assertTrue(failed_events and failed_events[0][0] == 'aborted')
+
+    def test_vlm_multimodal_text_only_and_multi_image(self):
+        captured: list[dict] = []
+
+        def fake_openai(url, method, headers, body, timeout):
+            payload = json.loads(body.decode('utf-8'))
+            captured.append(payload)
+            return HttpResponseData(200, json.dumps({'choices': [{'message': {'content': '{"ok":true}'}}]}))
+
+        # 1) 이미지 0장(텍스트 전용): OpenAI user content는 순수 문자열이어야 함
+        out_txt = call_vlm_multimodal(
+            provider='openai',
+            base_url='https://api.openai.com/v1',
+            model='gpt-4o-mini',
+            api_key='sk-test-key',
+            system_prompt='sys',
+            user_prompt='remix prompt',
+            images=(),
+            temperature=0.8,
+            expect_json=True,
+            transport=fake_openai,
+        )
+        self.assertEqual(out_txt, '{"ok":true}')
+        self.assertIsInstance(captured[-1]['messages'][1]['content'], str)
+        self.assertEqual(captured[-1]['temperature'], 0.8)
+
+        # 2) 이미지 2장(멀티모달): OpenAI content 배열 + Gemini parts 순서 검증
+        im1 = prepare_image_for_vlm(Image.new('RGB', (120, 120), (10, 20, 30)), 768)
+        im2 = prepare_image_for_vlm(Image.new('RGB', (120, 120), (40, 50, 60)), 768)
+        call_vlm_multimodal(
+            provider='openai',
+            base_url='https://api.openai.com/v1',
+            model='gpt-4o-mini',
+            api_key='sk-test-key',
+            system_prompt='sys',
+            user_prompt='merge 2 images',
+            images=(im1, im2),
+            temperature=0.55,
+            transport=fake_openai,
+        )
+        user_content = captured[-1]['messages'][1]['content']
+        self.assertIsInstance(user_content, list)
+        self.assertEqual(len(user_content), 3)  # text + 2 images
+
+        gem_payloads: list[dict] = []
+
+        def fake_gemini(url, method, headers, body, timeout):
+            payload = json.loads(body.decode('utf-8'))
+            gem_payloads.append(payload)
+            return HttpResponseData(
+                200,
+                json.dumps({'candidates': [{'finishReason': 'STOP', 'content': {'parts': [{'text': '{"variants":[]}'}]}}]}),
+            )
+
+        custom_schema = {'type': 'OBJECT', 'properties': {'variants': {'type': 'ARRAY'}}}
+        call_vlm_multimodal(
+            provider='gemini',
+            base_url='https://generativelanguage.googleapis.com/v1beta',
+            model='gemini-2.5-flash',
+            api_key='gem-key',
+            system_prompt='sys',
+            user_prompt='merge in gemini',
+            images=(im1, im2),
+            temperature=1.0,
+            expect_json=True,
+            gemini_response_schema=custom_schema,
+            transport=fake_gemini,
+        )
+        parts = gem_payloads[-1]['contents'][0]['parts']
+        self.assertEqual(len(parts), 3)
+        self.assertIn('inlineData', parts[0])
+        self.assertIn('inlineData', parts[1])
+        self.assertEqual(parts[2]['text'], 'merge in gemini')
+        self.assertEqual(gem_payloads[-1]['generationConfig']['responseSchema'], custom_schema)
+
+    def test_vlm_korean_translation_and_cache_key_separation(self):
+        p_ko = build_vlm_prompts(anchor_tags=['1girl'], include_korean=True)
+        self.assertTrue(p_ko['include_korean'])
+        self.assertIn('"ko"', p_ko['system_prompt'])
+
+        raw = json.dumps({
+            'details': [
+                {'category': 'lighting', 'text': 'warm rim light along hair', 'ko': '머리카락을 따라 흐르는 따뜻한 역광'},
+                {'category': 'outfit', 'text': 'gold embroidery on cuffs'},
+            ]
+        })
+        parsed = parse_vlm_details_response(raw, style='phrases')
+        self.assertEqual(parsed['items'][0]['ko'], '머리카락을 따라 흐르는 따뜻한 역광')
+        self.assertNotIn('ko', parsed['items'][1])
+        self.assertIn('따뜻한 역광', searchable_vlm_text({'items': parsed['items']}))
+
+        ck_en = build_vlm_cache_key(
+            image_digest='abc', provider='gemini', base_url='https://x', model='m',
+            extraction_preset='raw-all', include_design_props=False, style='phrases',
+            depth='standard', max_dimension=1024, reasoning_effort='auto',
+            custom_instruction='', anchor_tags=['1girl'], include_korean=False,
+        )
+        ck_ko = build_vlm_cache_key(
+            image_digest='abc', provider='gemini', base_url='https://x', model='m',
+            extraction_preset='raw-all', include_design_props=False, style='phrases',
+            depth='standard', max_dimension=1024, reasoning_effort='auto',
+            custom_instruction='', anchor_tags=['1girl'], include_korean=True,
+        )
+        self.assertNotEqual(ck_en, ck_ko)
+
+    def test_vlm_per_item_weights_merge_and_line_breaks(self):
+        cfg = default_tag_format_settings()
+        cfg['syntax_mode'] = 'nai'
+        cfg['trailing_comma'] = True
+        cfg['line_break_by_category'] = True
+
+        entries = [
+            {'text': 'warm rim light', 'weight': None},       # 1.0 (global)
+            {'text': 'soft dust motes', 'weight': None},      # 1.0 (merged with prev)
+            {'text': 'lace collar trim', 'weight': 1.2},      # 1.2 override
+            {'text': 'metallic buttons', 'weight': 1.2},      # 1.2 merged
+            {'text': 'subtle bokeh', 'weight': 0.8},          # 0.8 override
+        ]
+        segs = build_vlm_output_segments(entries, cfg, 'phrases', global_weight=1.0, line_break_mode='weight')
+        self.assertEqual(len(segs), 3)
+        self.assertEqual([s.count for s in segs], [2, 2, 1])
+        self.assertEqual(segs[0].text, 'warm rim light, soft dust motes')
+        self.assertEqual(segs[1].text, '1.2::lace collar trim, metallic buttons ::')
+        self.assertEqual(segs[2].text, '0.8::subtle bokeh ::')
+
+        txt_weight = build_vlm_only_copy_text(entries, cfg, 'phrases', 1.0, 'weight')
+        self.assertEqual(
+            txt_weight,
+            'warm rim light, soft dust motes,\n1.2::lace collar trim, metallic buttons ::,\n0.8::subtle bokeh ::,',
+        )
+        txt_sentence = build_vlm_only_copy_text(entries[:3], cfg, 'phrases', 1.0, 'sentence')
+        self.assertEqual(
+            txt_sentence,
+            'warm rim light,\nsoft dust motes,\n1.2::lace collar trim ::,',
+        )
+        txt_block = build_vlm_only_copy_text(entries[:3], cfg, 'phrases', 1.0, 'block')
+        self.assertEqual(txt_block, 'warm rim light, soft dust motes, 1.2::lace collar trim ::,')
+
+        # 로컬 문법에서도 개별 오버라이드 정상 변환 + 1.0은 래핑 없음
+        cfg['syntax_mode'] = 'local'
+        w, ov = resolve_effective_vlm_weight(1.2, 1.0)
+        self.assertEqual((w, ov), (1.2, True))
+        self.assertEqual(
+            build_vlm_only_copy_text(entries[:3], cfg, 'phrases', 1.0, 'weight'),
+            'warm rim light, soft dust motes,\n(lace collar trim:1.2),',
+        )
+
+    def test_parse_prompt_tags_and_source_ai_compare(self):
+        prompt = (
+            '1.2::1girl, silver hair ::, (white shirt, pleated skirt:1.15), '
+            'hatsune miku \\(append\\), @naga_u, ^_^, <lora:test:0.8>, // ignored comment\n'
+            'A very long natural language sentence describing warm afternoon light.'
+        )
+        src = parse_prompt_tags(prompt)
+        names = [t.name for t in src]
+        self.assertIn('1girl', names)
+        self.assertIn('silver_hair', names)
+        self.assertIn('white_shirt', names)
+        self.assertIn('pleated_skirt', names)
+        self.assertIn('hatsune_miku_(append)', names)
+        self.assertIn('naga_u', names)
+        self.assertIn('^_^', names)
+        self.assertNotIn('<lora:test:0.8>', names)
+        self.assertFalse(any('ignored' in n for n in names))
+        self.assertFalse(any('natural_language' in n for n in names))
+
+        ai = [
+            TagItem('1girl', 'general', 0.99),
+            TagItem('silver_hair', 'general', 0.95),
+            TagItem('blue_eyes', 'general', 0.88),
+        ]
+        cmp = compare_source_and_ai_tags(src, ai)
+        self.assertEqual({t.name for t in cmp['both']}, {'1girl', 'silver_hair'})
+        self.assertIn('pleated_skirt', {t.name for t in cmp['source_only']})
+        self.assertEqual({t.name for t in cmp['ai_only']}, {'blue_eyes'})
+        self.assertTrue({'1girl', 'silver_hair', 'pleated_skirt', 'blue_eyes'}.issubset({t.name for t in cmp['union']}))
 
 
 if __name__ == '__main__':

@@ -21,6 +21,7 @@ from urllib.parse import quote, urlparse
 from .core import load_image
 from .tag_format import (
     EXTRACTION_PRESET_MAP,
+    VLM_LINE_BREAK_MODES,
     VLM_WEIGHT_DEFAULT,
     normalize_vlm_weight,
 )
@@ -144,23 +145,32 @@ _GEMINI_BLOCK_REASONS = frozenset({
     'SAFETY', 'PROHIBITED_CONTENT', 'IMAGE_SAFETY', 'BLOCKLIST',
     'SPII', 'RECITATION', 'MODEL_ARMOR', 'OTHER',
 })
-_GEMINI_RESPONSE_SCHEMA = {
-    'type': 'OBJECT',
-    'properties': {
-        'details': {
-            'type': 'ARRAY',
-            'items': {
-                'type': 'OBJECT',
-                'properties': {
-                    'category': {'type': 'STRING', 'enum': list(VLM_DETAIL_CATEGORIES)},
-                    'text': {'type': 'STRING'},
+def _build_gemini_response_schema(include_korean: bool = False) -> dict[str, Any]:
+    props: dict[str, Any] = {
+        'category': {'type': 'STRING', 'enum': list(VLM_DETAIL_CATEGORIES)},
+        'text': {'type': 'STRING'},
+    }
+    required = ['category', 'text']
+    if include_korean:
+        props['ko'] = {'type': 'STRING'}
+        required.append('ko')
+    return {
+        'type': 'OBJECT',
+        'properties': {
+            'details': {
+                'type': 'ARRAY',
+                'items': {
+                    'type': 'OBJECT',
+                    'properties': props,
+                    'required': required,
                 },
-                'required': ['category', 'text'],
             },
         },
-    },
-    'required': ['details'],
-}
+        'required': ['details'],
+    }
+
+
+_GEMINI_RESPONSE_SCHEMA = _build_gemini_response_schema(False)
 
 _CATEGORY_ALIASES = {
     'hair': 'appearance', 'eyes': 'appearance', 'body': 'appearance', 'face': 'appearance', 'character': 'appearance',
@@ -255,6 +265,8 @@ def default_vlm_settings() -> dict[str, Any]:
         'max_dimension': 1024,
         'reasoning_effort': 'auto',
         'weight': VLM_WEIGHT_DEFAULT,
+        'line_break_mode': 'weight',
+        'include_korean': True,
         'custom_instruction': '',
     }
 
@@ -290,6 +302,10 @@ def merge_vlm_settings(raw: Optional[Mapping[str, Any]]) -> dict[str, Any]:
     if raw.get('reasoning_effort') in VLM_REASONING_EFFORTS:
         base['reasoning_effort'] = raw['reasoning_effort']
     base['weight'] = normalize_vlm_weight(raw.get('weight', VLM_WEIGHT_DEFAULT))
+    if raw.get('line_break_mode') in VLM_LINE_BREAK_MODES:
+        base['line_break_mode'] = raw['line_break_mode']
+    if 'include_korean' in raw:
+        base['include_korean'] = bool(raw['include_korean'])
     custom = raw.get('custom_instruction')
     if isinstance(custom, str):
         base['custom_instruction'] = custom[:600]
@@ -485,9 +501,11 @@ def build_vlm_prompts(
     include_design_props: bool = False,
     style: str = 'phrases',
     depth: str = 'standard',
+    include_korean: bool = False,
     custom_instruction: str = '',
-) -> dict[str, str]:
+) -> dict[str, Any]:
     preset = extraction_preset if extraction_preset in EXTRACTION_PRESET_MAP else 'raw-all'
+    want_ko = bool(include_korean)
     unique_anchors: list[str] = []
     seen: set[str] = set()
     for raw in anchor_tags:
@@ -498,6 +516,25 @@ def build_vlm_prompts(
         seen.add(norm)
         unique_anchors.append(cleaned)
 
+    json_schema_line = (
+        '{"details":[{"category":"appearance|outfit|pose|expression|lighting|background|object|style|general","text":"...","ko":"자연스러운 한국어 번역"}]}'
+        if want_ko
+        else '{"details":[{"category":"appearance|outfit|pose|expression|lighting|background|object|style|general","text":"..."}]}'
+    )
+    rules = [
+        'Strict rules:',
+        f'- Return {_depth_label(depth)} distinct, non-overlapping visual details.',
+        '- Describe ONLY directly observable visual facts in clear English.',
+        '- NEVER repeat existing anchor tags verbatim or pad with generic quality/aesthetic buzzwords (e.g., masterpiece, breathtaking, stunning, intricate, highly detailed, anime style).',
+        '- NEVER invent character names, franchise names, artist names, or narrative backstory not visible in the image.',
+    ]
+    if want_ko:
+        rules.append('- For every item, also provide a concise, natural Korean translation of "text" in the "ko" field.')
+    rules.extend((
+        '- Return ONLY valid JSON matching this exact schema (no markdown fences, no commentary):',
+        json_schema_line,
+    ))
+
     system_prompt = '\n'.join((
         'You are an expert visual detail extractor optimizing hybrid prompts for NovelAI Diffusion V5.',
         'Your job is to inspect the image and capture concrete visual details that standard Danbooru/Booru tags miss or under-specify (such as exact fabric textures, subtle lighting/shadows, finger/hand contact, spatial relationships, micro-expressions, layering, and environmental depth).',
@@ -506,13 +543,7 @@ def build_vlm_prompts(
         '',
         _style_instruction(style),
         '',
-        'Strict rules:',
-        f'- Return {_depth_label(depth)} distinct, non-overlapping visual details.',
-        '- Describe ONLY directly observable visual facts in clear English.',
-        '- NEVER repeat existing anchor tags verbatim or pad with generic quality/aesthetic buzzwords (e.g., masterpiece, breathtaking, stunning, intricate, highly detailed, anime style).',
-        '- NEVER invent character names, franchise names, artist names, or narrative backstory not visible in the image.',
-        '- Return ONLY valid JSON matching this exact schema (no markdown fences, no commentary):',
-        '{"details":[{"category":"appearance|outfit|pose|expression|lighting|background|object|style|general","text":"..."}]}',
+        *rules,
     ))
 
     user_parts: list[str] = []
@@ -531,7 +562,7 @@ def build_vlm_prompts(
             f'Additional user focus (apply within the visual-fact and JSON format rules above):\n{custom}'
         )
     user_parts.append('Inspect the attached image and output the JSON object now.')
-    return {'system_prompt': system_prompt, 'user_prompt': '\n\n'.join(user_parts)}
+    return {'system_prompt': system_prompt, 'user_prompt': '\n\n'.join(user_parts), 'include_korean': want_ko}
 
 
 def _normalize_category(raw: Any) -> str:
@@ -614,6 +645,15 @@ def _make_item_id(index: int, text: str) -> str:
     return f'vlm-{index}-{digest}'
 
 
+def _normalize_ko_text(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    cleaned = re.sub(r'[\r\n]+', ' ', raw)
+    cleaned = re.sub(r'^["\'`]+|["\'`]+$', '', cleaned)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    return cleaned or None
+
+
 def parse_vlm_details_response(
     raw_text: str,
     *,
@@ -629,7 +669,7 @@ def parse_vlm_details_response(
 
     anchor_set = {_normalize_cmp(t) for t in anchor_tags if _normalize_cmp(t)}
     parsed = _try_parse_json_payload(trimmed)
-    raw_entries: list[tuple[str, str]] = []
+    raw_entries: list[tuple[str, str, Optional[str]]] = []
     fallback_parsed = False
 
     if parsed is not None:
@@ -653,7 +693,7 @@ def parse_vlm_details_response(
         if items_list is not None:
             for entry in items_list:
                 if isinstance(entry, str):
-                    raw_entries.append(('general', entry))
+                    raw_entries.append(('general', entry, None))
                 elif isinstance(entry, dict):
                     text_val = (
                         entry.get('text')
@@ -665,7 +705,10 @@ def parse_vlm_details_response(
                         else ''
                     )
                     if text_val:
-                        raw_entries.append((_normalize_category(entry.get('category') or entry.get('type')), text_val))
+                        ko_val = _normalize_ko_text(
+                            entry.get('ko') or entry.get('korean') or entry.get('ko_text') or entry.get('translation')
+                        )
+                        raw_entries.append((_normalize_category(entry.get('category') or entry.get('type')), text_val, ko_val))
         elif isinstance(parsed, dict):
             for key, value in parsed.items():
                 low = str(key).strip().lower()
@@ -673,11 +716,11 @@ def parse_vlm_details_response(
                     continue
                 cat = _normalize_category(low)
                 if isinstance(value, str) and value.strip():
-                    raw_entries.append((cat, value))
+                    raw_entries.append((cat, value, None))
                 elif isinstance(value, list):
                     for sub in value:
                         if isinstance(sub, str) and sub.strip():
-                            raw_entries.append((cat, sub))
+                            raw_entries.append((cat, sub, None))
 
         if not raw_entries:
             raise VlmError('invalid_response', 'VLM이 추가할 보강 디테일을 반환하지 않았습니다.')
@@ -695,15 +738,15 @@ def parse_vlm_details_response(
                 without_bullet = re.sub(r'^\d+[.)]\s+', '', re.sub(r'^[\s\-*•]+', '', line)).strip()
                 labeled = re.match(r'^\[?([a-zA-Z_/ -]{2,20})\]?\s*:\s*(.+)$', without_bullet)
                 if labeled:
-                    raw_entries.append((_normalize_category(labeled.group(1)), labeled.group(2)))
+                    raw_entries.append((_normalize_category(labeled.group(1)), labeled.group(2), None))
                 else:
-                    raw_entries.append(('general', without_bullet or line))
+                    raw_entries.append(('general', without_bullet or line, None))
         elif len(lines) == 1:
-            raw_entries.append(('general', lines[0]))
+            raw_entries.append(('general', lines[0], None))
 
     deduped: list[dict[str, str]] = []
     seen: set[str] = set()
-    for cat, text in raw_entries:
+    for cat, text, ko_val in raw_entries:
         cleaned = _normalize_detail_text(text, style)
         if not cleaned:
             continue
@@ -711,11 +754,14 @@ def parse_vlm_details_response(
         if not norm or norm in seen or norm in anchor_set:
             continue
         seen.add(norm)
-        deduped.append({
+        item: dict[str, str] = {
             'id': _make_item_id(len(deduped), cleaned),
             'category': cat,
             'text': cleaned,
-        })
+        }
+        if ko_val:
+            item['ko'] = ko_val
+        deduped.append(item)
 
     if not deduped:
         raise VlmError('invalid_response', 'VLM 응답에서 유효한 보강 디테일을 추출하지 못했습니다.')
@@ -890,43 +936,51 @@ def _extract_openai_text(content: Any) -> str:
     return ''
 
 
-def _call_gemini_vision(
+def _call_gemini_multimodal(
     *,
     provider: str,
     base_url: str,
     model: str,
     api_key: str,
     reasoning_effort: str,
-    prompts: Mapping[str, str],
-    image: PreparedVlmImage,
-    timeout: float,
-    cancelled: Optional[Callable[[], bool]],
-    transport: Optional[Callable[..., HttpResponseData]],
+    system_prompt: str,
+    user_prompt: str,
+    images: Sequence[PreparedVlmImage] = (),
+    temperature: Optional[float] = 0.3,
+    expect_json: bool = True,
+    gemini_response_schema: Optional[Mapping[str, Any]] = None,
+    timeout: float = 120.0,
+    cancelled: Optional[Callable[[], bool]] = None,
+    transport: Optional[Callable[..., HttpResponseData]] = None,
 ) -> str:
     endpoint = f'{base_url}/models/{quote(model, safe="")}:generateContent'
     cap_key = _endpoint_cap_key(provider, base_url, model)
     effort = reasoning_effort if reasoning_effort in VLM_REASONING_EFFORTS else 'auto'
     with_thinking = effort != 'auto' and not _is_param_unsupported(cap_key, 'thinking_config')
+    with_temp = temperature is not None and not _is_param_unsupported(cap_key, 'temperature')
+
+    user_parts: list[dict[str, Any]] = [
+        {'inlineData': {'mimeType': img.mime_type, 'data': img.base64_data}}
+        for img in images
+    ]
+    user_parts.append({'text': user_prompt})
 
     def send():
-        gen_cfg: dict[str, Any] = {
-            'temperature': 0.3,
-            'responseMimeType': 'application/json',
-            'responseSchema': _GEMINI_RESPONSE_SCHEMA,
-        }
+        gen_cfg: dict[str, Any] = {}
+        if with_temp and temperature is not None:
+            gen_cfg['temperature'] = max(0.0, min(2.0, float(temperature)))
+        if expect_json:
+            gen_cfg['responseMimeType'] = 'application/json'
+            if gemini_response_schema is not None:
+                gen_cfg['responseSchema'] = copy.deepcopy(dict(gemini_response_schema))
         if with_thinking and effort in _GEMINI_THINKING_BUDGETS:
             gen_cfg['thinkingConfig'] = {'thinkingBudget': _GEMINI_THINKING_BUDGETS[effort]}
-        payload = {
-            'systemInstruction': {'parts': [{'text': prompts['system_prompt']}]},
-            'contents': [{
-                'role': 'user',
-                'parts': [
-                    {'inlineData': {'mimeType': image.mime_type, 'data': image.base64_data}},
-                    {'text': prompts['user_prompt']},
-                ],
-            }],
-            'generationConfig': gen_cfg,
+        payload: dict[str, Any] = {
+            'systemInstruction': {'parts': [{'text': system_prompt}]},
+            'contents': [{'role': 'user', 'parts': user_parts}],
         }
+        if gen_cfg:
+            payload['generationConfig'] = gen_cfg
         return _send_http(
             provider=provider,
             url=endpoint,
@@ -939,9 +993,20 @@ def _call_gemini_vision(
         )
 
     resp = send()
-    if resp.status in (400, 422) and with_thinking and re.search(r'thinking|thinkingConfig|thinkingBudget', resp.body, re.I):
-        with_thinking = False
-        _mark_param_unsupported(cap_key, 'thinking_config')
+    for _ in range(2):
+        if 200 <= resp.status < 300 or resp.status not in (400, 422):
+            break
+        adjusted = False
+        if with_thinking and re.search(r'thinking|thinkingConfig|thinkingBudget', resp.body, re.I):
+            with_thinking = False
+            _mark_param_unsupported(cap_key, 'thinking_config')
+            adjusted = True
+        if with_temp and re.search(r'temperature', resp.body, re.I):
+            with_temp = False
+            _mark_param_unsupported(cap_key, 'temperature')
+            adjusted = True
+        if not adjusted:
+            break
         resp = send()
 
     if not (200 <= resp.status < 300):
@@ -970,44 +1035,49 @@ def _call_gemini_vision(
     return text
 
 
-def _call_openai_vision(
+def _call_openai_multimodal(
     *,
     provider: str,
     base_url: str,
     model: str,
     api_key: str,
     reasoning_effort: str,
-    prompts: Mapping[str, str],
-    image: PreparedVlmImage,
-    timeout: float,
-    cancelled: Optional[Callable[[], bool]],
-    transport: Optional[Callable[..., HttpResponseData]],
+    system_prompt: str,
+    user_prompt: str,
+    images: Sequence[PreparedVlmImage] = (),
+    temperature: Optional[float] = 0.3,
+    expect_json: bool = True,
+    timeout: float = 120.0,
+    cancelled: Optional[Callable[[], bool]] = None,
+    transport: Optional[Callable[..., HttpResponseData]] = None,
 ) -> str:
     endpoint = f'{base_url}/chat/completions'
     headers = _build_openai_headers(provider, api_key)
     cap_key = _endpoint_cap_key(provider, base_url, model)
     effort = reasoning_effort if reasoning_effort in VLM_REASONING_EFFORTS else 'auto'
 
-    with_json = provider in ('openai', 'openrouter', 'ollama') and not _is_param_unsupported(cap_key, 'response_format')
-    with_temp = not _is_param_unsupported(cap_key, 'temperature')
+    with_json = expect_json and provider in ('openai', 'openrouter', 'ollama') and not _is_param_unsupported(cap_key, 'response_format')
+    with_temp = temperature is not None and not _is_param_unsupported(cap_key, 'temperature')
     with_effort = effort != 'auto' and not _is_param_unsupported(cap_key, 'reasoning_effort')
+
+    if images:
+        user_content: Any = [{'type': 'text', 'text': user_prompt}]
+        for img in images:
+            user_content.append({'type': 'image_url', 'image_url': {'url': f'data:{img.mime_type};base64,{img.base64_data}'}})
+    else:
+        # 이미지가 없으면 순수 텍스트 문자열로 보내 비전 미지원 텍스트 전용 모델에서도 동작하도록 보장합니다.
+        user_content = user_prompt
 
     def send():
         payload: dict[str, Any] = {
             'model': model,
             'messages': [
-                {'role': 'system', 'content': prompts['system_prompt']},
-                {
-                    'role': 'user',
-                    'content': [
-                        {'type': 'text', 'text': prompts['user_prompt']},
-                        {'type': 'image_url', 'image_url': {'url': f'data:{image.mime_type};base64,{image.base64_data}'}},
-                    ],
-                },
+                {'role': 'system', 'content': system_prompt},
+                {'role': 'user', 'content': user_content},
             ],
         }
-        if with_temp:
-            payload['temperature'] = 0.3
+        if with_temp and temperature is not None:
+            payload['temperature'] = max(0.0, min(2.0, float(temperature)))
         if with_effort and effort != 'auto':
             payload['reasoning_effort'] = effort
         if with_json:
@@ -1075,6 +1145,121 @@ def _call_openai_vision(
     return text
 
 
+def call_vlm_multimodal(
+    *,
+    provider: str,
+    base_url: str,
+    model: str,
+    api_key: str = '',
+    system_prompt: str,
+    user_prompt: str,
+    images: Sequence[PreparedVlmImage] = (),
+    reasoning_effort: str = 'auto',
+    temperature: Optional[float] = 0.3,
+    expect_json: bool = True,
+    gemini_response_schema: Optional[Mapping[str, Any]] = None,
+    timeout: float = 120.0,
+    cancelled: Optional[Callable[[], bool]] = None,
+    transport: Optional[Callable[..., HttpResponseData]] = None,
+) -> str:
+    """텍스트 전용(0장) 또는 멀티 이미지(1~N장) LLM/VLM 공통 호출 계층 (V5 보강·프롬프트 리믹스 공용)."""
+    norm_url, clean_model, clean_key = _validate_call_config(provider, base_url, model, api_key)
+    meta = VLM_PROVIDER_METAS[provider]
+    if meta['api_format'] == 'gemini':
+        return _call_gemini_multimodal(
+            provider=provider,
+            base_url=norm_url,
+            model=clean_model,
+            api_key=clean_key,
+            reasoning_effort=reasoning_effort,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            images=images,
+            temperature=temperature,
+            expect_json=expect_json,
+            gemini_response_schema=gemini_response_schema,
+            timeout=timeout,
+            cancelled=cancelled,
+            transport=transport,
+        )
+    return _call_openai_multimodal(
+        provider=provider,
+        base_url=norm_url,
+        model=clean_model,
+        api_key=clean_key,
+        reasoning_effort=reasoning_effort,
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        images=images,
+        temperature=temperature,
+        expect_json=expect_json,
+        timeout=timeout,
+        cancelled=cancelled,
+        transport=transport,
+    )
+
+
+def _call_gemini_vision(
+    *,
+    provider: str,
+    base_url: str,
+    model: str,
+    api_key: str,
+    reasoning_effort: str,
+    prompts: Mapping[str, Any],
+    image: PreparedVlmImage,
+    timeout: float,
+    cancelled: Optional[Callable[[], bool]],
+    transport: Optional[Callable[..., HttpResponseData]],
+) -> str:
+    return _call_gemini_multimodal(
+        provider=provider,
+        base_url=base_url,
+        model=model,
+        api_key=api_key,
+        reasoning_effort=reasoning_effort,
+        system_prompt=str(prompts['system_prompt']),
+        user_prompt=str(prompts['user_prompt']),
+        images=(image,),
+        temperature=0.3,
+        expect_json=True,
+        gemini_response_schema=_build_gemini_response_schema(bool(prompts.get('include_korean'))),
+        timeout=timeout,
+        cancelled=cancelled,
+        transport=transport,
+    )
+
+
+def _call_openai_vision(
+    *,
+    provider: str,
+    base_url: str,
+    model: str,
+    api_key: str,
+    reasoning_effort: str,
+    prompts: Mapping[str, Any],
+    image: PreparedVlmImage,
+    timeout: float,
+    cancelled: Optional[Callable[[], bool]],
+    transport: Optional[Callable[..., HttpResponseData]],
+) -> str:
+    return _call_openai_multimodal(
+        provider=provider,
+        base_url=base_url,
+        model=model,
+        api_key=api_key,
+        reasoning_effort=reasoning_effort,
+        system_prompt=str(prompts['system_prompt']),
+        user_prompt=str(prompts['user_prompt']),
+        images=(image,),
+        temperature=0.3,
+        expect_json=True,
+        timeout=timeout,
+        cancelled=cancelled,
+        transport=transport,
+    )
+
+
 def build_vlm_cache_key(
     *,
     image_digest: str,
@@ -1090,11 +1275,12 @@ def build_vlm_cache_key(
     custom_instruction: str,
     anchor_tags: Sequence[str],
     source_scope: str = 'source',
+    include_korean: bool = False,
 ) -> str:
     norm_anchors = sorted({str(t).strip().lower().replace('_', ' ') for t in anchor_tags if str(t).strip()})
     anchor_hash = hashlib.sha256('|'.join(norm_anchors).encode('utf-8')).hexdigest()[:16]
     custom_hash = hashlib.sha256(str(custom_instruction or '').strip().encode('utf-8')).hexdigest()[:16]
-    parts = (
+    parts = [
         'vlm-v1',
         source_scope,
         image_digest,
@@ -1109,7 +1295,9 @@ def build_vlm_cache_key(
         reasoning_effort,
         custom_hash,
         anchor_hash,
-    )
+    ]
+    if include_korean:
+        parts.append('ko1')
     return '|'.join(parts)
 
 
@@ -1123,12 +1311,14 @@ def enrich_image_with_vlm(
     include_design_props: bool = False,
     provider_override: Optional[str] = None,
     source_scope: str = 'source',
+    include_korean: Optional[bool] = None,
     timeout: float = 120.0,
     cancelled: Optional[Callable[[], bool]] = None,
     transport: Optional[Callable[..., HttpResponseData]] = None,
     prepared_image: Optional[PreparedVlmImage] = None,
 ) -> dict[str, Any]:
     snap = merge_vlm_settings(settings)
+    want_ko = snap['include_korean'] if include_korean is None else bool(include_korean)
     provider = provider_override if provider_override in VLM_PROVIDER_SET else snap['active_provider']
     profile = snap['profiles'][provider]
     api_key = str(secrets.get(provider, '')).strip()
@@ -1145,35 +1335,25 @@ def enrich_image_with_vlm(
         include_design_props=include_design_props,
         style=snap['style'],
         depth=snap['depth'],
+        include_korean=want_ko,
         custom_instruction=snap['custom_instruction'],
     )
-    meta = VLM_PROVIDER_METAS[provider]
-    if meta['api_format'] == 'gemini':
-        raw_text = _call_gemini_vision(
-            provider=provider,
-            base_url=base_url,
-            model=model,
-            api_key=clean_key,
-            reasoning_effort=snap['reasoning_effort'],
-            prompts=prompts,
-            image=prepared,
-            timeout=timeout,
-            cancelled=cancelled,
-            transport=transport,
-        )
-    else:
-        raw_text = _call_openai_vision(
-            provider=provider,
-            base_url=base_url,
-            model=model,
-            api_key=clean_key,
-            reasoning_effort=snap['reasoning_effort'],
-            prompts=prompts,
-            image=prepared,
-            timeout=timeout,
-            cancelled=cancelled,
-            transport=transport,
-        )
+    raw_text = call_vlm_multimodal(
+        provider=provider,
+        base_url=base_url,
+        model=model,
+        api_key=clean_key,
+        system_prompt=str(prompts['system_prompt']),
+        user_prompt=str(prompts['user_prompt']),
+        images=(prepared,),
+        reasoning_effort=snap['reasoning_effort'],
+        temperature=0.3,
+        expect_json=True,
+        gemini_response_schema=_build_gemini_response_schema(want_ko),
+        timeout=timeout,
+        cancelled=cancelled,
+        transport=transport,
+    )
 
     parsed = parse_vlm_details_response(raw_text, style=snap['style'], anchor_tags=anchor_tags)
     elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -1185,6 +1365,7 @@ def enrich_image_with_vlm(
         'depth': snap['depth'],
         'extraction_preset': extraction_preset,
         'include_design_props': bool(include_design_props),
+        'include_korean': want_ko,
         'source_scope': source_scope,
         'elapsed_ms': elapsed_ms,
         'from_cache': False,
@@ -1359,5 +1540,14 @@ def searchable_vlm_text(result: Optional[Mapping[str, Any]]) -> str:
     items = result.get('items')
     if not isinstance(items, list):
         return ''
-    lines = [str(it.get('text', '')).strip() for it in items if isinstance(it, Mapping) and str(it.get('text', '')).strip()]
+    lines: list[str] = []
+    for it in items:
+        if not isinstance(it, Mapping):
+            continue
+        text = str(it.get('text', '')).strip()
+        if text:
+            lines.append(text)
+        ko = str(it.get('ko', '')).strip()
+        if ko:
+            lines.append(ko)
     return '\n'.join(lines).casefold()

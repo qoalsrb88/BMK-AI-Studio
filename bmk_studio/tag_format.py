@@ -143,6 +143,19 @@ VLM_WEIGHT_MIN = 0.1
 VLM_WEIGHT_MAX = 2.0
 VLM_WEIGHT_STEP = 0.1
 VLM_WEIGHT_DEFAULT = 1.0
+VLM_WEIGHT_PRESETS = (0.7, 0.8, 1.0, 1.2, 1.4)
+
+VLM_LINE_BREAK_MODES = ('weight', 'sentence', 'block')
+VLM_LINE_BREAK_LABELS = {
+    'weight': '줄: 가중치별',
+    'sentence': '줄: 문장마다',
+    'block': '줄: 한줄붙임',
+}
+VLM_LINE_BREAK_DESCRIPTIONS = {
+    'weight': '가중치가 바뀔 때만 줄바꿈 (같은 가중치 문장끼리 한 블록으로 병합)',
+    'sentence': 'V5 문장마다 한 줄씩 줄바꿈',
+    'block': '줄바꿈 없이 한 줄로 이어 붙임',
+}
 
 KAOMOJI_TAGS = frozenset({
     '0_0', '(o)_(o)', '+_+', '+_-', '._.', '<o>_<o>', '<|>_<|>',
@@ -798,36 +811,141 @@ def format_vlm_detail_text(raw_text: str, syntax_mode: str = 'nai', style: str =
     return out
 
 
+@dataclass(frozen=True)
+class VlmOutputSegment:
+    """연속 동일 가중치 병합 및 문법 래핑까지 완료된 VLM 출력 세그먼트."""
+    weight: float
+    is_override: bool
+    count: int
+    text: str
+
+
+def resolve_effective_vlm_weight(
+    item_weight: Optional[float],
+    global_weight: float = VLM_WEIGHT_DEFAULT,
+) -> tuple[float, bool]:
+    """개별 항목 가중치와 전체 가중치를 합성해 (유효 가중치, 오버라이드 여부)를 반환합니다."""
+    base = normalize_vlm_weight(global_weight)
+    if item_weight is None:
+        return base, False
+    normalized = normalize_vlm_weight(item_weight)
+    return normalized, abs(normalized - base) > 1e-6
+
+
+def _wrap_vlm_segment_text(body: str, weight: float, syntax_mode: str) -> str:
+    normalized = normalize_vlm_weight(weight)
+    if abs(normalized - VLM_WEIGHT_DEFAULT) <= 1e-6:
+        return body
+    label = f'{normalized:.1f}'
+    if syntax_mode in ('local', 'anima'):
+        return f'({body}:{label})'
+    return f'{label}::{body} ::'
+
+
+def _unpack_vlm_entry(entry: object) -> tuple[str, Optional[float]]:
+    if isinstance(entry, str):
+        return entry, None
+    if isinstance(entry, Mapping):
+        text = str(entry.get('text', ''))
+        w = entry.get('weight')
+        return text, (None if w is None else normalize_vlm_weight(w))
+    if isinstance(entry, (tuple, list)) and len(entry) >= 1:
+        text = str(entry[0])
+        w = entry[1] if len(entry) >= 2 else None
+        return text, (None if w is None else normalize_vlm_weight(w))
+    return str(entry or ''), None
+
+
+def build_vlm_output_segments(
+    vlm_details: Sequence[object],
+    settings: Mapping,
+    vlm_style: str = 'phrases',
+    global_weight: float = VLM_WEIGHT_DEFAULT,
+    line_break_mode: str = 'weight',
+) -> list[VlmOutputSegment]:
+    """VLM 자연어 항목을 개별/전체 가중치와 줄바꿈 정책('weight'|'sentence'|'block')에 따라 세그먼트로 묶습니다."""
+    syntax_mode = settings.get('syntax_mode', 'nai')
+    mode = line_break_mode if line_break_mode in VLM_LINE_BREAK_MODES else 'weight'
+    normalized_items: list[tuple[str, float, bool]] = []
+    for raw in vlm_details:
+        raw_text, raw_weight = _unpack_vlm_entry(raw)
+        formatted = format_vlm_detail_text(raw_text, syntax_mode, vlm_style)
+        if not formatted:
+            continue
+        eff_weight, is_override = resolve_effective_vlm_weight(raw_weight, global_weight)
+        normalized_items.append((formatted, eff_weight, is_override))
+
+    if not normalized_items:
+        return []
+
+    is_comma = settings.get('separator', 'comma') == 'comma'
+    item_joiner = ' ' if vlm_style == 'sentences' else (', ' if is_comma else ' ')
+
+    if mode == 'sentence':
+        return [
+            VlmOutputSegment(
+                weight=w,
+                is_override=ov,
+                count=1,
+                text=_wrap_vlm_segment_text(txt, w, syntax_mode),
+            )
+            for txt, w, ov in normalized_items
+        ]
+
+    # 'weight' 및 'block' 모드에서는 인접한 동일 유효 가중치 항목을 하나의 블록으로 자동 병합합니다.
+    grouped: list[dict] = []
+    for txt, w, ov in normalized_items:
+        if grouped and abs(grouped[-1]['weight'] - w) <= 1e-6:
+            grouped[-1]['texts'].append(txt)
+            grouped[-1]['is_override'] = grouped[-1]['is_override'] or ov
+        else:
+            grouped.append({'weight': w, 'is_override': ov, 'texts': [txt]})
+
+    return [
+        VlmOutputSegment(
+            weight=grp['weight'],
+            is_override=grp['is_override'],
+            count=len(grp['texts']),
+            text=_wrap_vlm_segment_text(item_joiner.join(grp['texts']), grp['weight'], syntax_mode),
+        )
+        for grp in grouped
+    ]
+
+
 def build_vlm_only_copy_text(
-    vlm_details: Sequence[str],
+    vlm_details: Sequence[object],
     settings: Mapping,
     vlm_style: str = 'phrases',
     vlm_weight: float = VLM_WEIGHT_DEFAULT,
+    line_break_mode: str = 'weight',
 ) -> str:
-    syntax_mode = settings.get('syntax_mode', 'nai')
-    formatted = [t for t in (format_vlm_detail_text(d, syntax_mode, vlm_style) for d in vlm_details) if t]
-    if not formatted:
+    mode = line_break_mode if line_break_mode in VLM_LINE_BREAK_MODES else 'weight'
+    segments = build_vlm_output_segments(vlm_details, settings, vlm_style, vlm_weight, mode)
+    if not segments:
         return ''
     is_comma = settings.get('separator', 'comma') == 'comma'
-    body = ' '.join(formatted) if vlm_style == 'sentences' else (', ' if is_comma else ' ').join(formatted)
-    trailing = ',' if (vlm_style == 'phrases' and is_comma and settings.get('trailing_comma', True)) else ''
-    weight = normalize_vlm_weight(vlm_weight)
-    if weight == VLM_WEIGHT_DEFAULT:
-        return body + trailing
-    label = f'{weight:.1f}'
-    if syntax_mode in ('local', 'anima'):
-        return f'({body}:{label}){trailing}'
-    return f'{label}::{body} ::{trailing}'
+    is_phrases = vlm_style == 'phrases'
+    trailing = ',' if (is_phrases and is_comma and settings.get('trailing_comma', True)) else ''
+
+    if mode == 'block':
+        seg_joiner = ', ' if (is_phrases and is_comma) else ' '
+        return seg_joiner.join(s.text for s in segments) + trailing
+
+    line_joiner = ',\n' if (is_phrases and is_comma) else '\n'
+    return line_joiner.join(s.text for s in segments) + trailing
 
 
 def build_combined_copy_text(
     groups: Sequence[CopyOutputGroup],
-    vlm_details: Sequence[str],
+    vlm_details: Sequence[object],
     settings: Mapping,
     vlm_style: str = 'phrases',
     vlm_weight: float = VLM_WEIGHT_DEFAULT,
+    line_break_mode: str = 'weight',
 ) -> str:
-    vlm_block = build_vlm_only_copy_text(vlm_details, settings, vlm_style, vlm_weight)
+    # 카테고리 줄바꿈이 OFF이면 V5 문장도 줄바꿈 없이 한 줄로 이어서 출력합니다.
+    effective_lb = line_break_mode if settings.get('line_break_by_category', True) else 'block'
+    vlm_block = build_vlm_only_copy_text(vlm_details, settings, vlm_style, vlm_weight, effective_lb)
     if not vlm_block:
         return format_copy_groups_to_text(groups, settings)
     if not groups:
@@ -844,3 +962,143 @@ def build_combined_copy_text(
     if not all_tags:
         return vlm_block
     return f'{tag_joiner.join(all_tags)}{tag_joiner}{vlm_block}'
+
+
+_NAI_WEIGHT_WRAP_RE = re.compile(r'^-?\d+(?:\.\d+)?::(.+?)\s*::\s*$')
+_SD_WEIGHT_WRAP_RE = re.compile(r'^\((.+):\s*-?\d+(?:\.\d+)?\s*\)$')
+_UNESCAPE_PAREN_RE = re.compile(r'\\([()\[\]{}])')
+
+
+def _strip_prompt_tag_weight(raw: str) -> str:
+    """NAI/A1111/ComfyUI 가중치 래퍼를 벗겨 비교 가능한 순수 태그 문자열로 정리합니다."""
+    s = raw.strip()
+    if not s:
+        return ''
+    # 반복 적용(예: 1.2::((tag:1.1)) ::) 대응
+    for _ in range(4):
+        prev = s
+        m = _NAI_WEIGHT_WRAP_RE.match(s)
+        if m:
+            s = m.group(1).strip()
+            continue
+        m = _SD_WEIGHT_WRAP_RE.match(s)
+        if m:
+            s = m.group(1).strip()
+            continue
+        if len(s) >= 2 and ((s[0] == '{' and s[-1] == '}') or (s[0] == '[' and s[-1] == ']')):
+            inner = s[1:-1].strip()
+            if inner:
+                s = inner
+                continue
+        if len(s) >= 2 and s[0] == '(' and s[-1] == ')' and s not in KAOMOJI_TAGS:
+            # 전체를 감싸는 단일 가중치 괄호만 제거 (내부 균형 검사로 'a (b)' 오탐 방지)
+            depth = 0
+            wraps_whole = True
+            for idx, ch in enumerate(s):
+                if ch == '(':
+                    depth += 1
+                elif ch == ')':
+                    depth -= 1
+                    if depth == 0 and idx < len(s) - 1:
+                        wraps_whole = False
+                        break
+            if wraps_whole and depth == 0:
+                s = s[1:-1].strip()
+                continue
+        if s == prev:
+            break
+    # 쉼표로 나뉜 멀티태그 가중치 블록의 불균형 조각(예: '(white shirt', 'pleated skirt:1.2)') 정리
+    if s not in KAOMOJI_TAGS:
+        open_c = s.count('(') - s.count(r'\(')
+        close_c = s.count(')') - s.count(r'\)')
+        if open_c > close_c and s.startswith('('):
+            s = s[open_c - close_c:].lstrip()
+        elif close_c > open_c:
+            m_tail = re.match(r'^(.+?):\s*-?\d+(?:\.\d+)?\s*\)+$', s)
+            if m_tail:
+                s = m_tail.group(1).strip()
+            elif s.endswith(')'):
+                s = s[:-(close_c - open_c)].rstrip()
+    s = _UNESCAPE_PAREN_RE.sub(r'\1', s)
+    return s.strip()
+
+
+def parse_prompt_tags(prompt_text: str) -> list[TagItem]:
+    """로컬 이미지 원본 프롬프트 문자열에서 비교용 정규화 태그 목록을 추출합니다."""
+    if not prompt_text or not str(prompt_text).strip():
+        return []
+    result: list[TagItem] = []
+    seen: set[str] = set()
+    for line in str(prompt_text).splitlines():
+        clean_line = line.split('//', 1)[0].strip()
+        if not clean_line:
+            continue
+        # NAI 다중 태그 가중치 블록 '1.2::a, b ::'의 앞/뒤 래퍼를 먼저 정리
+        clean_line = re.sub(r'-?\d+(?:\.\d+)?::', '', clean_line)
+        clean_line = clean_line.replace('::', '')
+        for part in clean_line.split(','):
+            cleaned = _strip_prompt_tag_weight(part)
+            if not cleaned:
+                continue
+            # LoRA 구문(<lora:...>)이나 6단어 이상의 긴 자연어 서술문은 태그 비교에서 제외
+            if cleaned.startswith('<') and cleaned.endswith('>'):
+                continue
+            if len(cleaned.split()) >= 6 or cleaned.endswith('.'):
+                continue
+            category = 'general'
+            if cleaned.startswith('@') and len(cleaned) > 1:
+                category = 'artist'
+                cleaned = cleaned[1:].strip()
+            elif cleaned.lower().startswith('artist:'):
+                category = 'artist'
+                cleaned = cleaned.split(':', 1)[1].strip()
+            norm = normalize_tag_name(cleaned)
+            if not norm or norm in seen:
+                continue
+            seen.add(norm)
+            result.append(TagItem(name=norm, category=category, confidence=None))
+    return result
+
+
+def compare_source_and_ai_tags(
+    source_tags: Sequence[TagItem],
+    ai_tags: Sequence[TagItem],
+) -> dict[str, list[TagItem]]:
+    """원본 메타데이터 프롬프트 태그와 WD14 AI 추정 태그를 비교해 일치/원본만/AI만/합집합을 반환합니다."""
+    src_map: dict[str, TagItem] = {}
+    for t in source_tags:
+        key = normalize_tag_name(t.name)
+        if key and key not in src_map:
+            src_map[key] = TagItem(name=key, category=t.category, confidence=None)
+
+    ai_map: dict[str, TagItem] = {}
+    for t in ai_tags:
+        key = normalize_tag_name(t.name)
+        if key and key not in ai_map:
+            ai_map[key] = TagItem(name=key, category=t.category, confidence=t.confidence)
+
+    both: list[TagItem] = []
+    source_only: list[TagItem] = []
+    ai_only: list[TagItem] = []
+
+    for key, s_tag in src_map.items():
+        a_tag = ai_map.get(key)
+        if a_tag is not None:
+            both.append(TagItem(name=key, category=a_tag.category, confidence=a_tag.confidence))
+        else:
+            source_only.append(s_tag)
+
+    for key, a_tag in ai_map.items():
+        if key not in src_map:
+            ai_only.append(a_tag)
+
+    both_sorted = sort_tags_by_category_and_score(both)
+    source_only_sorted = sort_tags_by_category_and_score(source_only)
+    ai_only_sorted = sort_tags_by_category_and_score(ai_only)
+    union_sorted = sort_tags_by_category_and_score([*both_sorted, *source_only_sorted, *ai_only_sorted])
+    return {
+        'both': both_sorted,
+        'source_only': source_only_sorted,
+        'ai_only': ai_only_sorted,
+        'union': union_sorted,
+    }

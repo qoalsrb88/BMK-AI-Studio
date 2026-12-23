@@ -458,6 +458,13 @@ class SettingsHubDialog(QDialog):
         )
         card_opts.add(self.vlm_weight_slider)
 
+        self.vlm_include_korean_check = QCheckBox('V5 보강 시 한글 번역(ko) 동시 수신')
+        self.vlm_include_korean_check.setChecked(bool(self._orig_vlm_settings.get('include_korean', True)))
+        self.vlm_include_korean_check.setToolTip(
+            'VLM 보강 결과에 자연스러운 한글 번역을 함께 수신해 칩 표시·하단 대조 바·한글 검색에 활용합니다.'
+        )
+        card_opts.add(self.vlm_include_korean_check)
+
         self.vlm_custom_edit = QPlainTextEdit(self._orig_vlm_settings.get('custom_instruction', ''))
         self.vlm_custom_edit.setPlaceholderText('예: 의상 원단 질감, 반사광, 손가락 위치 디테일에 특히 집중해 줘 (최대 600자)')
         self.vlm_custom_edit.setFixedHeight(68)
@@ -482,6 +489,7 @@ class SettingsHubDialog(QDialog):
         self.vlm_max_dim_combo.currentIndexChanged.connect(self._mark_vlm_dirty)
         self.vlm_reasoning_combo.currentIndexChanged.connect(self._mark_vlm_dirty)
         self.vlm_weight_slider.valueChanged.connect(lambda _v: self._mark_vlm_dirty())
+        self.vlm_include_korean_check.toggled.connect(lambda _v: self._mark_vlm_dirty())
         self.vlm_custom_edit.textChanged.connect(self._mark_vlm_dirty)
 
         self._load_vlm_provider_fields(self._current_provider)
@@ -717,6 +725,9 @@ class SettingsHubDialog(QDialog):
         removed = self.owner.store.clear_vlm_cache()
         self.owner.vlm_result = None
         self.owner.disabled_vlm_ids.clear()
+        if hasattr(self.owner, 'vlm_item_weights'):
+            self.owner.vlm_item_weights.clear()
+        self.owner._vlm_drawer_item_id = None
         self.owner.render_tags()
         self.vlm_probe_status.setText(f'VLM 영구 캐시 {removed}건을 비웠습니다.')
 
@@ -776,6 +787,8 @@ class SettingsHubDialog(QDialog):
             'max_dimension': self.vlm_max_dim_combo.currentData(),
             'reasoning_effort': self.vlm_reasoning_combo.currentData(),
             'weight': self.vlm_weight_slider.value(),
+            'line_break_mode': self._orig_vlm_settings.get('line_break_mode', 'weight'),
+            'include_korean': self.vlm_include_korean_check.isChecked(),
             'custom_instruction': self.vlm_custom_edit.toPlainText()[:600],
         })
         sec_file = secrets_path(self.owner.store.root)

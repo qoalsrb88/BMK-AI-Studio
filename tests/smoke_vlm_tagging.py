@@ -120,8 +120,8 @@ def main() -> int:
                 call_count[0] += 1
                 return {
                     'items': [
-                        {'id': 'vlm-0-a1', 'category': 'lighting', 'text': 'warm rim lighting along hair strands'},
-                        {'id': 'vlm-1-b2', 'category': 'outfit', 'text': 'delicate lace collar trim'},
+                        {'id': 'vlm-0-a1', 'category': 'lighting', 'text': 'warm rim lighting along hair strands', 'ko': '머리카락을 따라 흐르는 따뜻한 역광'},
+                        {'id': 'vlm-1-b2', 'category': 'outfit', 'text': 'delicate lace collar trim', 'ko': '섬세한 레이스 칼라 장식'},
                     ],
                     'provider': kwargs.get('provider_override') or 'ollama',
                     'model': 'gemma4:26b',
@@ -145,6 +145,35 @@ def main() -> int:
             w.vlm_weight_slider.setValue(7)
             app.processEvents()
             assert ':0.7)' in w.vlm_only_text()
+
+            # 개별 문장 가중치 드로어(1.3 오버라이드) + 줄바꿈 3단 순환 + 한글 대조 바 검증
+            w._open_vlm_item_drawer('vlm-0-a1')
+            assert not w.vlm_item_weight_drawer.isHidden()
+            w._apply_vlm_item_preset(1.2)
+            app.processEvents()
+            assert ':1.2)' in w.vlm_only_text() and ':0.7)' in w.vlm_only_text()
+            assert '\n' in w.vlm_only_text()
+            # 줄바꿈: weight -> sentence -> block (한 줄 붙임)
+            w._cycle_vlm_line_break_mode()
+            assert w.vlm_settings['line_break_mode'] == 'sentence'
+            w._cycle_vlm_line_break_mode()
+            assert w.vlm_settings['line_break_mode'] == 'block'
+            assert '\n' not in w.vlm_only_text()
+            w._cycle_vlm_line_break_mode()
+            assert w.vlm_settings['line_break_mode'] == 'weight'
+            w._reset_vlm_item_weights()
+            assert not w.vlm_item_weights
+
+            # 하단 영↔한 호버 대조 바 동작 및 원본 프롬프트 ↔ AI 비교 바 노출 검증
+            w._set_hover_compare_text('[조명] warm rim lighting ↔ 따뜻한 역광')
+            assert '따뜻한 역광' in w.tag_hover_label.text()
+            w._set_hover_compare_text(None)
+            w.info = {'positive': '1girl, long hair, blue eyes'}
+            w.render_tags()
+            assert not w.tag_compare_seg.isHidden()
+            w._on_tag_compare_mode_changed('source_only')
+            assert 'blue eyes' in w.tag_preview.toPlainText()
+            w._on_tag_compare_mode_changed('ai')
 
             # VLM 칩 개별 토글
             w._toggle_vlm_chip('vlm-0-a1')

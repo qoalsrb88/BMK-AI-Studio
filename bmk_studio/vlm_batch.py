@@ -102,6 +102,7 @@ class VlmSingleJob(QThread):
                 custom_instruction=self.settings['custom_instruction'],
                 anchor_tags=self.anchor_tags,
                 source_scope=self.source_scope,
+                include_korean=bool(self.settings.get('include_korean', True)),
             )
 
             cached = None if self.force_refresh else store.vlm_cache(cache_key)
@@ -238,6 +239,7 @@ class VlmBatchJob(QThread):
                         custom_instruction=self.settings['custom_instruction'],
                         anchor_tags=anchors,
                         source_scope='source',
+                        include_korean=bool(self.settings.get('include_korean', True)),
                     )
                     cached = store.vlm_cache(cache_key)
                     if cached is not None:

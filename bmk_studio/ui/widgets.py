@@ -199,6 +199,13 @@ class SegmentedBar(QFrame):
                 return True
         return False
 
+    def set_label(self, data, label: str) -> bool:
+        for idx, value in enumerate(self._data_list):
+            if value == data:
+                self._buttons[idx].setText(label)
+                return True
+        return False
+
 
 class SliderField(QWidget):
     """라벨 + 모던 슬라이더 + 선택적 -/+ 스텝 + 고정폭 수치 + 리셋 버튼 조합 컨트롤."""

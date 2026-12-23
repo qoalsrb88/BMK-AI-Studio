@@ -4,7 +4,7 @@ from __future__ import annotations
 import html
 from typing import Callable, Optional
 
-from PySide6.QtCore import Qt, QSize
+from PySide6.QtCore import Qt, QSize, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -22,6 +22,9 @@ from .tokens import rgba
 class SemanticTagChip(QFrame):
     """좌측 3px 카테고리 컬러 바 + 틴트 배경 + 태그명 + 신뢰도(%) + 원클릭 × 영구제외 버튼 칩."""
 
+    hovered = Signal(str)
+    unhovered = Signal()
+
     def __init__(
         self,
         display_text: str,
@@ -31,6 +34,7 @@ class SemanticTagChip(QFrame):
         active: bool = True,
         override: bool = False,
         tooltip: str = '',
+        hover_text: str = '',
         on_toggle: Optional[Callable[[], None]] = None,
         on_ban: Optional[Callable[[], None]] = None,
         on_context_menu: Optional[Callable[[QWidget, object], None]] = None,
@@ -40,6 +44,7 @@ class SemanticTagChip(QFrame):
         self._accent = accent_color
         self._active = active
         self._override = override
+        self._hover_text = hover_text
         self._on_toggle = on_toggle
         self._on_context_menu = on_context_menu
 
@@ -136,6 +141,16 @@ class SemanticTagChip(QFrame):
                 f"QPushButton {{ background: transparent; border: 0; color: {t['muted']}; font-size: {fs_ban}px; padding: 0; min-height: 0; }}"
                 f"QPushButton:hover {{ color: {t['danger']}; background: transparent; }}"
             )
+
+    def enterEvent(self, event) -> None:
+        if self._hover_text:
+            self.hovered.emit(self._hover_text)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self._hover_text:
+            self.unhovered.emit()
+        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._on_toggle is not None:
